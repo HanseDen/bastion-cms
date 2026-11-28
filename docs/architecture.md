@@ -792,7 +792,7 @@ Die Umsetzung beginnt mit den Teilen, die am schwersten nachzurüsten sind: Exte
 - [ ] Rich-Text-Editor im Backend: eingebettete, auditierte JS-Bibliothek mit festem Hash oder eigener Editor in Rust/WASM (mehr Aufwand, keine JS-Lieferkette).
 - [ ] Policy-Engine: Cedar oder eigene, kleinere DSL.
 - [x] Gemeinsamer Cache: Valkey bzw. Redis (ADR 0003).
-- [ ] Autorisierung an die Schreibtransaktion binden, `Validated<T>` an den Kontext (ADR 0007, vorgeschlagen).
+- [x] Autorisierung an die Schreibtransaktion binden, `Validated<T>` an den Kontext (ADR 0007).
 - [ ] Speicher-Allocator im Image (musl-Standard oder Alternative mit C-Code), Entscheidung nach dem ersten Lasttest.
 - [x] Lizenz: Open Source unter Apache-2.0 OR MIT, Beiträge per DCO (ADR 0008).
 - [ ] Governance: Stiftung, Verein oder Firma als Träger (relevant für die Rolle nach dem Cyber Resilience Act).

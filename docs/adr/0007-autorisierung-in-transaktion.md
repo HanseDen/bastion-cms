@@ -1,6 +1,6 @@
 # ADR 0007: Autorisierung im selben Transaktionskontext wie der Schreibvorgang
 
-- **Status:** vorgeschlagen
+- **Status:** angenommen
 - **Datum:** 2026-11-28
 
 ## Kontext
@@ -10,7 +10,7 @@ Teilbäume (P0-03) kann eine Seite zwischen `authorize` und `save` verschoben we
 gilt dann für eine Position, die nicht mehr stimmt (TOCTOU). Das Token hat außerdem keine
 Lebensdauer und kann in langlebigen Strukturen den Entzug von Rechten überleben.
 
-## Entscheidung (Vorschlag)
+## Entscheidung
 
 1. Schreibende Autorisierung erfolgt innerhalb der Schreibtransaktion. Das Token wird an die
    Transaktion gebunden, z. B. `Authorized<'tx, P>`, und kann sie nicht überleben.
@@ -30,8 +30,8 @@ Bearbeiten; Token aus einer abgeschlossenen Transaktion ist nicht verwendbar (`c
 
 ## Konsequenzen
 
-Prägt die APIs von Warden, Portcullis und Keep; muss vor P0-03, P0-05 und P0-07 entschieden
-sein. Die In-Memory-Implementierung braucht ein Transaktionsobjekt als Gegenstück.
+Prägt die APIs von Warden, Portcullis und Keep (P0-03, P0-05, P0-07). Die In-Memory-Implementierung
+braucht ein Transaktionsobjekt als Gegenstück, damit dieselbe API später auf PostgreSQL passt (P0-11).
 
 ## Verworfene Alternativen
 

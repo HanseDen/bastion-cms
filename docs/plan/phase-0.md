@@ -86,9 +86,10 @@ keine eigenen Permissions.
 
 - Der Teilbaum wird über eine vom Domain-Crate gelieferte Abstammungsfunktion geprüft,
   nicht über Pfad-Strings.
+- **Vorgezogen aus P0-08:** minimaler Seitenbaum in `bastioncms-domain` (Eltern-Beziehung,
+  Abstammungsprüfung mit Tiefenlimit und Zyklenerkennung, keine I/O). P0-08 baut darauf auf.
 - Rollen sind Daten, keine Codepfade; eine Rolle ohne Grants erlaubt nichts.
-- **Vorher ADR 0007 entscheiden** (Token an die Schreibtransaktion binden, sonst TOCTOU beim
-  Verschieben von Seiten).
+- Token nach ADR 0007 an die Schreibtransaktion binden (sonst TOCTOU beim Verschieben von Seiten).
 
 **Abnahme (Negativtests):** Grant auf /presse erlaubt /presse/2026, aber nicht /pressearchiv,
 nicht /karriere und nicht die Site; verschobene Seiten verlieren bzw. gewinnen Rechte
@@ -154,7 +155,7 @@ Aktion erzeugt keinen Audit-Eintrag; ein Token für Seite A schreibt nie Seite B
 
 ### ☐ P0-08 Domain: Seitenbaum und Workflow als Typestate
 
-**Ziel:** Seiten anlegen, verschieben, löschen; Workflow `Draft → InReview → Approved → Published`
+**Ziel:** Aufbauend auf dem minimalen Seitenbaum aus P0-03: Seiten anlegen, verschieben, löschen; Workflow `Draft → InReview → Approved → Published`
 als Typen. Veröffentlichen ist nur auf `Approved` definiert.
 
 **Abnahme:** `compile_fail`-Tests für „Draft direkt veröffentlichen“; Verschieben unter einen
