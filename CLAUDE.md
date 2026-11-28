@@ -1,0 +1,141 @@
+# BastionCMS – Projektregeln für Claude Code
+
+BastionCMS ist ein CMS in Rust (Stil TYPO3/Drupal/WordPress), dessen oberstes Ziel
+**die Sicherheit des Gesamtsystems** ist. Extensions laufen ausschließlich als
+WebAssembly-Komponenten in einer Sandbox. Das Projekt ist ein privates Forschungsprojekt:
+Es soll zeigen, dass sich die Angriffsfläche eines CMS architektonisch klein halten lässt.
+
+Die vollständige Architektur steht in `docs/architecture.md`. Der aktuelle Arbeitsplan
+steht in `docs/plan/`. Entscheidungen werden in `docs/adr/` festgehalten.
+
+**Priorität bei jedem Zielkonflikt: Sicherheit > Datenintegrität > Performance > Funktionsumfang > Komfort** (ADR 0002).
+Datenintegrität: keine verlorenen oder still überschriebenen Änderungen, Revisionen/Outbox/Audit
+transaktional konsistent, nie Inhalte einer falschen Site. Performance darf nie eine Invariante aufweichen.
+Referenzplattform ist Kubernetes (ADR 0006); Entscheidungen zu Caching, WASM und CSP stehen in ADR 0003–0005.
+
+---
+
+## Sicherheits-Invarianten (niemals verletzen)
+
+Diese Regeln gelten immer. Wenn eine Aufgabe nur lösbar scheint, indem eine davon
+verletzt wird: **anhalten und nachfragen**, nicht umgehen.
+
+| # | Invariante | Umsetzung im Code |
+|---|---|---|
+| I1 | Zur Laufzeit kommt kein Code ins System | Kein `eval`, kein dynamisches Laden nativer Bibliotheken, Extensions nur als signierte WASM-Komponenten |
+| I2 | Jede Ausgabe wird kontextabhängig kodiert | `Html` ist nur in `bastioncms-render` bzw. im Sanitizer konstruierbar; kein `raw`-Filter in Templates |
+| I3 | Jeder Liefergegenstand passiert die Content Firewall | Repositories nehmen nur `Validated<T>` an; `Validated<T>` entsteht nur in `bastioncms-portcullis` |
+| I4 | Ohne Autorisierung keine Aktion | Domain- und Store-Funktionen verlangen `Authorized<P>`; nur `bastioncms-warden` erzeugt es |
+| I5 | Standardmäßig verweigert | Leere Allowlist = nichts erlaubt; fehlende Konfiguration = verboten |
+| I6 | Keine Deserialisierung in beliebige Typen | Nur feste DTOs, `#[serde(deny_unknown_fields)]`, Größen- und Tiefenlimits |
+| I7 | SQL nur im Repository-Layer | Nur in `bastioncms-keep`, nur parametrisiert über `sqlx`-Makros |
+| I8 | Extensions sehen nie Rohressourcen | Kein WASI-Dateisystem, keine Sockets, kein Datenbankzugriff; nur WIT-Host-Funktionen mit Capability-Prüfung |
+| I9 | Sicherheitskonfiguration ist monoton | Laufzeit, Backend und Extensions können Regeln nur verschärfen, nie lockern |
+| I10 | Kein `unsafe` | `unsafe_code = "forbid"` im Workspace; niemals per `#[allow]` aufheben |
+| I11 | Interne Dispatches werden neu autorisiert | Sub-Requests laufen erneut durch Routing und Policy |
+| I12 | Fail closed | Fehler, Timeout oder Panic in Firewall, Policy oder prüfendem Hook = Ablehnung |
+| I13 | Nachvollziehbarkeit | Jede Rechte- und Inhaltsänderung erzeugt einen Audit-Eintrag |
+| I14 | Backend nur mit MFA | Kein Konfigurationsschalter, der MFA im Backend abschaltet |
+
+---
+
+## Harte Regeln
+
+**Du DARFST NICHT:**
+
+- Neue Abhängigkeiten hinzufügen (`Cargo.toml`, `cargo add`), ohne vorher zu fragen.
+  Nenne dabei: Crate-Name, Zweck, Maintainer bzw. Organisation, Download-Zahlen,
+  ob es C-Code enthält (`*-sys`, `cc`, `bindgen`), und eine Alternative ohne Abhängigkeit.
+  Erfinde niemals Crate-Namen; wenn du unsicher bist, ob ein Crate existiert, frag nach.
+- Lints abschwächen: kein `#[allow(...)]` für `unsafe_code`, `clippy::unwrap_used`,
+  `clippy::expect_used`, `clippy::panic`, `clippy::indexing_slicing` oder andere Workspace-Lints.
+  Wenn ein Lint im Weg ist, ist meist der Ansatz falsch.
+- Tests löschen, auskommentieren, mit `#[ignore]` versehen oder Erwartungen lockern,
+  damit sie grün werden. Ein roter Sicherheitstest ist ein Befund, kein Hindernis.
+- Die Guardrails ändern: `CLAUDE.md`, `.claude/`, `scripts/`, `deny.toml`,
+  `deps-allowlist.txt`, Workspace-Lints in `Cargo.toml`. Änderungsvorschläge dafür
+  machst du im Chat, nicht im Code.
+- Sichtbarkeit erweitern, um eine Invariante zu umgehen (z. B. `pub` auf private Felder
+  von `Authorized`, `Validated`, `Html`, Konstruktoren öffentlich machen).
+- Secrets, Tokens oder Passwörter in Code, Tests, Logs oder Fixtures schreiben.
+- Netzwerkzugriffe in Tests einbauen.
+- Rohes HTML aus Benutzerdaten oder Extensions zusammenbauen (`format!` mit HTML).
+- `unwrap()`, `expect()`, `panic!`, `todo!`, `unimplemented!` in Nicht-Test-Code.
+
+**Du MUSST:**
+
+- Bei Code an Vertrauensgrenzen **zuerst die Tests schreiben**, insbesondere Negativtests
+  („was darf NICHT gehen“). Vertrauensgrenzen sind: `bastioncms-warden`,
+  `bastioncms-portcullis`, `bastioncms-casemate`, `bastioncms-keep`, `bastioncms-render`,
+  Authentifizierung und jeder HTTP-Handler.
+- Für jede Unmöglichkeits-Garantie auf Typebene einen `compile_fail`-Doctest schreiben
+  (Beispiel: `Authorized` kann außerhalb von `warden` nicht konstruiert werden).
+- Fehler als eigene Enums modellieren (`thiserror` nur, wenn freigegeben); nach außen
+  generische Meldungen, Details nur ins Log.
+- Eingaben immer begrenzen (Länge, Tiefe, Anzahl, Zeit) und das testen.
+- Nach jeder Aufgabe `scripts/verify.sh` ausführen; die Aufgabe ist erst fertig, wenn es grün ist.
+- Nach Änderungen an Vertrauensgrenzen den Subagent `security-reviewer` aufrufen und
+  dessen Befunde abarbeiten oder begründet ablehnen.
+- Am Ende jeder Aufgabe auflisten, welcher Code an Vertrauensgrenzen geändert wurde,
+  damit der Mensch ihn gezielt selbst lesen kann.
+- Bei Unklarheit über Sicherheitsfolgen nachfragen statt raten.
+
+---
+
+## Crate-Übersicht
+
+| Crate | Name im Konzept | Aufgabe | Vertrauensgrenze |
+|---|---|---|---|
+| `bastioncms-domain` | – | Seiten, Inhalte, Sites, Workflow (reine Logik, keine I/O) | nein |
+| `bastioncms-warden` | Warden | Policy, `Permission`-Traits, `Authorized<P>` | **ja** |
+| `bastioncms-portcullis` | Portcullis | Content Firewall: `Untrusted<T>` → `Validated<T>` | **ja** |
+| `bastioncms-keep` | Keep | Repositories, später `sqlx`/PostgreSQL | **ja** |
+| `bastioncms-casemate` | Casemate | WASM-Extension-Host (wasmtime) | **ja** |
+| `bastioncms-render` | Heraldry (Themes) | Template-Sandbox, `Html`, Ausgabekodierung | **ja** |
+| `bastioncms-gatehouse` (später) | Gatehouse | Delivery-Binary | **ja** |
+| `bastioncms-chancery` (später) | Chancery | Backend-Binary | **ja** |
+| `bastioncms-cli` (später) | Mason | CLI für Einrichtung und Migrationen | nein |
+
+Abhängigkeitsrichtung: `domain` ← `warden` ← `portcullis` ← `keep` ← `render`/`casemate` ← Binaries.
+`domain` hängt von nichts im Workspace ab.
+
+---
+
+## Befehle
+
+```bash
+scripts/verify.sh                 # alles: fmt, clippy, tests, Abhängigkeitsprüfungen
+cargo test -p bastioncms-warden   # Tests eines Crates
+cargo clippy --workspace --all-targets -- -D warnings
+scripts/check-no-c-deps.sh        # keine C-Bibliotheken außer Allowlist
+scripts/check-deps-allowlist.sh   # nur freigegebene direkte Abhängigkeiten
+cargo deny check                  # Advisories, Lizenzen, Quellen (cargo-deny nötig)
+```
+
+---
+
+## Arbeitsweise
+
+1. Lies die Aufgabe im Plan (`docs/plan/`) und die relevanten Abschnitte in `docs/architecture.md`.
+2. Schreibe zuerst Tests: Positiv- und Negativfälle, bei Parsern zusätzlich Property-Tests.
+3. Implementiere in kleinen Schritten; halte öffentliche APIs minimal (`pub(crate)` bevorzugen).
+4. `scripts/verify.sh` muss grün sein.
+5. Bei Vertrauensgrenzen: `security-reviewer` aufrufen.
+6. Kurzer Abschluss: was geändert wurde, welche Vertrauensgrenzen betroffen sind,
+   welche Entscheidungen offen sind (ggf. als ADR-Entwurf).
+
+## Definition of Done
+
+- [ ] `scripts/verify.sh` grün
+- [ ] Negativtests für jede neue Fähigkeit vorhanden
+- [ ] Keine neuen Abhängigkeiten ohne Freigabe
+- [ ] Keine abgeschwächten Lints, keine ignorierten Tests
+- [ ] Öffentliche Items dokumentiert, inkl. Sicherheitsannahmen (`# Security`-Abschnitt)
+- [ ] Bei Vertrauensgrenzen: Review durch `security-reviewer` erledigt
+- [ ] Liste der geänderten sicherheitsrelevanten Stellen im Abschluss
+
+## Stil
+
+- Code, Bezeichner und Doc-Kommentare auf Englisch; Projektdokumentation auf Deutsch.
+- Edition 2024, `rustfmt`-Standard.
+- Commit-Nachrichten: `<crate>: <was> (<Aufgabe P0-xx>)`.

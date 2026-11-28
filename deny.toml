@@ -1,0 +1,47 @@
+# cargo-deny Konfiguration (Format v2). Installation: cargo install --locked cargo-deny
+# Nach dem ersten Lauf von `cargo deny check` ggf. an die installierte Version anpassen.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+# Bekannte Schwachstellen fuehren immer zum Fehler.
+yanked = "deny"
+# Ausnahmen nur mit Begruendung, Ablaufdatum und Verweis auf ein ADR.
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "Zlib",
+  "AGPL-3.0-only", # Lizenz des Projekts selbst (Platzhalter)
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Bekannte C-Bindings, die laut Architektur nicht in den Prozess gehoeren.
+# Die allgemeine Pruefung auf *-sys/cc/bindgen macht scripts/check-no-c-deps.sh.
+deny = [
+  { crate = "openssl-sys", reason = "TLS nur ueber rustls" },
+  { crate = "openssl", reason = "TLS nur ueber rustls" },
+  { crate = "libxml", reason = "libxml2 ist ungepflegt; XML nur mit quick-xml/roxmltree" },
+  { crate = "pq-sys", reason = "PostgreSQL nur ueber sqlx (reines Rust)" },
+  { crate = "libsqlite3-sys", reason = "kein SQLite im Kern" },
+  { crate = "curl-sys", reason = "keine libcurl" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

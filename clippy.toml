@@ -1,0 +1,8 @@
+# In Tests sind unwrap/expect/panic/Indexing erlaubt, im Produktivcode nicht.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+
+# Projekt- und Produktnamen in Doc-Kommentaren (".." behaelt die Standardliste).
+doc-valid-idents = ["BastionCMS", "WebAssembly", "PostgreSQL", ".."]

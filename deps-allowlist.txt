@@ -1,0 +1,3 @@
+# Freigegebene DIREKTE Abhaengigkeiten der Workspace-Crates.
+# Format: <crate-name>   # Zweck, Freigabedatum, wer
+# Neue Eintraege nur durch den Menschen. Kandidaten fuer Phase 0 stehen in docs/plan/phase-0.md.

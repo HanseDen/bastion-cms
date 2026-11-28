@@ -1,0 +1,6 @@
+/target
+.env
+.env.*
+/secrets
+.claude/settings.local.json
+/.idea

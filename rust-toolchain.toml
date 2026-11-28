@@ -1,0 +1,5 @@
+[toolchain]
+# Fest gepinnt. Updates bewusst per eigenem Commit (Sicherheitsupdates mit hoher Prioritaet).
+channel = "1.97.0"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

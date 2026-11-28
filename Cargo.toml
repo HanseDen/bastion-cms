@@ -1,0 +1,48 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.97"
+license = "AGPL-3.0-only" # Platzhalter, siehe offene Entscheidung "Lizenz und Governance"
+publish = false
+
+# Neue Abhängigkeiten nur nach Freigabe (siehe CLAUDE.md und deps-allowlist.txt).
+[workspace.dependencies]
+bastioncms-domain = { path = "crates/bastioncms-domain" }
+bastioncms-warden = { path = "crates/bastioncms-warden" }
+bastioncms-portcullis = { path = "crates/bastioncms-portcullis" }
+bastioncms-keep = { path = "crates/bastioncms-keep" }
+
+# Diese Lints sind Teil der Sicherheitsarchitektur. Nicht abschwaechen.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unused_must_use = "deny"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+mem_forget = "deny"
+exit = "deny"
+arithmetic_side_effects = "warn"
+as_conversions = "warn"
+module_name_repetitions = "allow"
+
+[profile.release]
+overflow-checks = true
+panic = "abort"
+lto = true
+codegen-units = 1

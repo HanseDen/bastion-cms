@@ -1,0 +1,5 @@
+# Abhaengigkeiten mit C-Code (*-sys, cc, cmake, bindgen), die bewusst erlaubt sind.
+# Format: <crate-name>   # Begruendung
+# Grundsatz: keine C-Bibliotheken im Prozess. Einzige vorgesehene Ausnahme ist die
+# Kryptografie (aws-lc), sobald TLS bzw. Krypto gebraucht wird. Erst dann eintragen:
+# aws-lc-sys   # Krypto-Provider fuer rustls, FIPS-validiert, aktiv gepflegt
