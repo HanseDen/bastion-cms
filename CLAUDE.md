@@ -67,8 +67,9 @@ verletzt wird: **anhalten und nachfragen**, nicht umgehen.
   Wenn ein Lint im Weg ist, ist meist der Ansatz falsch.
 - Tests löschen, auskommentieren, mit `#[ignore]` versehen oder Erwartungen lockern,
   damit sie grün werden. Ein roter Sicherheitstest ist ein Befund, kein Hindernis.
-- Die Guardrails ändern: `CLAUDE.md`, `.claude/`, `scripts/`, `deny.toml`,
-  `deps-allowlist.txt`, Workspace-Lints in `Cargo.toml`. Änderungsvorschläge dafür
+- Die Abdeckungs-Baseline (`coverage-baseline.txt`) senken. Anheben ist erlaubt und erwünscht.
+- Die Guardrails ändern: `CLAUDE.md`, `.claude/`, `scripts/`, `.github/workflows/`, `deny.toml`,
+  `deps-allowlist.txt`, `coverage-baseline.txt` (außer Anheben), Workspace-Lints in `Cargo.toml`. Änderungsvorschläge dafür
   machst du im Chat, nicht im Code.
 - Sichtbarkeit erweitern, um eine Invariante zu umgehen (z. B. `pub` auf private Felder
   von `Authorized`, `Validated`, `Html`, Konstruktoren öffentlich machen).
@@ -79,6 +80,9 @@ verletzt wird: **anhalten und nachfragen**, nicht umgehen.
 
 **Du MUSST:**
 
+- Für **jede** Änderung Tests schreiben: Positiv- und Negativfälle, auch außerhalb der
+  Vertrauensgrenzen. Jeder behobene Fehler bekommt einen Regressionstest, der ohne den Fix
+  fehlschlägt. Teststrategie: `docs/testing.md`.
 - Bei Code an Vertrauensgrenzen **zuerst die Tests schreiben**, insbesondere Negativtests
   („was darf NICHT gehen“). Vertrauensgrenzen sind: `bastioncms-warden`,
   `bastioncms-portcullis`, `bastioncms-casemate`, `bastioncms-keep`, `bastioncms-render`,
@@ -89,6 +93,8 @@ verletzt wird: **anhalten und nachfragen**, nicht umgehen.
   generische Meldungen, Details nur ins Log.
 - Eingaben immer begrenzen (Länge, Tiefe, Anzahl, Zeit) und das testen.
 - Nach jeder Aufgabe `scripts/verify.sh` ausführen; die Aufgabe ist erst fertig, wenn es grün ist.
+- Nach jeder Aufgabe `scripts/check-coverage.sh` ausführen; die Abdeckung darf nicht sinken.
+  Ist sie gestiegen, die Baseline mit `--update` anheben.
 - Nach Änderungen an Vertrauensgrenzen den Subagent `security-reviewer` aufrufen und
   dessen Befunde abarbeiten oder begründet ablehnen.
 - Am Ende jeder Aufgabe auflisten, welcher Code an Vertrauensgrenzen geändert wurde,
@@ -131,6 +137,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 scripts/check-no-c-deps.sh        # keine C-Bibliotheken außer Allowlist
 scripts/check-deps-allowlist.sh   # nur freigegebene direkte Abhängigkeiten
 cargo deny check                  # Advisories, Lizenzen, Quellen (Pflicht, verify.sh schlägt ohne fehl)
+scripts/check-coverage.sh         # Testabdeckung messen, darf nicht sinken (--update hebt die Baseline an)
 ```
 
 ---
@@ -148,6 +155,8 @@ cargo deny check                  # Advisories, Lizenzen, Quellen (Pflicht, veri
 ## Definition of Done
 
 - [ ] `scripts/verify.sh` grün
+- [ ] `scripts/check-coverage.sh` grün, Baseline ggf. angehoben
+- [ ] Tests für jede Änderung (positiv und negativ), Regressionstest für jeden behobenen Fehler
 - [ ] Negativtests für jede neue Fähigkeit vorhanden
 - [ ] Keine neuen Abhängigkeiten ohne Freigabe
 - [ ] Keine abgeschwächten Lints, keine ignorierten Tests

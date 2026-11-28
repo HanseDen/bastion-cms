@@ -10,7 +10,9 @@
 ## Checkliste
 
 - [ ] `scripts/verify.sh` ist grün
+- [ ] Tests für jede Änderung (positiv und negativ); Regressionstest für jeden behobenen Fehler
 - [ ] Negativtests für jede neue Fähigkeit, `compile_fail`-Doctests für Typ-Garantien
+- [ ] Testabdeckung nicht gesunken (`scripts/check-coverage.sh`), Baseline ggf. angehoben
 - [ ] Keine neuen Abhängigkeiten ohne Abstimmung im Issue
 - [ ] Keine abgeschwächten Lints, kein `unsafe`, keine ignorierten Tests
 - [ ] Öffentliche Items dokumentiert, inkl. `# Security`-Abschnitt

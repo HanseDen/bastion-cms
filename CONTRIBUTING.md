@@ -27,6 +27,24 @@ Deshalb sind die Regeln für Beiträge strenger als üblich.
 - Änderungen an den Guardrails (`CLAUDE.md`, `.claude/`, `scripts/`, `deny.toml`,
   Allowlists, Workspace-Lints) brauchen eine eigene Begründung im Pull Request.
 - `scripts/verify.sh` muss grün sein (benötigt `cargo install --locked cargo-deny`).
+
+## Tests
+
+Tests sind Pflicht für **jeden** Beitrag. Die Teststrategie steht in
+[`docs/testing.md`](docs/testing.md); das Wichtigste:
+
+- Jede Änderung hat Positiv- und Negativtests, jeder Fix einen Regressionstest, der ohne
+  den Fix fehlschlägt.
+- Die Testabdeckung darf nicht sinken. Die CI prüft das gegen `coverage-baseline.txt`;
+  steigt sie, hebe die Baseline im selben Pull Request an.
+
+```bash
+cargo test --workspace                 # alle Tests inkl. compile_fail-Doctests
+scripts/verify.sh                      # alles, was die CI prüft
+rustup component add llvm-tools        # einmalig
+cargo install --locked cargo-llvm-cov  # einmalig
+scripts/check-coverage.sh              # Abdeckung prüfen (--update hebt die Baseline an)
+```
 - Code und Doc-Kommentare auf Englisch, Projektdokumentation auf Deutsch.
 - Commit-Nachrichten: `<crate>: <was> (<Aufgabe P0-xx>)`.
 

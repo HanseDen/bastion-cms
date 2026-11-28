@@ -16,7 +16,9 @@ siehe [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ```bash
 cargo install --locked cargo-deny     # einmalig, Pflicht für verify.sh
+rustup component add llvm-tools && cargo install --locked cargo-llvm-cov   # einmalig, für die Abdeckung
 scripts/verify.sh                     # muss gruen sein
+scripts/check-coverage.sh             # Testabdeckung darf nicht sinken
 ```
 
 Dann in Claude Code mit der ersten offenen Aufgabe aus `docs/plan/phase-0.md` beginnen.
@@ -29,6 +31,9 @@ Dann in Claude Code mit der ersten offenen Aufgabe aus `docs/plan/phase-0.md` be
 | `docs/architecture.md` | Architekturkonzept |
 | `docs/plan/phase-0.md` | Aufgaben der ersten Phase mit Abnahmekriterien |
 | `docs/adr/` | Architekturentscheidungen |
+| `docs/testing.md` | Teststrategie, Testabdeckung, CI |
+| `.github/workflows/ci.yml` | CI: `verify.sh` und Prüfung der Testabdeckung |
+| `coverage-baseline.txt` | Testabdeckung, unter die die CI nicht fallen darf |
 | `crates/` | Rust-Crates (Warden, Portcullis, Keep, Casemate, Render, Domain) |
 | `scripts/` | Prüfskripte; `verify.sh` fasst alles zusammen |
 | `.claude/settings.json` | Berechtigungen und Hooks für Claude Code |

@@ -1,0 +1,4 @@
+# Zeilenabdeckung der Tests in Prozent (cargo llvm-cov, ganzer Workspace).
+# Die CI schlaegt fehl, wenn die Abdeckung darunter faellt (Toleranz 0,05 Prozentpunkte).
+# Anheben: scripts/check-coverage.sh --update. Senken nur bewusst und begruendet im Pull Request.
+93.17
