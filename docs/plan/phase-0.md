@@ -248,6 +248,10 @@ Seite ändern, die der Benutzer nicht bearbeiten darf (Confused Deputy); ein Pat
 (`bastion_delivery` nur lesend, `bastion_backend`, `bastion_migrate`), Row-Level-Security nach Site,
 Audit-Tabelle nur anfügbar.
 
+- Nicht aus der In-Memory-Referenz übernehmen (Review P0-07): Kopie des ganzen Stores pro
+  Transaktion, `subtree` über den ganzen Baum, `slug_taken` über alle Sites. Stattdessen
+  echte Transaktionen, Kinder-Index bzw. rekursive Abfrage, `UNIQUE (site, parent, slug)`.
+  Policy-Wechsel und neue Sites nur über die CLI, mit Audit-Eintrag.
 - `with_brand` ist synchron; für `sqlx` braucht es eine asynchrone Variante nach dem Muster
   `for<'b> FnOnce(Brand<'b>) -> BoxFuture<'b, R>` (Review P0-03, N3).
 - Site-Kontext für RLS nur per `SET LOCAL` in der Transaktion (funktioniert mit dem Pooler im

@@ -101,7 +101,7 @@
 //!     PageSchemaSpec { title: TextLimits::default(), teaser: TextLimits::default(), max_slug_len: 64, max_link_bytes: 2048, layouts: vec![] },
 //! );
 //! let mut store = InMemoryContentStore::new(policy, schema);
-//! store.add_site(PageTree::new(site, PageId::new(1))).unwrap();
+//! store.add_site(PrincipalId::new(1000), PageTree::new(site, PageId::new(1))).unwrap();
 //! let ok = store.transaction(|tx| {
 //!     tx.authorize::<EditContent>(me, ResourceRef::Page(site, PageId::new(1))).map(|_| ())
 //! });
@@ -157,6 +157,15 @@ pub enum AuditAction {
         /// Number of pages that moved (the page and its descendants).
         pages: usize,
     },
+    /// A site was registered (setup).
+    AddSite,
+    /// The policy was replaced (setup).
+    ReplacePolicy {
+        /// Previous policy version.
+        from: PolicyVersion,
+        /// New policy version.
+        to: PolicyVersion,
+    },
 }
 
 /// One entry of the audit trail.
@@ -166,8 +175,8 @@ pub struct AuditEntry {
     pub principal: PrincipalId,
     /// Which permission was used.
     pub permission: &'static str,
-    /// On which resource.
-    pub resource: ResourceRef,
+    /// On which resource; `None` for installation-wide setup actions.
+    pub resource: Option<ResourceRef>,
     /// What happened.
     pub action: AuditAction,
     /// Resulting revision.
@@ -249,30 +258,58 @@ impl InMemoryContentStore {
         }
     }
 
-    /// Registers the page tree of a new site (setup; later done by migrations and the CLI).
+    /// Registers the page tree of a new site. Setup only (migrations, CLI); `by` is the
+    /// operator recorded in the audit trail.
     ///
     /// # Errors
     ///
     /// [`StoreError::SiteExists`] if the site is already known; an existing tree is never
-    /// replaced.
-    pub fn add_site(&mut self, tree: PageTree) -> Result<(), StoreError> {
-        if self.trees.contains_key(&tree.site()) {
+    /// replaced. [`StoreError::RevisionOverflow`].
+    pub fn add_site(&mut self, by: PrincipalId, tree: PageTree) -> Result<(), StoreError> {
+        let site = tree.site();
+        if self.trees.contains_key(&site) {
             return Err(StoreError::SiteExists);
         }
-        self.trees.insert(tree.site(), tree);
+        let revision = self.next_revision()?;
+        self.trees.insert(site, tree);
+        self.audit.push(AuditEntry {
+            principal: by,
+            permission: "setup.add_site",
+            resource: Some(ResourceRef::Site(site)),
+            action: AuditAction::AddSite,
+            revision,
+            policy_version: self.policy.version(),
+        });
         Ok(())
     }
 
-    /// Replaces the policy. Tokens issued under the old policy are refused afterwards.
+    /// Replaces the policy. Setup only (CLI, policy deployment); `by` is the operator
+    /// recorded in the audit trail. Tokens issued under the old policy are refused afterwards.
     ///
     /// # Errors
     ///
-    /// [`StoreError::StalePolicy`] unless the new version is greater than the current one.
-    pub fn replace_policy(&mut self, policy: PolicyEngine) -> Result<(), StoreError> {
-        if policy.version() <= self.policy.version() {
+    /// [`StoreError::StalePolicy`] unless the new version is greater than the current one;
+    /// [`StoreError::RevisionOverflow`]. A refused replacement is not audited.
+    pub fn replace_policy(
+        &mut self,
+        by: PrincipalId,
+        policy: PolicyEngine,
+    ) -> Result<(), StoreError> {
+        let from = self.policy.version();
+        let to = policy.version();
+        if to <= from {
             return Err(StoreError::StalePolicy);
         }
+        let revision = self.next_revision()?;
         self.policy = policy;
+        self.audit.push(AuditEntry {
+            principal: by,
+            permission: "setup.replace_policy",
+            resource: None,
+            action: AuditAction::ReplacePolicy { from, to },
+            revision,
+            policy_version: to,
+        });
         Ok(())
     }
 
@@ -287,19 +324,22 @@ impl InMemoryContentStore {
         f: impl for<'b> FnOnce(&mut Transaction<'b, '_>) -> Result<R, E>,
     ) -> Result<R, E> {
         let mut working = self.clone();
+        // The revision counter lives outside the working copy, so numbers handed out in a
+        // transaction that fails or panics are never handed out again.
+        let revisions = &mut self.last_revision;
         let result = with_brand(|brand| {
             let mut tx = Transaction {
                 store: &mut working,
+                revisions,
                 brand,
             };
             f(&mut tx)
         });
-        // Revision numbers are never reused, also not after a rollback.
-        let last_revision = working.last_revision;
         if result.is_ok() {
+            let last_revision = self.last_revision;
             *self = working;
+            self.last_revision = last_revision;
         }
-        self.last_revision = self.last_revision.max(last_revision);
         result
     }
 
@@ -322,12 +362,7 @@ impl InMemoryContentStore {
     }
 
     fn next_revision(&mut self) -> Result<Revision, StoreError> {
-        let next = self
-            .last_revision
-            .checked_add(1)
-            .ok_or(StoreError::RevisionOverflow)?;
-        self.last_revision = next;
-        Ok(Revision(next))
+        next_revision(&mut self.last_revision)
     }
 
     /// Re-checks everything a token's decision rested on. Returns the token's page.
@@ -382,7 +417,7 @@ impl InMemoryContentStore {
         self.audit.push(AuditEntry {
             principal: auth.principal(),
             permission: P::NAME,
-            resource: auth.resource(),
+            resource: Some(auth.resource()),
             action,
             revision,
             policy_version: auth.policy_version(),
@@ -390,10 +425,17 @@ impl InMemoryContentStore {
     }
 }
 
+fn next_revision(counter: &mut u64) -> Result<Revision, StoreError> {
+    let next = counter.checked_add(1).ok_or(StoreError::RevisionOverflow)?;
+    *counter = next;
+    Ok(Revision(next))
+}
+
 /// A transaction of the in-memory store. Tokens carry the transaction's brand `'b`.
 #[derive(Debug)]
 pub struct Transaction<'b, 's> {
     store: &'s mut InMemoryContentStore,
+    revisions: &'s mut u64,
     brand: Brand<'b>,
 }
 
@@ -463,22 +505,22 @@ impl<'b> Transaction<'b, '_> {
         {
             return Err(StoreError::SlugTaken);
         }
-        let revision = self.store.next_revision()?;
+        let revision = next_revision(self.revisions)?;
         self.store.pages.insert((site, page), (revision, record));
         self.store.audit(auth, AuditAction::SavePage, revision);
         Ok(revision)
     }
 
-    /// Moves the token's page, with its subtree, below the page of `target`.
+    /// Moves the token's page, with its subtree, below the page of `target` (ADR 0009).
     ///
     /// # Errors
     ///
     /// Any [`StoreError`] from the re-check of both tokens; [`StoreError::SiteMismatch`] if
     /// the tokens are for different sites or principals; [`StoreError::NotPermitted`] if the
-    /// principal may not edit every page of the subtree or may not move the page at its new
-    /// position; [`StoreError::TreeRefused`]; [`StoreError::SlugTaken`]. The tree may already
-    /// be changed when an error is returned; the surrounding transaction is rolled back when
-    /// the closure returns the error.
+    /// principal may not edit every page of the subtree, would gain any permission on a
+    /// moved page, or may not move the page at its new position; [`StoreError::TreeRefused`];
+    /// [`StoreError::SlugTaken`]. On error nothing changes, even if the caller ignores the
+    /// error: the move is computed on a copy of the tree and applied only at the end.
     pub fn move_page(
         &mut self,
         auth: &Authorized<'b, MovePage>,
@@ -493,32 +535,42 @@ impl<'b> Transaction<'b, '_> {
         let tree = self.store.trees.get(&site).ok_or(StoreError::UnknownSite)?;
         let from = tree.parent(page).ok_or(StoreError::TreeRefused)?;
         let subtree = tree.subtree(page).map_err(|_| StoreError::TreeRefused)?;
-        // Moving changes who may edit the moved pages, so the principal must be allowed to
-        // edit every one of them.
-        for &moved in &subtree {
-            self.authorize::<EditContent>(principal, ResourceRef::Page(site, moved))
-                .map(drop)
-                .map_err(|_| StoreError::NotPermitted)?;
+        if let Some(record) = self.store.page(site, page)
+            && self
+                .store
+                .slug_taken(site, page, Some(new_parent), record.slug().as_str())
+        {
+            return Err(StoreError::SlugTaken);
         }
-        if let Some(record) = self.store.page(site, page) {
-            let slug = record.slug().as_str().to_owned();
-            if self.store.slug_taken(site, page, Some(new_parent), &slug) {
-                return Err(StoreError::SlugTaken);
+
+        let mut moved_tree = tree.clone();
+        moved_tree
+            .move_page(page, new_parent)
+            .map_err(|_| StoreError::TreeRefused)?;
+        let policy = &self.store.policy;
+        for &moved in &subtree {
+            let resource = ResourceRef::Page(site, moved);
+            let before = policy.effective_permissions(tree, principal, resource);
+            // Rule 3: only pages the principal may edit are moved.
+            if !before.contains(EditContent::NAME) {
+                return Err(StoreError::NotPermitted);
+            }
+            // A move must not grant any permission on a moved page that was not held before.
+            let after = policy.effective_permissions(&moved_tree, principal, resource);
+            if !after.is_subset(&before) {
+                return Err(StoreError::NotPermitted);
             }
         }
-        let tree = self
-            .store
-            .trees
-            .get_mut(&site)
-            .ok_or(StoreError::UnknownSite)?;
-        tree.move_page(page, new_parent)
-            .map_err(|_| StoreError::TreeRefused)?;
-        // The principal must still be allowed to move the page where it now is; otherwise
-        // the move would take it out of the principal's own reach.
-        self.authorize::<MovePage>(principal, ResourceRef::Page(site, page))
-            .map(drop)
-            .map_err(|_| StoreError::NotPermitted)?;
-        let revision = self.store.next_revision()?;
+        // Rule 4: the page must stay within the principal's move area.
+        let still_movable = policy
+            .effective_permissions(&moved_tree, principal, ResourceRef::Page(site, page))
+            .contains(MovePage::NAME);
+        if !still_movable {
+            return Err(StoreError::NotPermitted);
+        }
+
+        let revision = next_revision(self.revisions)?;
+        self.store.trees.insert(site, moved_tree);
         self.store.audit(
             auth,
             AuditAction::MovePage {
@@ -539,7 +591,7 @@ mod tests {
         DeploymentBase, PageInput, PageSchemaSpec, SchemaVersion, TextLimits, Untrusted,
         validate_page,
     };
-    use bastioncms_warden::{Grant, Scope};
+    use bastioncms_warden::{Grant, PublishContent, Scope};
 
     const SITE: SiteId = SiteId::new(1);
     const OTHER_SITE: SiteId = SiteId::new(2);
@@ -551,7 +603,17 @@ mod tests {
     const IMPRESSUM: PageId = PageId::new(40);
     const EDITOR: PrincipalId = PrincipalId::new(7);
     const OTHER: PrincipalId = PrincipalId::new(8);
+    const OPERATOR: PrincipalId = PrincipalId::new(1000);
     const SCHEMA: SchemaVersion = SchemaVersion::new(1);
+
+    /// Audit entries of content actions (without the setup entries of `store_with`).
+    fn content_audit(store: &InMemoryContentStore) -> Vec<&AuditEntry> {
+        store
+            .audit_trail()
+            .iter()
+            .filter(|entry| entry.principal != OPERATOR)
+            .collect()
+    }
 
     /// root ── presse ── 2026
     ///      ├─ karriere ── jobs
@@ -591,8 +653,8 @@ mod tests {
     fn store_with(grants: Vec<Grant>) -> InMemoryContentStore {
         let mut store =
             InMemoryContentStore::new(PolicyEngine::new(PolicyVersion::new(1), grants), schema());
-        store.add_site(tree(SITE)).unwrap();
-        store.add_site(tree(OTHER_SITE)).unwrap();
+        store.add_site(OPERATOR, tree(SITE)).unwrap();
+        store.add_site(OPERATOR, tree(OTHER_SITE)).unwrap();
         store
     }
 
@@ -672,11 +734,11 @@ mod tests {
         );
         assert!(store.page(SITE, PRESSE).is_none());
         assert_eq!(
-            store.audit_trail(),
-            &[AuditEntry {
+            content_audit(&store),
+            vec![&AuditEntry {
                 principal: EDITOR,
                 permission: "content.edit",
-                resource: page(PRESSE_2026),
+                resource: Some(page(PRESSE_2026)),
                 action: AuditAction::SavePage,
                 revision,
                 policy_version: PolicyVersion::new(1),
@@ -691,7 +753,7 @@ mod tests {
             save(&mut store, OTHER, PRESSE, record("x")),
             Err(StoreError::NotPermitted)
         );
-        assert!(store.audit_trail().is_empty());
+        assert!(content_audit(&store).is_empty());
     }
 
     #[test]
@@ -712,7 +774,7 @@ mod tests {
             save(&mut store, EDITOR, PRESSE, foreign),
             Err(StoreError::SiteMismatch)
         );
-        assert!(store.audit_trail().is_empty());
+        assert!(content_audit(&store).is_empty());
     }
 
     #[test]
@@ -739,7 +801,7 @@ mod tests {
             save(&mut store, EDITOR, PRESSE, record),
             Err(StoreError::UnknownLinkTarget)
         );
-        assert!(store.audit_trail().is_empty());
+        assert!(content_audit(&store).is_empty());
     }
 
     #[test]
@@ -774,7 +836,7 @@ mod tests {
             tx.save_page(&auth, record("x"))
         });
         assert_eq!(result, Err(StoreError::StalePolicy));
-        assert!(store.audit_trail().is_empty());
+        assert!(content_audit(&store).is_empty());
     }
 
     #[test]
@@ -782,13 +844,16 @@ mod tests {
         let mut store = store_with(site_editor());
         for stale in [0, 1] {
             assert_eq!(
-                store.replace_policy(PolicyEngine::new(PolicyVersion::new(stale), vec![])),
+                store.replace_policy(
+                    OPERATOR,
+                    PolicyEngine::new(PolicyVersion::new(stale), vec![])
+                ),
                 Err(StoreError::StalePolicy)
             );
         }
         assert!(
             store
-                .replace_policy(PolicyEngine::new(PolicyVersion::new(2), vec![]))
+                .replace_policy(OPERATOR, PolicyEngine::new(PolicyVersion::new(2), vec![]))
                 .is_ok()
         );
         assert_eq!(
@@ -802,7 +867,10 @@ mod tests {
         let mut store = store_with(site_editor());
         let mut forged = PageTree::new(SITE, ROOT);
         forged.insert(KARRIERE, ROOT).unwrap();
-        assert_eq!(store.add_site(forged), Err(StoreError::SiteExists));
+        assert_eq!(
+            store.add_site(OPERATOR, forged),
+            Err(StoreError::SiteExists)
+        );
         assert!(store.tree(SITE).unwrap().contains(PRESSE));
     }
 
@@ -842,7 +910,7 @@ mod tests {
             Err(StoreError::NotPermitted)
         );
         assert_eq!(store.tree(SITE).unwrap().parent(KARRIERE), Some(ROOT));
-        assert!(store.audit_trail().is_empty());
+        assert!(content_audit(&store).is_empty());
     }
 
     #[test]
@@ -887,7 +955,82 @@ mod tests {
             Err(StoreError::NotPermitted)
         );
         assert_eq!(store.tree(SITE).unwrap().parent(PRESSE_2026), Some(PRESSE));
-        assert!(store.audit_trail().is_empty());
+        assert!(content_audit(&store).is_empty());
+    }
+
+    #[test]
+    fn refused_move_is_not_committed_even_if_the_caller_ignores_the_error() {
+        let mut store = store_with(vec![
+            Grant::new::<MovePage>(EDITOR, Scope::Subtree(SITE, PRESSE)),
+            Grant::new::<MovePage>(EDITOR, Scope::Page(SITE, IMPRESSUM)),
+            Grant::new::<EditContent>(EDITOR, Scope::Site(SITE)),
+        ]);
+        let result = store.transaction(|tx| {
+            let mv = tx.authorize::<MovePage>(EDITOR, page(PRESSE_2026)).unwrap();
+            let target = tx.authorize::<MovePage>(EDITOR, page(IMPRESSUM)).unwrap();
+            let refused = tx.move_page(&mv, &target);
+            assert_eq!(refused, Err(StoreError::NotPermitted));
+            Ok::<(), StoreError>(())
+        });
+        assert!(result.is_ok());
+        assert_eq!(store.tree(SITE).unwrap().parent(PRESSE_2026), Some(PRESSE));
+        assert!(content_audit(&store).is_empty());
+    }
+
+    #[test]
+    fn move_must_not_grant_publish_rights() {
+        let mut store = store_with(vec![
+            Grant::new::<EditContent>(EDITOR, Scope::Site(SITE)),
+            Grant::new::<MovePage>(EDITOR, Scope::Site(SITE)),
+            Grant::new::<PublishContent>(EDITOR, Scope::Subtree(SITE, PRESSE)),
+        ]);
+        assert_eq!(
+            move_to(&mut store, KARRIERE, PRESSE),
+            Err(StoreError::NotPermitted)
+        );
+        assert_eq!(store.tree(SITE).unwrap().parent(KARRIERE), Some(ROOT));
+    }
+
+    #[test]
+    fn move_must_not_grant_move_rights_on_descendants() {
+        let mut store = store_with(vec![
+            Grant::new::<EditContent>(EDITOR, Scope::Site(SITE)),
+            Grant::new::<MovePage>(EDITOR, Scope::Subtree(SITE, PRESSE)),
+            Grant::new::<MovePage>(EDITOR, Scope::Page(SITE, KARRIERE)),
+        ]);
+        assert_eq!(
+            move_to(&mut store, KARRIERE, PRESSE),
+            Err(StoreError::NotPermitted)
+        );
+    }
+
+    #[test]
+    fn setup_actions_are_audited() {
+        let mut store = store_with(site_editor());
+        let setup: Vec<_> = store
+            .audit_trail()
+            .iter()
+            .filter(|entry| entry.principal == OPERATOR)
+            .map(|entry| entry.action)
+            .collect();
+        assert_eq!(setup, vec![AuditAction::AddSite, AuditAction::AddSite]);
+        store
+            .replace_policy(OPERATOR, PolicyEngine::new(PolicyVersion::new(2), vec![]))
+            .unwrap();
+        assert_eq!(
+            store.audit_trail().last().unwrap().action,
+            AuditAction::ReplacePolicy {
+                from: PolicyVersion::new(1),
+                to: PolicyVersion::new(2)
+            }
+        );
+        let entries = store.audit_trail().len();
+        let _ = store.replace_policy(OPERATOR, PolicyEngine::new(PolicyVersion::new(2), vec![]));
+        assert_eq!(
+            store.audit_trail().len(),
+            entries,
+            "refused replacement is not audited"
+        );
     }
 
     #[test]
@@ -934,7 +1077,7 @@ mod tests {
         });
         assert_eq!(result, Err(StoreError::StaleTree));
         assert_eq!(store.tree(SITE).unwrap().parent(KARRIERE), Some(ROOT));
-        assert!(store.audit_trail().is_empty());
+        assert!(content_audit(&store).is_empty());
     }
 
     // --- transactions --------------------------------------------------------------------
@@ -949,7 +1092,7 @@ mod tests {
         });
         assert!(result.is_err());
         assert!(store.page(SITE, PRESSE).is_none());
-        assert!(store.audit_trail().is_empty());
+        assert!(content_audit(&store).is_empty());
     }
 
     #[test]
@@ -966,7 +1109,12 @@ mod tests {
         }));
         assert!(outcome.is_err());
         assert!(store.page(SITE, PRESSE).is_none());
-        assert!(store.audit_trail().is_empty());
+        assert!(content_audit(&store).is_empty());
+        // the number handed out before the panic is not handed out again
+        assert_eq!(
+            save(&mut store, EDITOR, PRESSE, record("b")).unwrap().get(),
+            4
+        );
     }
 
     #[test]
@@ -978,8 +1126,9 @@ mod tests {
             Err(StoreError::StaleSchema)
         });
         assert!(lost.is_err());
+        let lost_number = 3; // two setup entries, then the rolled-back save
         let next = save(&mut store, EDITOR, PRESSE, record("b")).unwrap();
-        assert_eq!(next.get(), 2);
+        assert_eq!(next.get(), lost_number + 1);
     }
 
     #[test]
@@ -988,6 +1137,6 @@ mod tests {
         let first = save(&mut store, EDITOR, PRESSE, record("a")).unwrap();
         let second = save(&mut store, EDITOR, PRESSE, record("b")).unwrap();
         assert!(second > first);
-        assert_eq!(store.audit_trail().len(), 2);
+        assert_eq!(content_audit(&store).len(), 2);
     }
 }

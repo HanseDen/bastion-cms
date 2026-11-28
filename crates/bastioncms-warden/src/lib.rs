@@ -127,7 +127,7 @@
 //! ```
 
 use core::marker::PhantomData;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bastioncms_domain::{
     MAX_TREE_DEPTH, PageId, PageTree, PrincipalId, ResourceRef, SiteId, TreeVersion,
@@ -555,6 +555,40 @@ impl PolicyEngine {
                 .extend(role_rules.iter().copied());
         }
         Ok(engine)
+    }
+
+    /// Names of all permissions `principal` holds on `resource` according to `tree`.
+    ///
+    /// # Security
+    ///
+    /// This issues no token. It exists for checks that compare rights before and after a
+    /// structural change (a move must not grant any permission that was not held before),
+    /// and covers every permission automatically because it is computed from the rules.
+    #[must_use]
+    pub fn effective_permissions(
+        &self,
+        tree: &PageTree,
+        principal: PrincipalId,
+        resource: ResourceRef,
+    ) -> BTreeSet<&'static str> {
+        if tree.site() != resource.site() {
+            return BTreeSet::new();
+        }
+        if let ResourceRef::Page(_, page) = resource
+            && !tree.contains(page)
+        {
+            return BTreeSet::new();
+        }
+        self.rules
+            .get(&principal)
+            .map(|rules| {
+                rules
+                    .iter()
+                    .filter(|rule| rule.scope.covers(resource, tree).is_some())
+                    .map(|rule| rule.permission)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Checks whether `principal` may perform `P` on `resource`.
@@ -1217,6 +1251,34 @@ mod basis_tests {
                 .map(|token| token.policy_version())
         });
         assert_eq!(version, Ok(PolicyVersion::new(7)));
+    }
+
+    #[test]
+    fn effective_permissions_follow_the_rules_and_the_tree() {
+        let engine = PolicyEngine::new(
+            PolicyVersion::new(1),
+            vec![
+                Grant::new::<EditContent>(ALICE, Scope::Site(SITE)),
+                Grant::new::<PublishContent>(ALICE, Scope::Subtree(SITE, Y2026)),
+            ],
+        );
+        let tree = tree();
+        let at = |page| engine.effective_permissions(&tree, ALICE, ResourceRef::Page(SITE, page));
+        assert_eq!(
+            at(NOVEMBER),
+            BTreeSet::from(["content.edit", "content.publish"])
+        );
+        assert_eq!(at(PRESSE), BTreeSet::from(["content.edit"]));
+        assert!(
+            engine
+                .effective_permissions(&tree, PrincipalId::new(99), ResourceRef::Page(SITE, PRESSE))
+                .is_empty()
+        );
+        assert!(
+            engine
+                .effective_permissions(&tree, ALICE, ResourceRef::Page(SITE, PageId::new(999)))
+                .is_empty()
+        );
     }
 
     #[test]

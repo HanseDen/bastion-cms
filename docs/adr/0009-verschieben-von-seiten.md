@@ -20,7 +20,14 @@ Eine Seite darf nur verschoben werden, wenn der Prinzipal
    Bearbeitungsrecht),
 3. `EditContent` auf **jeder** Seite des verschobenen Teilbaums hat (man verschiebt nur, was
    man selbst bearbeiten darf),
-4. nach dem Verschieben weiterhin `MovePage` auf der Seite an ihrer neuen Position hat.
+4. nach dem Verschieben weiterhin `MovePage` auf der Seite an ihrer neuen Position hat,
+5. durch das Verschieben auf keiner verschobenen Seite eine Permission gewinnt, die er vorher
+   nicht hatte (Rechte danach ⊆ Rechte vorher, über alle Permissions; berechnet aus den
+   Regeln, damit neue Permissions automatisch erfasst sind).
+
+Das Verschieben wird auf einer Kopie des Baums berechnet und erst nach allen Prüfungen
+übernommen; ein abgelehntes Verschieben ändert nichts, auch wenn der Aufrufer den Fehler
+ignoriert.
 
 Beide Tokens müssen zum selben Prinzipal und zur selben Site gehören. Der Audit-Eintrag
 enthält alten und neuen Elternknoten und die Zahl der verschobenen Seiten.
@@ -30,14 +37,20 @@ enthält alten und neuen Elternknoten und die Zahl der verschobenen Seiten.
 - Schließt die Szenarien A (Struktur-Recht plus Teilbaum-Recht holt fremde Seiten in den
   eigenen Bereich), B (Teilbaum mit nicht bearbeitbaren Nachkommen) und C (nur
   Bearbeitungsrecht auf dem Ziel) aus der Review; Negativtests in `bastioncms-keep`.
+- Regel 5 verhindert, dass der Verschiebende sich z. B. `PublishContent`, `ReadDraft` oder
+  `MovePage` auf Nachkommen verschafft (Nachprüfung der Review von P0-07).
 - Rechte Dritter ändern sich weiterhin durch jedes erlaubte Verschieben (Teilbaum-Grants
-  folgen der Position). Das ist gewollt und im Audit nachvollziehbar.
+  folgen der Position): Wer Rechte auf den Ziel-Teilbaum hat, gewinnt sie an den
+  verschobenen Seiten. Das ist gewollt, aber eine Absprache zwischen zwei Prinzipalen
+  (A verschiebt, B veröffentlicht) bleibt möglich; dagegen hilft nur ein Vier-Augen-Prinzip
+  für Verschiebungen. Jede Verschiebung ist im Audit nachvollziehbar.
 
 ## Konsequenzen
 
 - Strukturelle Arbeit braucht eine eigene Rolle mit `MovePage` auf den betroffenen Bereichen.
-- Die Prüfung von Regel 3 kostet O(Größe des Teilbaums); bei sehr großen Teilbäumen kann ein
-  Verschieben teuer sein.
+- In der Referenz-Implementierung kostet ein Verschieben O(n·d) für die Ermittlung des
+  Teilbaums plus eine Rechteberechnung pro verschobener Seite. Die PostgreSQL-Implementierung
+  braucht einen Index der Kinder bzw. eine rekursive Abfrage.
 
 ## Verworfene Alternativen
 
