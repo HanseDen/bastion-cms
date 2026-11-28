@@ -6,7 +6,7 @@ members = ["crates/*"]
 version = "0.0.1"
 edition = "2024"
 rust-version = "1.97"
-license = "AGPL-3.0-only" # Platzhalter, siehe offene Entscheidung "Lizenz und Governance"
+license = "Apache-2.0 OR MIT" # ADR 0008
 publish = false
 
 # Neue Abhängigkeiten nur nach Freigabe (siehe CLAUDE.md und deps-allowlist.txt).

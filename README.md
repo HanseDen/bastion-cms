@@ -4,11 +4,18 @@ Ein CMS in Rust mit dem Ziel, die Angriffsfläche so klein wie möglich zu halte
 Extensions laufen ausschließlich als WebAssembly-Komponenten in einer Sandbox.
 Status: Phase 0 (Beweis der These), nicht für den Produktivbetrieb.
 
+BastionCMS ist Open Source unter **Apache-2.0 OR MIT**. Beiträge sind willkommen,
+siehe [`CONTRIBUTING.md`](CONTRIBUTING.md).
+
+> *English:* BastionCMS is an open-source CMS written in Rust that aims to rule out whole
+> classes of vulnerabilities by design. Extensions run only as sandboxed WebAssembly
+> components with explicit capabilities. Project documentation is in German; code and
+> API docs are in English. Licensed under Apache-2.0 OR MIT.
+
 ## Einstieg
 
 ```bash
-git init && git add -A && git commit -m "Starter: Workspace und Guardrails"
-cargo install --locked cargo-deny     # einmalig
+cargo install --locked cargo-deny     # einmalig, Pflicht für verify.sh
 scripts/verify.sh                     # muss gruen sein
 ```
 
@@ -27,6 +34,8 @@ Dann in Claude Code mit der ersten offenen Aufgabe aus `docs/plan/phase-0.md` be
 | `.claude/settings.json` | Berechtigungen und Hooks für Claude Code |
 | `.claude/agents/` | Subagents `security-reviewer` und `threat-test-author` |
 | `deps-allowlist.txt`, `c-deps-allowlist.txt` | freigegebene Abhängigkeiten |
+| `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md` | Regeln für Beiträge (DCO), Verhaltenskodex |
+| `LICENSE-APACHE`, `LICENSE-MIT` | Lizenztexte |
 
 ## Was die Guardrails erzwingen
 
@@ -43,4 +52,15 @@ Sicherheitsgrenze. Die eigentliche Absicherung bleiben Compiler, Tests und dein 
 
 ## Sicherheitslücken melden
 
-Siehe `SECURITY.md`.
+Bitte vertraulich über GitHub Private Vulnerability Reporting, siehe [`SECURITY.md`](SECURITY.md).
+
+## Lizenz
+
+Lizenziert unter einer der folgenden Lizenzen, nach deiner Wahl:
+
+- Apache License, Version 2.0 ([`LICENSE-APACHE`](LICENSE-APACHE))
+- MIT License ([`LICENSE-MIT`](LICENSE-MIT))
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion
+in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above,
+without any additional terms or conditions.

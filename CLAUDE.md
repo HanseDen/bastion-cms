@@ -2,8 +2,8 @@
 
 BastionCMS ist ein CMS in Rust (Stil TYPO3/Drupal/WordPress), dessen oberstes Ziel
 **die Sicherheit des Gesamtsystems** ist. Extensions laufen ausschließlich als
-WebAssembly-Komponenten in einer Sandbox. Das Projekt ist ein privates Forschungsprojekt:
-Es soll zeigen, dass sich die Angriffsfläche eines CMS architektonisch klein halten lässt.
+WebAssembly-Komponenten in einer Sandbox. Das Projekt ist ein Open-Source-Projekt
+(Apache-2.0 OR MIT, ADR 0008) mit Forschungscharakter: Es soll zeigen, dass sich die Angriffsfläche eines CMS architektonisch klein halten lässt.
 
 Die vollständige Architektur steht in `docs/architecture.md`. Der aktuelle Arbeitsplan
 steht in `docs/plan/`. Entscheidungen werden in `docs/adr/` festgehalten.
@@ -161,3 +161,7 @@ cargo deny check                  # Advisories, Lizenzen, Quellen (Pflicht, veri
 - Code, Bezeichner und Doc-Kommentare auf Englisch; Projektdokumentation auf Deutsch.
 - Edition 2024, `rustfmt`-Standard.
 - Commit-Nachrichten: `<crate>: <was> (<Aufgabe P0-xx>)`.
+- Beiträge laufen unter DCO (`CONTRIBUTING.md`). Claude Code setzt **nie** ein `Signed-off-by`;
+  das bestätigt der Mensch nach eigenem Review (`git commit -s` bzw. `git commit --amend -s`).
+- Das Repository ist öffentlich: keine personenbezogenen Daten, internen Hostnamen oder
+  Zugangsdaten in Code, Doku, Tests oder Commit-Nachrichten.

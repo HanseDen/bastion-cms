@@ -585,7 +585,7 @@ Die Architektur deckt die großen Angriffsklassen bereits ab. Die folgenden Funk
 | Konfigurationsprofile für BSI-Grundschutz bzw. höheren Schutzbedarf (z. B. Backend nur intern, statischer Export erzwungen) | Schneller Nachweis für Behörden und KRITIS | nach 1.0 |
 | VEX-Dokumente zu jeder SBOM (welche gemeldeten Schwachstellen tatsächlich ausnutzbar sind) | Weniger Fehlalarme bei Kunden-Scans | nach 1.0 |
 
-**Regulatorik: Cyber Resilience Act.** Seit dem 11.09.2026 müssen Hersteller von Produkten mit digitalen Elementen aktiv ausgenutzte Schwachstellen und schwere Vorfälle melden, die volle Anwendung folgt am 11.12.2027. Nicht monetarisierte freie Software fällt nicht darunter, für Open-Source-Stewards gelten ab 11.12.2027 eingeschränkte Meldepflichten ([Travers Smith](https://www.traverssmith.com/knowledge/knowledge-container/the-eu-cyber-resilience-acts-vulnerability-and-incident-reporting-requirements-are-now-live/), [TechTarget](https://www.techtarget.com/cybersecurity/feature/EU-Cyber-Resilience-Act-reporting-What-CISOs-need-to-know?amp=1)). Wird BastionCMS kommerziell angeboten (Support, Hosting, Enterprise-Edition), gilt der Anbieter als Hersteller. Der Prozess für Sicherheitslücken, SBOM und die Patch-Ziele dieses Konzepts sind darauf bereits ausgelegt. Die Rollenfrage (Hersteller oder Steward) gehört zur offenen Entscheidung über Lizenz und Governance.
+**Regulatorik: Cyber Resilience Act.** Seit dem 11.09.2026 müssen Hersteller von Produkten mit digitalen Elementen aktiv ausgenutzte Schwachstellen und schwere Vorfälle melden, die volle Anwendung folgt am 11.12.2027. Nicht monetarisierte freie Software fällt nicht darunter, für Open-Source-Stewards gelten ab 11.12.2027 eingeschränkte Meldepflichten ([Travers Smith](https://www.traverssmith.com/knowledge/knowledge-container/the-eu-cyber-resilience-acts-vulnerability-and-incident-reporting-requirements-are-now-live/), [TechTarget](https://www.techtarget.com/cybersecurity/feature/EU-Cyber-Resilience-Act-reporting-What-CISOs-need-to-know?amp=1)). Wird BastionCMS kommerziell angeboten (Support, Hosting, Enterprise-Edition), gilt der Anbieter als Hersteller. Der Prozess für Sicherheitslücken, SBOM und die Patch-Ziele dieses Konzepts sind darauf bereits ausgelegt. BastionCMS ist Open Source unter Apache-2.0 OR MIT (ADR 0008); die Rollenfrage (Hersteller oder Steward) hängt an der noch offenen Entscheidung über den Träger.
 
 ## Datenhaltung in PostgreSQL
 
@@ -794,7 +794,8 @@ Die Umsetzung beginnt mit den Teilen, die am schwersten nachzurüsten sind: Exte
 - [x] Gemeinsamer Cache: Valkey bzw. Redis (ADR 0003).
 - [ ] Autorisierung an die Schreibtransaktion binden, `Validated<T>` an den Kontext (ADR 0007, vorgeschlagen).
 - [ ] Speicher-Allocator im Image (musl-Standard oder Alternative mit C-Code), Entscheidung nach dem ersten Lasttest.
-- [ ] Lizenz und Governance: Copyleft (GPL/AGPL) wie TYPO3 und WordPress oder freizügig (Apache-2.0/MIT); Stiftung oder Firma als Träger.
+- [x] Lizenz: Open Source unter Apache-2.0 OR MIT, Beiträge per DCO (ADR 0008).
+- [ ] Governance: Stiftung, Verein oder Firma als Träger (relevant für die Rolle nach dem Cyber Resilience Act).
 - [ ] Extension-Registry: zentral öffentlich, nur privat pro Organisation oder beides.
 - [ ] Zielgruppe der ersten Version: Behörden und KRITIS (strengere Standards, z. B. BSI-Grundschutz) oder allgemeine Unternehmenswebsites.
 
