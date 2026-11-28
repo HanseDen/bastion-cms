@@ -24,6 +24,46 @@
 //! let forged = Validated::new(String::from("<script>alert(1)</script>"));
 //! ```
 //!
+//! A link can only come out of [`validate_link`] or [`validate_page`]:
+//!
+//! ```compile_fail,E0603
+//! use bastioncms_portcullis::SafeLink;
+//! let forged = SafeLink(todo!());
+//! ```
+//!
+//! Validated types cannot be deserialized directly, bypassing the firewall. `String` is
+//! deserializable, so this would compile if `Validated<T>` had a blanket `Deserialize`:
+//!
+//! ```compile_fail,E0277
+//! use bastioncms_portcullis::Validated;
+//! let forged: Validated<String> = serde_json::from_str("\"x\"").unwrap();
+//! ```
+//!
+//! The renderer takes [`PlainText`] and [`SafeLink`] directly, so they must not be
+//! deserializable either:
+//!
+//! ```compile_fail,E0277
+//! let forged: bastioncms_portcullis::PlainText = serde_json::from_str("\"<script>\"").unwrap();
+//! ```
+//!
+//! ```compile_fail,E0277
+//! let forged: bastioncms_portcullis::SafeLink = serde_json::from_str("\"javascript:x\"").unwrap();
+//! ```
+//!
+//! ```compile_fail,E0277
+//! let forged: bastioncms_portcullis::Slug = serde_json::from_str("\"../x\"").unwrap();
+//! ```
+//!
+//! Slugs and external URLs cannot be constructed outside the firewall:
+//!
+//! ```compile_fail,E0603
+//! let forged = bastioncms_portcullis::Slug(String::from("../admin"));
+//! ```
+//!
+//! ```compile_fail,E0603
+//! let forged = bastioncms_portcullis::ExternalUrl(todo!());
+//! ```
+//!
 //! A [`PlainText`] can only come out of [`validate_plain_text`]:
 //!
 //! ```compile_fail,E0603
@@ -135,8 +175,22 @@ pub enum Rejection {
     UnassignedCharacter,
     /// Input contains more consecutive combining marks than allowed.
     TooManyCombiningMarks,
-    /// Input starts with a combining mark that would attach to preceding content.
+    /// Input contains a combining mark that would attach to preceding content.
     LeadingCombiningMark,
+    /// Input contains a space character other than U+0020.
+    UnusualWhitespace,
+    /// A link is malformed, relative, or uses a form that is not accepted.
+    InvalidLink,
+    /// A link uses a scheme outside the allowlist.
+    DisallowedScheme,
+    /// A link contains a user name or password.
+    UserInfoInLink,
+    /// A reference points to a page that is not part of the site.
+    UnknownReference,
+    /// A slug contains characters or hyphens that are not allowed.
+    InvalidSlug,
+    /// A value is not one of the allowed options.
+    NotAnOption,
 }
 
 impl core::fmt::Display for Rejection {
@@ -152,7 +206,14 @@ impl core::fmt::Display for Rejection {
             Self::VariationSelector => "input contains variation selectors",
             Self::UnassignedCharacter => "input contains unassigned or private-use characters",
             Self::TooManyCombiningMarks => "input contains too many combining marks",
-            Self::LeadingCombiningMark => "input starts with a combining mark",
+            Self::LeadingCombiningMark => "input contains a detached combining mark",
+            Self::UnusualWhitespace => "input contains unusual space characters",
+            Self::InvalidLink => "link is not valid",
+            Self::DisallowedScheme => "link scheme is not allowed",
+            Self::UserInfoInLink => "link must not contain user information",
+            Self::UnknownReference => "referenced page does not exist on this site",
+            Self::InvalidSlug => "slug may only contain a-z, 0-9 and single hyphens",
+            Self::NotAnOption => "value is not one of the allowed options",
         };
         f.write_str(message)
     }
@@ -160,8 +221,16 @@ impl core::fmt::Display for Rejection {
 
 impl core::error::Error for Rejection {}
 
+mod link;
+mod page;
 mod text;
 
+pub use link::{ExternalUrl, HARD_MAX_LINK_BYTES, LinkTarget, SafeLink, validate_link};
+pub use page::{
+    DeploymentBase, HARD_MAX_COMBINING_MARKS, HARD_MAX_OPTIONS, HARD_MAX_SLUG_LEN,
+    HARD_MAX_TEXT_BYTES, PageField, PageInput, PageRecord, PageRejection, PageSchema,
+    PageSchemaSpec, SchemaFingerprint, SchemaVersion, Slug, validate_page,
+};
 pub use text::{PlainText, Policy, TextLimits, validate_plain_text};
 
 #[cfg(test)]

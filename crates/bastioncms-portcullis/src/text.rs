@@ -18,9 +18,11 @@
 //!    the number of marks and joiners attached to one base character is limited.
 //!
 //! Only two groups of invisible characters can be allowed at all, and only in the
-//! positions where they have a legitimate use: joiners (U+200C, U+200D) for Persian,
-//! Indic scripts and emoji sequences, and the variation selectors U+FE0E, U+FE0F (after
-//! any base character) and U+E0100 to U+E01EF (after CJK ideographs).
+//! positions where they have a legitimate use: the zero width joiner between two emoji or
+//! after a virama, the zero width non-joiner between letters of Arabic-script or Indic
+//! blocks or after a virama, U+FE0E and U+FE0F directly after an emoji-capable base, and
+//! U+E0100 to U+E01EF directly after a CJK ideograph. Spaces other than U+0020 are always
+//! rejected, because they look the same and would make look-alike values.
 //!
 //! The result is NFC, contains no rejected character and is idempotent: validating an
 //! accepted value again yields the same value. Concatenating two accepted values is not
@@ -33,7 +35,9 @@
 //! (`<bdi>` or `dir="auto"`) is a task of the renderer.
 
 use unicode_normalization::UnicodeNormalization;
-use unicode_normalization::char::{is_combining_mark, is_public_assigned};
+use unicode_normalization::char::{
+    canonical_combining_class, is_combining_mark, is_public_assigned,
+};
 
 use crate::{Rejection, Untrusted, Validated};
 
@@ -160,15 +164,108 @@ fn is_default_ignorable(c: char) -> bool {
     )
 }
 
-/// Visible-looking but blank or placeholder characters that are not default ignorable.
-fn is_blank_or_placeholder(c: char) -> bool {
+/// Blank, placeholder and format characters that are not default ignorable but have no
+/// use in plain text fields.
+fn is_blank_or_format(c: char) -> bool {
     matches!(
         c,
         // Braille pattern blank
         '\u{2800}'
         // interlinear annotation characters and object replacement character
         | '\u{FFF9}'..='\u{FFFC}'
+        // prepended concatenation marks and other format characters (category Cf) that
+        // attach to whatever follows the value
+        | '\u{0600}'..='\u{0605}'
+        | '\u{06DD}'
+        | '\u{070F}'
+        | '\u{0890}'..='\u{0891}'
+        | '\u{08E2}'
+        | '\u{110BD}'
+        | '\u{110CD}'
+        | '\u{13430}'..='\u{1345F}'
     )
+}
+
+/// Characters that can carry an emoji presentation selector (an approximation of
+/// `Emoji` without the keycap bases, which are handled by [`is_keycap_base`]).
+fn is_emoji_base(c: char) -> bool {
+    is_pictographic(c)
+        || matches!(
+            c,
+            '\u{00A9}'
+                | '\u{00AE}'
+                | '\u{203C}'
+                | '\u{2049}'
+                | '\u{2122}'
+                | '\u{2139}'
+                | '\u{2194}'..='\u{21AA}'
+                | '\u{231A}'..='\u{23FF}'
+                | '\u{24C2}'
+                | '\u{25AA}'..='\u{25FE}'
+                | '\u{2934}'..='\u{2935}'
+                | '\u{2B05}'..='\u{2B55}'
+                | '\u{3030}'
+                | '\u{303D}'
+                | '\u{3297}'
+                | '\u{3299}'
+        )
+}
+
+/// Pictographs that take part in emoji ZWJ sequences.
+fn is_pictographic(c: char) -> bool {
+    matches!(c, '\u{2600}'..='\u{27BF}' | '\u{1F000}'..='\u{1FAFF}')
+}
+
+/// Bases of keycap sequences (`1` + U+FE0F + U+20E3).
+fn is_keycap_base(c: char) -> bool {
+    matches!(c, '#' | '*' | '0'..='9')
+}
+
+const COMBINING_KEYCAP: char = '\u{20E3}';
+
+/// Arabic-script and Indic blocks, where the zero width non-joiner is used.
+fn uses_non_joiner(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0600}'..='\u{06FF}'
+            | '\u{0750}'..='\u{077F}'
+            | '\u{08A0}'..='\u{08FF}'
+            | '\u{0900}'..='\u{0DFF}'
+            | '\u{FB50}'..='\u{FDFF}'
+            | '\u{FE70}'..='\u{FEFF}'
+    )
+}
+
+/// Virama (canonical combining class 9), after which joiners shape Indic conjuncts.
+fn is_virama(c: char) -> bool {
+    canonical_combining_class(c) == 9
+}
+
+/// Whether a joiner between `previous`, `last_base` (the last non-attaching character
+/// before it) and `next` is used the way it is meant to be.
+fn joiner_is_legitimate(
+    joiner: char,
+    previous: Option<char>,
+    last_base: Option<char>,
+    next: Option<char>,
+) -> bool {
+    let Some(next) = next else {
+        return false;
+    };
+    if attaches_to_base(next) || next.is_whitespace() {
+        return false;
+    }
+    let letter = |c: char| c.is_alphabetic() && uses_non_joiner(c);
+    let after_virama = previous.is_some_and(is_virama) && letter(next);
+    if joiner == ZWJ {
+        let emoji = last_base.is_some_and(is_pictographic)
+            && previous.is_some_and(|p| !is_joiner(p))
+            && is_pictographic(next);
+        emoji || after_virama
+    } else {
+        let script = previous.is_some_and(letter) && letter(next);
+        script || after_virama
+    }
 }
 
 fn is_line_separator(c: char) -> bool {
@@ -217,7 +314,11 @@ fn check_char(c: char, limits: &TextLimits) -> Result<(), Rejection> {
     if matches!(c, '\u{FE00}'..='\u{FE0D}') {
         return Err(Rejection::VariationSelector);
     }
-    if is_default_ignorable(c) || is_blank_or_placeholder(c) {
+    if c.is_whitespace() && c != ' ' {
+        // Other spaces look like U+0020 and would make look-alike values.
+        return Err(Rejection::UnusualWhitespace);
+    }
+    if is_default_ignorable(c) || is_blank_or_format(c) {
         return Err(Rejection::InvisibleCharacter);
     }
     if !is_public_assigned(c) {
@@ -238,24 +339,25 @@ fn allow_or(policy: Policy, rejection: Rejection) -> Result<(), Rejection> {
 /// passed [`check_char`].
 fn check_context(text: &str, limits: &TextLimits) -> Result<(), Rejection> {
     let mut previous: Option<char> = None;
+    let mut last_base: Option<char> = None;
     let mut attached: usize = 0;
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
-        let base = previous.filter(|p| !attaches_to_base(*p) && !p.is_whitespace());
+        // The base character directly before `c`, if `c` follows it without anything in
+        // between.
+        let direct_base = previous.filter(|p| !attaches_to_base(*p) && !p.is_whitespace());
         if is_joiner(c) {
-            let next_is_base = chars
-                .peek()
-                .is_some_and(|n| !attaches_to_base(*n) && !n.is_whitespace());
-            let previous_is_visible = previous.is_some_and(|p| !is_joiner(p) && !p.is_whitespace());
-            if !previous_is_visible || !next_is_base {
+            if !joiner_is_legitimate(c, previous, last_base, chars.peek().copied()) {
                 return Err(Rejection::InvisibleCharacter);
             }
         } else if is_presentation_selector(c) {
-            if base.is_none() {
+            let keycap =
+                direct_base.is_some_and(is_keycap_base) && chars.peek() == Some(&COMBINING_KEYCAP);
+            if !direct_base.is_some_and(is_emoji_base) && !keycap {
                 return Err(Rejection::VariationSelector);
             }
         } else if is_ideographic_selector(c) {
-            if !base.is_some_and(is_cjk_ideograph) {
+            if !direct_base.is_some_and(is_cjk_ideograph) {
                 return Err(Rejection::VariationSelector);
             }
         } else if is_combining_mark(c) {
@@ -272,6 +374,7 @@ fn check_context(text: &str, limits: &TextLimits) -> Result<(), Rejection> {
             }
         } else {
             attached = 0;
+            last_base = Some(c);
         }
         previous = Some(c);
     }
@@ -432,7 +535,10 @@ mod tests {
     fn rejects_empty_and_whitespace_only() {
         assert_eq!(check("").unwrap_err(), Rejection::Empty);
         assert_eq!(check("    ").unwrap_err(), Rejection::Empty);
-        assert_eq!(check("\u{3000}\u{A0}").unwrap_err(), Rejection::Empty);
+        assert_eq!(
+            check("\u{3000}\u{A0}").unwrap_err(),
+            Rejection::UnusualWhitespace
+        );
     }
 
     #[test]
@@ -454,6 +560,7 @@ mod tests {
             " \u{2800} ",
             "\u{FE0F}",
             "\u{3164}",
+            "\u{A0}",
         ] {
             assert!(check_with(bad, &permissive()).is_err(), "{bad:?}");
         }
@@ -564,6 +671,75 @@ mod tests {
     }
 
     #[test]
+    fn joiners_and_selectors_are_rejected_between_ordinary_letters() {
+        for bad in [
+            "ad\u{200D}min",
+            "pay\u{200C}pal",
+            "a\u{FE0F}dmin",
+            "a\u{FE0E}",
+            "\u{1F468}\u{200D}a",
+            "a\u{200D}\u{1F468}",
+            "\u{0645}\u{200C}a",
+            // digits and symbols are no emoji bases outside keycap sequences
+            "1\u{200D}2",
+            "20\u{200D}26",
+            "1\u{FE0F}",
+            "2\u{FE0F}0\u{FE0E}2",
+            "#\u{200D}1",
+            "\u{A9}\u{200D}\u{A9}",
+            // the non-joiner only between letters, not digits or punctuation
+            "\u{661}\u{200C}\u{662}",
+            "\u{645}\u{200C}\u{60C}",
+        ] {
+            assert!(check_with(bad, &permissive()).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn indic_conjunct_with_joiner_is_accepted() {
+        let conjunct = "\u{0915}\u{094D}\u{200D}\u{0937}";
+        assert_eq!(
+            check_with(conjunct, &permissive()).unwrap().get().as_str(),
+            conjunct
+        );
+    }
+
+    #[test]
+    fn rejects_spaces_other_than_the_ascii_space() {
+        for bad in [
+            "Max\u{A0}Mustermann",
+            "a\u{2009}b",
+            "a\u{3000}b",
+            "a\u{202F}b",
+            "a\u{1680}b",
+            "a\u{205F}b",
+        ] {
+            assert_eq!(
+                check_with(bad, &permissive()).unwrap_err(),
+                Rejection::UnusualWhitespace,
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_prepended_concatenation_marks() {
+        for bad in [
+            "abc\u{0600}",
+            "a\u{06DD}b",
+            "a\u{070F}b",
+            "a\u{110BD}",
+            "a\u{13430}b",
+        ] {
+            assert_eq!(
+                check_with(bad, &permissive()).unwrap_err(),
+                Rejection::InvisibleCharacter,
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
     fn joiners_are_rejected_at_the_edges_and_next_to_marks_or_space() {
         for bad in [
             "\u{200D}admin",
@@ -625,6 +801,8 @@ mod tests {
         assert!(check_with("\u{845B}\u{E0100}", &permissive()).is_ok());
         // keycap: digit, emoji presentation selector, combining enclosing keycap
         assert!(check_with("1\u{FE0F}\u{20E3}", &permissive()).is_ok());
+        assert!(check_with("#\u{FE0F}\u{20E3}", &permissive()).is_ok());
+        assert!(check_with("\u{A9}\u{FE0F}", &permissive()).is_ok());
     }
 
     #[test]
@@ -816,6 +994,13 @@ mod properties {
                 '\u{A0}',
                 '\u{3000}',
                 '\u{FB2C}',
+                '1',
+                '2',
+                '#',
+                '\u{20E3}',
+                '\u{A9}',
+                '\u{661}',
+                '\u{645}',
                 '\u{212B}',
                 '\u{430}',
                 '\u{845B}',
@@ -897,6 +1082,36 @@ mod properties {
                 }
                 if let Some(first) = out.chars().next() {
                     prop_assert!(!is_combining_mark(first) && !oracle_invisible(first));
+                }
+                // context guarantees (independent of check_context)
+                let chars: Vec<char> = out.chars().collect();
+                let mut run = 0_usize;
+                for (i, &c) in chars.iter().enumerate() {
+                    let prev = i.checked_sub(1).and_then(|p| chars.get(p)).copied();
+                    let next = chars.get(i.saturating_add(1)).copied();
+                    if matches!(c, '\u{200C}' | '\u{200D}') {
+                        prop_assert!(prev.is_some_and(|p| !p.is_whitespace()), "joiner after space");
+                        prop_assert!(next.is_some_and(|n| !n.is_whitespace() && !is_combining_mark(n)), "joiner before mark");
+                    }
+                    if matches!(c, '\u{FE0E}' | '\u{FE0F}') {
+                        prop_assert!(prev.is_some_and(|p| !is_combining_mark(p) && !p.is_whitespace() && !matches!(p, '\u{200C}' | '\u{200D}')), "selector without base");
+                    }
+                    if is_combining_mark(c) || matches!(c, '\u{200C}' | '\u{200D}') {
+                        run = run.saturating_add(1);
+                        prop_assert!(run <= limits.max_combining_marks, "too many attached");
+                    } else {
+                        run = 0;
+                    }
+                    prop_assert!(!c.is_whitespace() || matches!(c, ' ' | '\n' | '\t'), "unusual space");
+                    // independent oracle: invisible joiners and selectors never sit between
+                    // ASCII characters, except in a keycap sequence
+                    if matches!(c, '\u{200C}' | '\u{200D}' | '\u{FE0E}' | '\u{FE0F}') {
+                        let keycap = next == Some('\u{20E3}');
+                        let ascii_before = prev.is_some_and(|p| p.is_ascii());
+                        let ascii_after = next.is_none_or(|n| n.is_ascii());
+                        prop_assert!(keycap || !(ascii_before && ascii_after), "between ASCII");
+                    }
+                    prop_assert!(!matches!(c, '\u{0600}'..='\u{0605}' | '\u{2800}'), "format or blank");
                 }
                 if let Some(last) = out.chars().last() {
                     prop_assert!(!is_joiner(last), "joiner at the end");
