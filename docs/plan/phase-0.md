@@ -80,7 +80,7 @@ keine eigenen Permissions.
 
 **Bitte selbst lesen:** `crates/bastioncms-warden/src/lib.rs`.
 
-### ☐ P0-03 Warden: Seitenbaum-Teilbäume und Rollen
+### ☑ P0-03 Warden: Seitenbaum-Teilbäume und Rollen
 
 **Ziel:** Grants auf einen Teilbaum („alles unter /presse“) und Rollen als Bündel von Grants.
 
@@ -90,6 +90,11 @@ keine eigenen Permissions.
   Abstammungsprüfung mit Tiefenlimit und Zyklenerkennung, keine I/O). P0-08 baut darauf auf.
 - Rollen sind Daten, keine Codepfade; eine Rolle ohne Grants erlaubt nichts.
 - Token nach ADR 0007 an die Schreibtransaktion binden (sonst TOCTOU beim Verschieben von Seiten).
+
+**Ergebnis:** `Authorized<'b, P>` ist über eine invariante Lebensdauer (`Brand`) an eine
+Arbeitseinheit gebunden und speichert Baumversion, Policy-Version und Entscheidungsgrundlage
+(bei Teilbäumen die Kette der Vorfahren). Rollennamen sind auf `[a-z0-9_.-]{1,64}` beschränkt;
+der Baum hat Grenzen für Tiefe (64) und Seitenzahl (100 000).
 
 **Abnahme (Negativtests):** Grant auf /presse erlaubt /presse/2026, aber nicht /pressearchiv,
 nicht /karriere und nicht die Site; verschobene Seiten verlieren bzw. gewinnen Rechte
@@ -155,6 +160,12 @@ Audit-Eintrag; das Ziel wird immer aus dem Token genommen.
 - Lesender und schreibender Teil in getrennten Crates bzw. Modulen mit getrennten Traits,
   damit Delivery später nur den lesenden Teil einbindet (ADR 0006).
 - Schreibmethoden arbeiten in einem Transaktionsobjekt, an das das Token gebunden ist (ADR 0007).
+  Keep erzeugt die Brand selbst und nimmt keine Brand von außen an.
+- **Review P0-03 (H1, M1):** Der Baum, den `authorize` erhält, stammt vom Aufrufer. Keep prüft
+  deshalb beim Schreiben in der Transaktion gegen den eigenen Stand: Baumversion,
+  Policy-Version und bei `DecisionBasis::Subtree` jede Eltern-Beziehung der Kette.
+  Negativtest: Token aus einem erfundenen Baum mit korrekter Versionsnummer wird abgelehnt,
+  ohne Audit-Eintrag.
 
 **Abnahme:** Kein Schreibweg ohne Token oder ohne `Validated` (`compile_fail`); eine abgelehnte
 Aktion erzeugt keinen Audit-Eintrag; ein Token für Seite A schreibt nie Seite B; ein Token
@@ -164,6 +175,9 @@ Aktion erzeugt keinen Audit-Eintrag; ein Token für Seite A schreibt nie Seite B
 
 **Ziel:** Aufbauend auf dem minimalen Seitenbaum aus P0-03: Seiten anlegen, verschieben, löschen; Workflow `Draft → InReview → Approved → Published`
 als Typen. Veröffentlichen ist nur auf `Approved` definiert.
+
+- Löschen erhöht die Baumversion; eine wiederverwendete `PageId` erbt keine alten Tokens
+  (Review P0-03, N5).
 
 **Abnahme:** `compile_fail`-Tests für „Draft direkt veröffentlichen“; Verschieben unter einen
 eigenen Nachkommen wird abgelehnt; Löschen einer Seite mit Kindern verlangt eine
@@ -204,6 +218,8 @@ Seite ändern, die der Benutzer nicht bearbeiten darf (Confused Deputy); ein Pat
 (`bastion_delivery` nur lesend, `bastion_backend`, `bastion_migrate`), Row-Level-Security nach Site,
 Audit-Tabelle nur anfügbar.
 
+- `with_brand` ist synchron; für `sqlx` braucht es eine asynchrone Variante nach dem Muster
+  `for<'b> FnOnce(Brand<'b>) -> BoxFuture<'b, R>` (Review P0-03, N3).
 - Site-Kontext für RLS nur per `SET LOCAL` in der Transaktion (funktioniert mit dem Pooler im
   Transaktionsmodus); Anwendungsrollen besitzen keine Tabellen, `FORCE ROW LEVEL SECURITY`.
 

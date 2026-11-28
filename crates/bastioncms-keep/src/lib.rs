@@ -12,33 +12,41 @@
 //! Unvalidated data does not compile:
 //!
 //! ```compile_fail,E0308
-//! use bastioncms_domain::{PageId, PrincipalId, ResourceRef, SiteId};
+//! use bastioncms_domain::{PageId, PageTree, PrincipalId, ResourceRef, SiteId};
 //! use bastioncms_keep::InMemoryContentStore;
-//! use bastioncms_warden::{EditContent, Grant, PolicyEngine};
+//! use bastioncms_warden::{EditContent, Grant, PolicyEngine, PolicyVersion, Scope, with_brand};
 //!
-//! let page = ResourceRef::Page(SiteId::new(1), PageId::new(1));
+//! let site = SiteId::new(1);
+//! let tree = PageTree::new(site, PageId::new(1));
+//! let page = ResourceRef::Page(site, PageId::new(1));
 //! let editor = PrincipalId::new(1);
-//! let engine = PolicyEngine::new(vec![Grant::new::<EditContent>(editor, page)]);
-//! let auth = engine.authorize::<EditContent>(editor, page).unwrap();
+//! let engine = PolicyEngine::new(PolicyVersion::new(1), vec![Grant::new::<EditContent>(editor, Scope::Site(site))]);
 //! let mut store = InMemoryContentStore::default();
-//! store.save_title(&auth, String::from("<script>"));
+//! with_brand(|brand| {
+//!     let auth = engine.authorize::<EditContent>(brand, &tree, editor, page).unwrap();
+//!     store.save_title(&auth, String::from("<script>"));
+//! });
 //! ```
 //!
 //! A token for a different permission does not compile either:
 //!
 //! ```compile_fail,E0308
-//! use bastioncms_domain::{PageId, PrincipalId, ResourceRef, SiteId};
+//! use bastioncms_domain::{PageId, PageTree, PrincipalId, ResourceRef, SiteId};
 //! use bastioncms_keep::InMemoryContentStore;
 //! use bastioncms_portcullis::{validate_plain_text, TextLimits, Untrusted};
-//! use bastioncms_warden::{Grant, PolicyEngine, ReadDraft};
+//! use bastioncms_warden::{Grant, PolicyEngine, PolicyVersion, ReadDraft, Scope, with_brand};
 //!
-//! let page = ResourceRef::Page(SiteId::new(1), PageId::new(1));
+//! let site = SiteId::new(1);
+//! let tree = PageTree::new(site, PageId::new(1));
+//! let page = ResourceRef::Page(site, PageId::new(1));
 //! let reader = PrincipalId::new(1);
-//! let engine = PolicyEngine::new(vec![Grant::new::<ReadDraft>(reader, page)]);
-//! let auth = engine.authorize::<ReadDraft>(reader, page).unwrap();
+//! let engine = PolicyEngine::new(PolicyVersion::new(1), vec![Grant::new::<ReadDraft>(reader, Scope::Site(site))]);
 //! let title = validate_plain_text(Untrusted::new("Hallo".into()), &TextLimits::default()).unwrap();
 //! let mut store = InMemoryContentStore::default();
-//! store.save_title(&auth, title);
+//! with_brand(|brand| {
+//!     let auth = engine.authorize::<ReadDraft>(brand, &tree, reader, page).unwrap();
+//!     store.save_title(&auth, title);
+//! });
 //! ```
 
 use std::collections::HashMap;
@@ -109,7 +117,7 @@ impl InMemoryContentStore {
     /// [`StoreError::RevisionOverflow`] if no further revision number is available.
     pub fn save_title(
         &mut self,
-        auth: &Authorized<EditContent>,
+        auth: &Authorized<'_, EditContent>,
         title: Validated<PlainText>,
     ) -> Result<Revision, StoreError> {
         let ResourceRef::Page(site, page) = auth.resource() else {
@@ -148,29 +156,45 @@ impl InMemoryContentStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bastioncms_domain::PageTree;
     use bastioncms_portcullis::{TextLimits, Untrusted, validate_plain_text};
-    use bastioncms_warden::{Grant, PolicyEngine};
+    use bastioncms_warden::{Grant, PolicyEngine, PolicyVersion, Scope, with_brand};
 
     const SITE: SiteId = SiteId::new(1);
+    const ROOT: PageId = PageId::new(1);
+    const PAGE: PageId = PageId::new(3);
     const EDITOR: PrincipalId = PrincipalId::new(7);
 
     fn title(text: &str) -> Validated<PlainText> {
         validate_plain_text(Untrusted::new(text.to_owned()), &TextLimits::default()).unwrap()
     }
 
+    fn tree() -> PageTree {
+        let mut tree = PageTree::new(SITE, ROOT);
+        tree.insert(PAGE, ROOT).unwrap();
+        tree
+    }
+
+    fn engine() -> PolicyEngine {
+        PolicyEngine::new(
+            PolicyVersion::new(1),
+            vec![Grant::new::<EditContent>(EDITOR, Scope::Site(SITE))],
+        )
+    }
+
     #[test]
     fn save_writes_the_page_from_the_token_and_audits_it() {
-        let page = ResourceRef::Page(SITE, PageId::new(3));
-        let engine = PolicyEngine::new(vec![Grant::new::<EditContent>(EDITOR, page)]);
-        let auth = engine.authorize::<EditContent>(EDITOR, page).unwrap();
+        let page = ResourceRef::Page(SITE, PAGE);
+        let tree = tree();
         let mut store = InMemoryContentStore::default();
+        let revision = with_brand(|brand| {
+            let auth = engine()
+                .authorize::<EditContent>(brand, &tree, EDITOR, page)
+                .unwrap();
+            store.save_title(&auth, title("Startseite")).unwrap()
+        });
 
-        let revision = store.save_title(&auth, title("Startseite")).unwrap();
-
-        assert_eq!(
-            store.title(SITE, PageId::new(3)).unwrap().as_str(),
-            "Startseite"
-        );
+        assert_eq!(store.title(SITE, PAGE).unwrap().as_str(), "Startseite");
         assert_eq!(
             store.audit_trail(),
             &[AuditEntry {
@@ -184,26 +208,29 @@ mod tests {
 
     #[test]
     fn site_level_token_cannot_write_without_a_page() {
-        let site = ResourceRef::Site(SITE);
-        let engine = PolicyEngine::new(vec![Grant::new::<EditContent>(EDITOR, site)]);
-        let auth = engine.authorize::<EditContent>(EDITOR, site).unwrap();
+        let tree = tree();
         let mut store = InMemoryContentStore::default();
-
-        assert_eq!(
-            store.save_title(&auth, title("x")).unwrap_err(),
-            StoreError::WrongResourceKind
-        );
+        let result = with_brand(|brand| {
+            let auth = engine()
+                .authorize::<EditContent>(brand, &tree, EDITOR, ResourceRef::Site(SITE))
+                .unwrap();
+            store.save_title(&auth, title("x"))
+        });
+        assert_eq!(result.unwrap_err(), StoreError::WrongResourceKind);
         assert!(store.audit_trail().is_empty());
     }
 
     #[test]
     fn revisions_increase() {
-        let page = ResourceRef::Page(SITE, PageId::new(3));
-        let engine = PolicyEngine::new(vec![Grant::new::<EditContent>(EDITOR, page)]);
-        let auth = engine.authorize::<EditContent>(EDITOR, page).unwrap();
+        let tree = tree();
         let mut store = InMemoryContentStore::default();
-        let first = store.save_title(&auth, title("a")).unwrap();
-        let second = store.save_title(&auth, title("b")).unwrap();
-        assert!(second > first);
+        with_brand(|brand| {
+            let auth = engine()
+                .authorize::<EditContent>(brand, &tree, EDITOR, ResourceRef::Page(SITE, PAGE))
+                .unwrap();
+            let first = store.save_title(&auth, title("a")).unwrap();
+            let second = store.save_title(&auth, title("b")).unwrap();
+            assert!(second > first);
+        });
     }
 }

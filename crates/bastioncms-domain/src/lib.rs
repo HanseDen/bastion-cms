@@ -7,6 +7,10 @@
 //! Identifiers are newtypes so that an ID of one kind (for example a [`PageId`])
 //! can never be passed where another kind (for example a [`SiteId`]) is expected.
 
+mod tree;
+
+pub use tree::{MAX_TREE_DEPTH, MAX_TREE_PAGES, PageTree, TreeError, TreeVersion};
+
 /// Identifier of a site (one website in a multi-site installation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SiteId(u64);
