@@ -3,6 +3,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+if ! command -v cargo-deny >/dev/null 2>&1; then
+  printf 'FEHLER: cargo-deny ist nicht installiert (cargo install --locked cargo-deny).\n' >&2
+  exit 1
+fi
+
 step() { printf '\n==> %s\n' "$1"; }
 
 step "Formatierung"
@@ -26,11 +31,7 @@ scripts/test-guards.sh
 step "Keine verbotenen Muster im Code"
 scripts/check-forbidden-patterns.sh
 
-if command -v cargo-deny >/dev/null 2>&1; then
-  step "cargo-deny (Advisories, Lizenzen, Quellen)"
-  cargo deny check
-else
-  printf '\nHinweis: cargo-deny ist nicht installiert, Pruefung uebersprungen (cargo install --locked cargo-deny).\n' >&2
-fi
+step "cargo-deny (Advisories, Lizenzen, Quellen)"
+cargo deny check
 
 printf '\nAlles gruen.\n'

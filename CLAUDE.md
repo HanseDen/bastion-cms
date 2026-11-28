@@ -23,7 +23,7 @@ verletzt wird: **anhalten und nachfragen**, nicht umgehen.
 | # | Invariante | Umsetzung im Code |
 |---|---|---|
 | I1 | Zur Laufzeit kommt kein Code ins System | Kein `eval`, kein dynamisches Laden nativer Bibliotheken, Extensions nur als signierte WASM-Komponenten |
-| I2 | Jede Ausgabe wird kontextabhängig kodiert | `Html` ist nur in `bastioncms-render` bzw. im Sanitizer konstruierbar; kein `raw`-Filter in Templates |
+| I2 | Jede Ausgabe wird kontextabhängig kodiert | `Html` ist nur in `bastioncms-render` konstruierbar (dort liegt auch der Sanitizer); kein `raw`-Filter in Templates |
 | I3 | Jeder Liefergegenstand passiert die Content Firewall | Repositories nehmen nur `Validated<T>` an; `Validated<T>` entsteht nur in `bastioncms-portcullis` |
 | I4 | Ohne Autorisierung keine Aktion | Domain- und Store-Funktionen verlangen `Authorized<P>`; nur `bastioncms-warden` erzeugt es |
 | I5 | Standardmäßig verweigert | Leere Allowlist = nichts erlaubt; fehlende Konfiguration = verboten |
@@ -31,11 +31,26 @@ verletzt wird: **anhalten und nachfragen**, nicht umgehen.
 | I7 | SQL nur im Repository-Layer | Nur in `bastioncms-keep`, nur parametrisiert über `sqlx`-Makros |
 | I8 | Extensions sehen nie Rohressourcen | Kein WASI-Dateisystem, keine Sockets, kein Datenbankzugriff; nur WIT-Host-Funktionen mit Capability-Prüfung |
 | I9 | Sicherheitskonfiguration ist monoton | Laufzeit, Backend und Extensions können Regeln nur verschärfen, nie lockern |
-| I10 | Kein `unsafe` | `unsafe_code = "forbid"` im Workspace; niemals per `#[allow]` aufheben |
+| I10 | Kein `unsafe` | `unsafe_code = "forbid"` im Workspace; niemals per `#[allow]` aufheben; daher keine vorkompilierten WASM-Artefakte laden (ADR 0005) |
 | I11 | Interne Dispatches werden neu autorisiert | Sub-Requests laufen erneut durch Routing und Policy |
 | I12 | Fail closed | Fehler, Timeout oder Panic in Firewall, Policy oder prüfendem Hook = Ablehnung |
 | I13 | Nachvollziehbarkeit | Jede Rechte- und Inhaltsänderung erzeugt einen Audit-Eintrag |
 | I14 | Backend nur mit MFA | Kein Konfigurationsschalter, der MFA im Backend abschaltet |
+
+## Verbindliche Architekturentscheidungen
+
+- **Lese-/Schreibtrennung über Crates, nicht über Cargo-Features** (ADR 0006). Delivery
+  hängt nur vom lesenden Teil von Keep ab.
+- **Valkey/Redis ist nie Quelle der Wahrheit** (ADR 0003). Sessions, Sperren, Outbox,
+  Audit und Invalidierungs-Log liegen in PostgreSQL. Cache-Einträge sind per HMAC geschützt.
+- **Keine Nonce und kein CSRF-Token in cachebaren Antworten** (ADR 0004). Delivery nutzt
+  eine hash-basierte CSP, Backend und Vorschau eine Nonce je Antwort.
+- **WASM-Komponenten werden beim Start geprüft und kompiliert**, kein wasmtime-Dateicache,
+  kein beschreibbares Verzeichnis (ADR 0005).
+- **RLS-Kontext nur per `SET LOCAL` in der Transaktion**; Anwendungsrollen besitzen keine
+  Tabellen (ADR 0006).
+- **Kubernetes ist die Referenzplattform**: kein lokaler Zustand im Pod, nur lesbares
+  Root-Dateisystem, Konfiguration nur aus ConfigMap/Secret-Dateien.
 
 ---
 
@@ -67,7 +82,7 @@ verletzt wird: **anhalten und nachfragen**, nicht umgehen.
 - Bei Code an Vertrauensgrenzen **zuerst die Tests schreiben**, insbesondere Negativtests
   („was darf NICHT gehen“). Vertrauensgrenzen sind: `bastioncms-warden`,
   `bastioncms-portcullis`, `bastioncms-casemate`, `bastioncms-keep`, `bastioncms-render`,
-  Authentifizierung und jeder HTTP-Handler.
+  `bastioncms-cache`, Authentifizierung und jeder HTTP-Handler.
 - Für jede Unmöglichkeits-Garantie auf Typebene einen `compile_fail`-Doctest schreiben
   (Beispiel: `Authorized` kann außerhalb von `warden` nicht konstruiert werden).
 - Fehler als eigene Enums modellieren (`thiserror` nur, wenn freigegeben); nach außen
@@ -94,7 +109,13 @@ verletzt wird: **anhalten und nachfragen**, nicht umgehen.
 | `bastioncms-render` | Heraldry (Themes) | Template-Sandbox, `Html`, Ausgabekodierung | **ja** |
 | `bastioncms-gatehouse` (später) | Gatehouse | Delivery-Binary | **ja** |
 | `bastioncms-chancery` (später) | Chancery | Backend-Binary | **ja** |
+| `bastioncms-cache` (später) | – | Cache-Ebenen, Tag-Erfassung, Invalidierung, Valkey/Redis-Backend | **ja** |
+| `bastioncms-worker` (später) | – | Worker-Binary: Outbox, Veröffentlichung, Cache-Purge, CDN-Adapter | **ja** |
+| `bastioncms-media` (später) | – | Media-Binary: Prüfung und Neukodierung von Uploads, isoliert | **ja** |
 | `bastioncms-cli` (später) | Mason | CLI für Einrichtung und Migrationen | nein |
+
+Keep wird in einen lesenden und einen schreibenden Teil getrennt (ADR 0006); Gatehouse hängt
+nur vom lesenden Teil ab.
 
 Abhängigkeitsrichtung: `domain` ← `warden` ← `portcullis` ← `keep` ← `render`/`casemate` ← Binaries.
 `domain` hängt von nichts im Workspace ab.
@@ -109,7 +130,7 @@ cargo test -p bastioncms-warden   # Tests eines Crates
 cargo clippy --workspace --all-targets -- -D warnings
 scripts/check-no-c-deps.sh        # keine C-Bibliotheken außer Allowlist
 scripts/check-deps-allowlist.sh   # nur freigegebene direkte Abhängigkeiten
-cargo deny check                  # Advisories, Lizenzen, Quellen (cargo-deny nötig)
+cargo deny check                  # Advisories, Lizenzen, Quellen (Pflicht, verify.sh schlägt ohne fehl)
 ```
 
 ---
@@ -132,6 +153,7 @@ cargo deny check                  # Advisories, Lizenzen, Quellen (cargo-deny n�
 - [ ] Keine abgeschwächten Lints, keine ignorierten Tests
 - [ ] Öffentliche Items dokumentiert, inkl. Sicherheitsannahmen (`# Security`-Abschnitt)
 - [ ] Bei Vertrauensgrenzen: Review durch `security-reviewer` erledigt
+- [ ] Bei Änderungen im heißen Pfad (Delivery, Render, Cache, Casemate): Benchmark gegen die Ziele aus ADR 0002
 - [ ] Liste der geänderten sicherheitsrelevanten Stellen im Abschluss
 
 ## Stil
