@@ -23,12 +23,14 @@ allow = [
   "ISC",
   "Unicode-3.0",
   "Zlib",
-  "AGPL-3.0-only", # Lizenz des Projekts selbst (Platzhalter)
 ]
 
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Interne Pfad-Abhaengigkeiten (publish = false) gelten nicht als Wildcard;
+# Wildcards auf externe Crates bleiben verboten.
+allow-wildcard-paths = true
 # Bekannte C-Bindings, die laut Architektur nicht in den Prozess gehoeren.
 # Die allgemeine Pruefung auf *-sys/cc/bindgen macht scripts/check-no-c-deps.sh.
 deny = [
