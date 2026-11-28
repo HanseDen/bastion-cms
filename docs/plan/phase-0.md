@@ -185,8 +185,11 @@ Audit-Eintrag; das Ziel wird immer aus dem Token genommen.
 **Ergebnis:** `InMemoryContentStore::transaction` erzeugt die Brand selbst und rollt bei einem
 Fehler alles zurück. `save_page` nimmt nur `Validated<PageRecord>` und ein Token derselben
 Transaktion; geprüft werden Site, Schema-, Policy- und Baumversion sowie die Kette der
-Vorfahren. `move_page` verlangt `MovePage` auf der Seite und `EditContent` auf dem neuen
-Elternknoten. Ein eigener Repository-Trait folgt mit der PostgreSQL-Implementierung (P0-11),
+Vorfahren. Nach der Abschluss-Review hält Keep Policy und Bäume selbst, Tokens entstehen nur über
+`Transaction::authorize`, die Brand der Transaktion wird nicht herausgegeben. Verschieben
+folgt ADR 0009 (vorgeschlagen). Rollback auch bei Panic, keine wiederverwendeten
+Revisionsnummern, eindeutige Slugs unter Geschwistern, Schema-Vergleich auf Gleichheit.
+Ein eigener Repository-Trait folgt mit der PostgreSQL-Implementierung (P0-11),
 wenn die asynchrone Form der Transaktion feststeht.
 
 **Abnahme:** Kein Schreibweg ohne Token oder ohne `Validated` (`compile_fail`); eine abgelehnte

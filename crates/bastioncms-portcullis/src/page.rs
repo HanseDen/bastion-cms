@@ -361,6 +361,7 @@ pub struct PageRecord {
     site: SiteId,
     schema_version: SchemaVersion,
     schema_fingerprint: SchemaFingerprint,
+    schema: PageSchema,
     title: PlainText,
     slug: Slug,
     teaser: Option<PlainText>,
@@ -385,6 +386,17 @@ impl PageRecord {
     #[must_use]
     pub const fn schema_fingerprint(&self) -> SchemaFingerprint {
         self.schema_fingerprint
+    }
+
+    /// The effective schema the record was validated against.
+    ///
+    /// # Security
+    ///
+    /// A store compares this with its own schema for equality; the fingerprint alone is
+    /// not collision resistant against a deliberately crafted schema.
+    #[must_use]
+    pub const fn schema(&self) -> &PageSchema {
+        &self.schema
     }
 
     /// The title.
@@ -527,6 +539,7 @@ pub fn validate_page(
         site: tree.site(),
         schema_version: schema.version,
         schema_fingerprint: schema.fingerprint,
+        schema: schema.clone(),
         title,
         slug,
         teaser,

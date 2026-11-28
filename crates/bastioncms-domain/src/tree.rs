@@ -300,12 +300,7 @@ impl PageTree {
         if !self.contains(page) {
             return Err(TreeError::UnknownPage);
         }
-        let mut removed = vec![page];
-        for &candidate in self.parents.keys() {
-            if candidate != page && self.is_within(candidate, page)? {
-                removed.push(candidate);
-            }
-        }
+        let removed = self.subtree(page)?;
         if removed.len() > 1 && mode == DeleteMode::RefuseIfChildren {
             return Err(TreeError::HasChildren);
         }
@@ -315,6 +310,24 @@ impl PageTree {
         }
         self.version = next;
         Ok(removed)
+    }
+
+    /// The page and every page below it (the page first).
+    ///
+    /// # Errors
+    ///
+    /// [`TreeError::UnknownPage`] if the page is not part of the tree.
+    pub fn subtree(&self, page: PageId) -> Result<Vec<PageId>, TreeError> {
+        if !self.contains(page) {
+            return Err(TreeError::UnknownPage);
+        }
+        let mut pages = vec![page];
+        for &candidate in self.parents.keys() {
+            if candidate != page && self.is_within(candidate, page)? {
+                pages.push(candidate);
+            }
+        }
+        Ok(pages)
     }
 
     fn next_version(&self) -> Result<TreeVersion, TreeError> {
@@ -550,6 +563,14 @@ mod tests {
         assert_eq!(removed, vec![PRESSE, PRESSE_2026]);
         assert!(!tree.contains(PRESSE) && !tree.contains(PRESSE_2026));
         assert!(tree.contains(KARRIERE));
+    }
+
+    #[test]
+    fn subtree_lists_the_page_and_its_descendants() {
+        let tree = sample();
+        assert_eq!(tree.subtree(PRESSE), Ok(vec![PRESSE, PRESSE_2026]));
+        assert_eq!(tree.subtree(KARRIERE), Ok(vec![KARRIERE]));
+        assert_eq!(tree.subtree(PageId::new(999)), Err(TreeError::UnknownPage));
     }
 
     #[test]
