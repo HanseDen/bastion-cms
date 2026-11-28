@@ -117,7 +117,7 @@ Braille-Leerzeichen, nicht zugewiesene und private Codepunkte abgelehnt; Joiner 
 Variation Selectors sind nur an Positionen mit legitimer Verwendung erlaubt; Marks und
 Joiner pro Basiszeichen sind begrenzt; Tabs sind konfigurierbar (Standard: abgelehnt).
 
-### ☐ P0-05 Portcullis: Schema-Validierung für Inhaltstypen
+### ☑ P0-05 Portcullis: Schema-Validierung für Inhaltstypen
 
 **Ziel:** Ein Inhaltstyp (zunächst „Seite“ mit Titel, Slug, Teaser, Link) wird gegen ein
 Schema validiert. Felder: `text`, `slug`, `link`, `select`.
@@ -128,12 +128,20 @@ Schema validiert. Felder: `text`, `slug`, `link`, `select`.
 - `Validated` ist an den Kontext gebunden (Site, Schema-Version, ADR 0007); Grenzwerte entstehen
   nur aus der Deployment-Basis und lassen sich nur verschärfen (I9).
 
+**Ergebnis:** `validate_link` (nur druckbares ASCII vor dem Parser, Hostnamen mit mindestens
+zwei LDH-Labels, kein Punkt am Ende, keine Zeichen `"<>'` in der Serialisierung, Länge auch
+nach der Serialisierung), `SafeLink` undurchsichtig und an die Site gebunden; `validate_page`
+mit DTO nur in Map-Form (abgeleitetes `Deserialize` nimmt sonst auch Arrays an);
+`TextLimits::tighten` als größte untere Schranke; `PageRecord` trägt Site, Schema-Version und
+Schema-Fingerabdruck, die Keep gegen den eigenen Stand prüft. Layout-Optionen folgen den
+Slug-Regeln.
+
 **Abnahme:** `javascript:`, `data:`, `JaVaScRiPt:`, `java\tscript:`, `//evil.example`,
 `https://user:pass@…` werden abgelehnt; interne Referenzen auf eine fremde Site werden abgelehnt;
 ein Payload mit zusätzlichem Feld wird abgelehnt.
 **Neue Abhängigkeiten:** `url`, `serde`.
 
-### ☐ P0-06 Render: `Html`-Typ und Rich-Text-AST
+### ☑ P0-06 Render: `Html`-Typ und Rich-Text-AST
 
 **Ziel:** Ein Rich-Text-AST (Absatz, Überschrift 2–4, Liste, Link, fett, kursiv) und ein
 Renderer, der daraus `Html` erzeugt. Text wird immer kodiert.
@@ -147,11 +155,18 @@ Renderer, der daraus `Html` erzeugt. Text wird immer kodiert.
 - Eingebettete Textwerte werden bidi-isoliert ausgegeben (`<bdi>` bzw. `dir="auto"`), damit
   rechts-nach-links-Text eines Werts nicht in den umgebenden Text überläuft (Review P0-04).
 
+**Ergebnis:** `Html` nur in Render konstruierbar; Grenzen für Tiefe (16), Knoten (10 000) und
+Ausgabegröße (1 MiB); interne Links nur für die gerenderte Site und nur mit sicherem Pfad,
+verschachtelte Links nur als Label. **Offen:** Text-Knoten im Rich Text dürfen nicht getrimmt
+werden (heute gehen Leerzeichen zwischen Inline-Elementen verloren); das gehört zur
+Validierung von `Validated<RichText>`, die beim Parsen auch die Tiefe begrenzen muss, damit
+abgeleitete `Drop`/`Clone`/`Debug` nicht tief rekursieren.
+
 **Abnahme:** Ein Test-Korpus mit typischen XSS-Payloads (Tags, Attribute, Entities,
 Unicode-Escapes) erscheint ausschließlich kodiert in der Ausgabe; zu tiefe Bäume werden
 abgelehnt; Fuzz-Target für den Renderer angelegt (siehe P0-14).
 
-### ☐ P0-07 Keep: Repository-Trait und Inhaltsmodell
+### ☑ P0-07 Keep: Repository-Trait und Inhaltsmodell
 
 **Ziel:** Aus dem In-Memory-Beispiel wird ein Trait `ContentRepository`, das ganze Inhaltsdatensätze
 speichert. Jede Schreibmethode verlangt `&Authorized<…>` und `Validated<…>` und erzeugt einen
@@ -167,17 +182,29 @@ Audit-Eintrag; das Ziel wird immer aus dem Token genommen.
   Negativtest: Token aus einem erfundenen Baum mit korrekter Versionsnummer wird abgelehnt,
   ohne Audit-Eintrag.
 
+**Ergebnis:** `InMemoryContentStore::transaction` erzeugt die Brand selbst und rollt bei einem
+Fehler alles zurück. `save_page` nimmt nur `Validated<PageRecord>` und ein Token derselben
+Transaktion; geprüft werden Site, Schema-, Policy- und Baumversion sowie die Kette der
+Vorfahren. `move_page` verlangt `MovePage` auf der Seite und `EditContent` auf dem neuen
+Elternknoten. Ein eigener Repository-Trait folgt mit der PostgreSQL-Implementierung (P0-11),
+wenn die asynchrone Form der Transaktion feststeht.
+
 **Abnahme:** Kein Schreibweg ohne Token oder ohne `Validated` (`compile_fail`); eine abgelehnte
 Aktion erzeugt keinen Audit-Eintrag; ein Token für Seite A schreibt nie Seite B; ein Token
 überlebt seine Transaktion nicht (`compile_fail`).
 
-### ☐ P0-08 Domain: Seitenbaum und Workflow als Typestate
+### ☑ P0-08 Domain: Seitenbaum und Workflow als Typestate
 
 **Ziel:** Aufbauend auf dem minimalen Seitenbaum aus P0-03: Seiten anlegen, verschieben, löschen; Workflow `Draft → InReview → Approved → Published`
 als Typen. Veröffentlichen ist nur auf `Approved` definiert.
 
 - Löschen erhöht die Baumversion; eine wiederverwendete `PageId` erbt keine alten Tokens
   (Review P0-03, N5).
+
+**Ergebnis:** `PageTree::delete` mit `DeleteMode::{RefuseIfChildren, Recursive}` (kein Standard),
+Workflow `Content<S>` mit `ReviewRule::{FourEyes, SelfApprovalAllowed}`. Die Übergänge muss
+P0-11 zusätzlich in der Datenbank erzwingen, weil gespeicherte Zustände als Laufzeitwerte
+geladen werden.
 
 **Abnahme:** `compile_fail`-Tests für „Draft direkt veröffentlichen“; Verschieben unter einen
 eigenen Nachkommen wird abgelehnt; Löschen einer Seite mit Kindern verlangt eine
@@ -248,6 +275,8 @@ eine CLI legt Site, Seiten und Inhalte mit einem Service-Principal an (alle Schr
 Warden, Portcullis und Keep). Sicherheits-Header inklusive hash-basierter CSP (ADR 0004).
 Delivery hängt nur vom lesenden Teil von Keep ab (CI-Check per `cargo tree`, ADR 0006).
 Startup-, Readiness- und Liveness-Endpunkte; sauberes Beenden bei `SIGTERM`.
+
+- Body-Größe wird vor dem Deserialisieren begrenzt (Pflicht, Review P0-05).
 
 **Abnahme:** Unbekannte Hosts → 404 ohne Details; Pfade mit `..`, `%2e%2e`, doppelten
 Schrägstrichen oder Steuerzeichen werden abgelehnt; unbekannte Query-Parameter landen nicht in
