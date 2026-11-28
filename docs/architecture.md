@@ -18,6 +18,8 @@ Die TYPO3-Stärken bleiben erhalten: Seitenbaum, flexible Inhaltstypen, Workspac
 4. Einfache Redaktion: Seiten anlegen, verschieben und bearbeiten ohne technisches Wissen.
 5. Erweiterbarkeit für Entwickler: Designs, Inhaltselemente, Funktionen, Event-Hooks und Middleware.
 
+**Priorität bei Zielkonflikten** (ADR 0002): Sicherheit > Datenintegrität > Performance > Funktionsumfang > Komfort. Die Aktualität ausgelieferter Inhalte ist ein Zielwert (Veröffentlichung nach ≤ 5 s auf allen Pods sichtbar), kein Rang. Referenzplattform ist Kubernetes, entwickelt und getestet zunächst lokal (ADR 0006).
+
 **Leitentscheidungen**
 
 | Thema | Festlegung | Begründung |
@@ -61,7 +63,7 @@ Fast alle kritischen Lücken der letzten Monate gehören zu Klassen, die sich du
 
 ## Sicherheits-Invarianten
 
-Dreizehn Invarianten gelten immer. Weder Konfiguration noch Extensions oder Admin-Rechte können sie abschalten. Jede wird durch Code-Struktur, Typen oder Betrieb erzwungen, nicht durch Disziplin.
+Vierzehn Invarianten gelten immer. Weder Konfiguration noch Extensions oder Admin-Rechte können sie abschalten. Jede wird durch Code-Struktur, Typen oder Betrieb erzwungen, nicht durch Disziplin.
 
 | # | Invariante | Durchgesetzt durch |
 | --- | --- | --- |
@@ -78,12 +80,13 @@ Dreizehn Invarianten gelten immer. Weder Konfiguration noch Extensions oder Admi
 | I11 | Interne Dispatches werden erneut geprüft | Batch- und Sub-Requests laufen wieder durch Routing und Policy, mit dem Principal des Aufrufers |
 | I12 | Bei Fehlern wird abgelehnt (fail closed) | Ein Fehler oder Timeout in Firewall, Policy oder einem prüfenden Hook führt zur Ablehnung, nicht zum Durchlass |
 | I13 | Jede Rechte- und Inhaltsänderung ist nachvollziehbar | Audit-Log nur anfügbar, mit Hash-Kette, Export an ein SIEM |
+| I14 | Backend nur mit MFA | Es gibt keinen Konfigurationsschalter, der MFA im Backend abschaltet (siehe Authentifizierung) |
 
 **Das Monotonieprinzip.** Sicherheitsregeln bilden einen Verband. Jede Ebene (Deployment, Site, Extension, Inhaltstyp, Feld) darf Regeln nur hinzufügen oder einschränken. Die wirksame Regel ist die Schnittmenge aller Ebenen. Deshalb kann keine Extension und kein Admin im Backend eine Prüfung aushebeln. Lockern geht nur über eine geänderte Deployment-Konfiguration, und die ist versioniert, im Review und signiert (GitOps).
 
 ## Systemüberblick und Komponenten
 
-Das System besteht aus drei getrennt gebauten Rust-Binaries: Delivery, Backend und Worker. Sie teilen sich Kern-Crates, aber nicht ihre Angriffsfläche. Das Delivery-Binary enthält keinen Code, der Inhalte schreibt. Das wird beim Kompilieren über Cargo-Features erzwungen. Selbst bei einer Code-Ausführung in Delivery gibt es dort also keinen Schreibpfad.
+Das System besteht aus drei getrennt gebauten Rust-Binaries: Delivery, Backend und Worker. Sie teilen sich Kern-Crates, aber nicht ihre Angriffsfläche. Das Delivery-Binary enthält keinen Code, der Inhalte schreibt. Das wird über Crate-Grenzen erzwungen: Delivery hängt nur vom lesenden Teil des Repository-Layers ab, ein CI-Check prüft das per `cargo tree` (ADR 0006). Cargo-Features reichen dafür nicht, weil sie bei Workspace-Builds vereinigt werden. Selbst bei einer Code-Ausführung in Delivery gibt es dort also keinen Schreibpfad.
 
 *(Diagramm im Online-Dokument: Systemarchitektur – 4 Workloads, 3 Datendienste)*
 
@@ -99,7 +102,7 @@ Besucher erreichen nur Delivery, die Redaktion nur das Backend über einen inter
 | Extension-Host (wasmtime) | Führt WASM-Komponenten aus | In jedes Binary eingebettet; optional ausgelagert als `bastion-ext-runner`-Pod für weniger vertrauenswürdige Extensions |
 | PostgreSQL (CloudNativePG) | Inhalte, Revisionen, Outbox, Sessions, Audit | Getrennte Rollen pro Binary, Row-Level-Security, TLS |
 | Objektspeicher (S3-kompatibel; im Profil S lokales Verzeichnis) | Medien in Quarantäne und freigegeben, statischer Export, Backups | Getrennte Buckets für Quarantäne und Freigabe; nur Delivery-Origin öffentlich |
-| Valkey (optional) | Gemeinsamer Page- und Fragment-Cache, Pub/Sub für Invalidierung | Nur aus dem Cluster erreichbar, ACL pro Binary |
+| Valkey bzw. Redis (Teil der Referenzumgebung, ADR 0003) | Gemeinsamer Page- und Fragment-Cache, Pub/Sub für Invalidierung; nie Quelle der Wahrheit | Nur aus dem Cluster erreichbar, TLS, ACL pro Binary, Einträge per HMAC geschützt |
 | Identity Provider (extern, z. B. Keycloak) | Backend-Login per OIDC, MFA | Vertrauen über signierte Tokens, keine Passwörter im CMS nötig |
 
 **Crate-Struktur des Kerns**
@@ -171,13 +174,13 @@ Die Middleware besteht aus einem festen Rahmen von Kern-Schichten. In ihn könne
 7. **Policy-Durchsetzung:** erzeugt das `Authorized<P>` für den Handler.
 8. **Cache-Lookup** (Delivery): normalisierter Schlüssel, Request-Coalescing.
 9. **Handler:** Domänenlogik, Hooks, Rendering.
-10. **Ausgabe-Pipeline:** Kodierung, Prüfung extern gelieferter Fragmente, Sicherheits-Header (CSP mit Nonce, HSTS, `nosniff`, COOP/CORP, Referrer- und Permissions-Policy), Cache-Speicherung mit Tags.
+10. **Ausgabe-Pipeline:** Kodierung, Prüfung extern gelieferter Fragmente, Sicherheits-Header (CSP hash-basiert in Delivery bzw. mit Nonce im Backend, ADR 0004; HSTS, `nosniff`, COOP/CORP, Referrer- und Permissions-Policy), Cache-Speicherung mit Tags.
 
 **Slots für Extension-Middleware**
 
 | Slot | Position | Darf | Darf nicht |
 | --- | --- | --- | --- |
-| `pre-handler` | nach Policy, vor Cache-Lookup | Anfrage-Metadaten lesen, eigene Kontextwerte setzen, mit einer strukturierten Antwort abbrechen (z. B. Geo-Hinweis, Wartungsseite) | Cookies oder `Authorization` lesen, ohne Capability `request.credentials`; Routing oder Policy ändern |
+| `pre-handler` | nach Policy; vor dem Cache-Lookup nur mit deklarierter Cache-Varianz, sonst erst bei einem Cache-Miss (ADR 0003) | Anfrage-Metadaten lesen, eigene Kontextwerte setzen, mit einer strukturierten Antwort abbrechen (z. B. Geo-Hinweis, Wartungsseite) | Cookies oder `Authorization` lesen, ohne Capability `request.credentials`; Routing oder Policy ändern |
 | `post-handler` | nach Handler, vor Ausgabe-Pipeline | Antwort-Header aus einer Allowlist setzen, strukturierte Inhalte ergänzen | Sicherheits-Header entfernen oder abschwächen; rohes HTML einfügen |
 | `edge-rewrite` | in der Normalisierung | Weiterleitungen und Umschreibungen nach deklarativen Regeln | Ziele außerhalb der Allowlist der Sites |
 
@@ -286,7 +289,7 @@ cpu_ms_per_call = 50
 
 - Pro Aufruf eine frische Instanz aus dem Pooling-Allocator. Zwischen Anfragen, Benutzern und Sites gibt es keinen gemeinsamen Speicher. Dauerhafter Zustand nur über die `kv`-Capability.
 - Speicherlimit pro Instanz; Rechenzeit über Epoch-Unterbrechung bzw. Fuel. Bei Überschreitung wird abgebrochen und ein Sicherheitsereignis geloggt.
-- Module werden beim Build vorab kompiliert (AOT). Die Laufzeit lädt nur vorkompilierte, signierte Artefakte aus dem Image.
+- Module liegen als signierte `.wasm`-Komponenten im Image. Beim Pod-Start prüft der Kern Signatur und Hash, wasmtime validiert und kompiliert sie parallel; das Ergebnis liegt nur im Speicher. Vorkompilierte Artefakte (AOT) werden nicht geladen, weil das in wasmtime `unsafe` erfordert (I10, ADR 0005). Der Pod wird erst ready, wenn alle aktivierten Extensions kompiliert sind.
 - Ausgehende HTTP-Aufrufe laufen über den Kern: Host-Allowlist, kein Zugriff auf private Netze (SSRF-Schutz gegen 10.0.0.0/8, 169.254.169.254, Cluster-DNS), Timeouts, Größenlimits.
 - Optional: Extensions mit wenig Vertrauen laufen im eigenen Pod `bastion-ext-runner` (gVisor oder Kata als RuntimeClass). Selbst ein Ausbruch aus wasmtime führt dann nicht in den Kernprozess.
 
@@ -403,7 +406,7 @@ Patches aus Anreicherungs-Hooks durchlaufen die Stufen 2 bis 7 erneut. Eine Exte
 
 1. **Rendern** mit kontextabhängiger Kodierung (Template-Sandbox).
 2. **Prüfung extern gelieferter Fragmente:** HTML von Extensions oder Embeds wird geparst, nach dem Site-Profil bereinigt und neu serialisiert. Das geschieht immer, unabhängig vom Vertrauensgrad.
-3. **Sicherheits-Header:** CSP mit Nonce je Antwort und `strict-dynamic`, `object-src 'none'`, `base-uri 'none'`, `frame-ancestors`; im Backend zusätzlich Trusted Types; HSTS, `X-Content-Type-Options: nosniff`, COOP/CORP, Referrer- und Permissions-Policy.
+3. **Sicherheits-Header:** CSP in Delivery hash-basiert (SRI-Hashes aus dem Theme-Build, bleibt beim Caching wirksam), im Backend und in der Vorschau mit Nonce je Antwort und `strict-dynamic` (ADR 0004); immer `object-src 'none'`, `base-uri 'none'`, `frame-ancestors`; im Backend zusätzlich Trusted Types; HSTS, `X-Content-Type-Options: nosniff`, COOP/CORP, Referrer- und Permissions-Policy.
 4. **Header-Prüfung:** keine Zeilenumbrüche in Header-Werten, `Location` nur zu erlaubten Zielen (gegen Open Redirect).
 
 **Prüfung von Paketen**
@@ -445,14 +448,16 @@ Das Caching übernimmt das Stärkste an TYPO3, die Invalidierung über Cache-Tag
 
 | Ebene | Inhalt | Speicher | Invalidierung |
 | --- | --- | --- | --- |
-| L0 HTTP/CDN | ganze Antworten öffentlicher Seiten | Varnish oder CDN mit Surrogate-Keys | Purge per Tag beim Veröffentlichen |
-| L1 Page-Cache | gerenderte Seiten je Site, Sprache, Pfad und Variante | Valkey (gemeinsam) plus lokal im Prozess | Tags, zeitgesteuert |
+| L0 HTTP/CDN (optional) | ganze Antworten öffentlicher Seiten | Varnish oder CDN mit Surrogate-Keys | Purge per Tag beim Veröffentlichen über einen Adapter im Worker (ADR 0004) |
+| L1 Page-Cache | gerenderte Seiten je Site, Sprache, Pfad und Variante | Valkey bzw. Redis (gemeinsam für alle Pods); lokal im Prozess erst, wenn Messungen es verlangen (ADR 0003) | Tags, zeitgesteuert |
 | L2 Fragment-Cache | Inhaltselemente, Menüs, Teaser-Listen | wie L1 | Tags; personalisierte Lücken werden pro Anfrage gerendert |
-| L3 Laufzeit | kompilierte Templates, Routing-Tabellen, Schemas, vorkompilierte WASM-Module | lokal im Prozess (`moka`) | bei Deployment oder Konfigurationsänderung |
+| L3 Laufzeit | kompilierte Templates, Routing-Tabellen, Schemas, beim Start kompilierte WASM-Komponenten | lokal im Prozess (`moka`) | bei Deployment oder Konfigurationsänderung |
+
+Die Ebenen L1 und L2 liegen in Valkey bzw. Redis. Ein Cache-Backend `InProcess` dient für Tests und Einzelhost-Betrieb.
 
 **Automatische Abhängigkeiten.** Jeder Repository-Zugriff während des Renderns registriert Tags im Render-Kontext: `page:42`, `content:1337`, `menu:main@site3`, `media:ab12…`, `type:news@site3` (für Listen). Auch Extensions, die über Host-Funktionen lesen, erzeugen Tags, ohne es zu wissen. Jedes Fragment speichert seine Tags, die Seite die Vereinigung daraus.
 
-**Ablauf der Invalidierung.** Beim Veröffentlichen schreibt der Kern ein Outbox-Event. Der Worker löst es zu Tags auf, löscht L1 und L2 in Valkey, benachrichtigt alle Pods per Pub/Sub (lokale Caches) und purgt L0 per Surrogate-Key. Zeitgesteuerte Inhalte setzen die Lebensdauer einer Seite auf den nächsten Zeitpunkt, an dem sich auf ihr etwas ändert.
+**Ablauf der Invalidierung.** Beim Veröffentlichen schreibt der Kern ein Outbox-Event. Der Worker löst es zu Tags auf, löscht L1 und L2 in Valkey, benachrichtigt alle Pods per Pub/Sub (lokale Caches) und purgt L0 per Surrogate-Key. Das Event trägt die Commit-LSN: Delivery rendert eine invalidierte Seite erst neu, wenn die gelesene Replika diese LSN erreicht hat. So gelangt kein veralteter Stand von einer nachlaufenden Replika in den Cache (ADR 0003). Zeitgesteuerte Inhalte setzen die Lebensdauer einer Seite auf den nächsten Zeitpunkt, an dem sich auf ihr etwas ändert.
 
 **Schutz und Sicherheit**
 
@@ -502,7 +507,7 @@ Jede Replica kann jede Anfrage bedienen, ohne Sticky Sessions und ohne lokalen Z
 | Ausfall | Folge |
 | --- | --- |
 | Ein Pod | Andere Replicas übernehmen, Sessions bleiben gültig, keine Neuanmeldung |
-| Valkey | Nur L1-Caches, höhere Datenbanklast, Rate-Limits allein an der Edge; keine falschen Inhalte, kein Logout |
+| Valkey | Delivery rendert direkt (nur Laufzeit-Caches im Prozess), höhere Datenbanklast, Rate-Limits allein an der Edge; keine falschen Inhalte, kein Logout |
 | PostgreSQL-Primary (Failover) | Schreiben pausiert wenige Sekunden; Delivery liefert weiter aus Cache und Replikas |
 | Eine ganze Zone | Workloads und Datenbank-Replikas in den anderen Zonen übernehmen |
 
@@ -622,7 +627,7 @@ BastionCMS ist ein CMS, keine Plattform. Kubernetes ist ein unterstütztes Betri
 | Media-Verarbeitung | eigener systemd-Dienst mit `PrivateNetwork=yes` | wie S | isolierter Pod |
 | Datenbank | lokales PostgreSQL | PostgreSQL mit Streaming-Replikation und automatischem Failover (z. B. Patroni) | CloudNativePG |
 | Medienablage | lokales Verzeichnis außerhalb des Web-Roots | S3-kompatibel (z. B. Garage oder MinIO) bzw. extern | S3-kompatibel |
-| Cache | nur im Prozess | im Prozess, optional Valkey | im Prozess plus Valkey |
+| Cache | im Prozess, optional Valkey bzw. Redis | Valkey bzw. Redis | Valkey bzw. Redis (Referenz) |
 | Invalidierung und Sperren | PostgreSQL `LISTEN/NOTIFY` und Advisory Locks | wie S | wie S, optional Pub/Sub über Valkey |
 | Netzwerk-Isolation | nftables und systemd | nftables, privates Netz zwischen den Knoten | NetworkPolicies |
 | Updates | Binary bzw. Image tauschen, Neustart (Sekunden) | Knoten nacheinander, ohne Unterbrechung | Rolling Update bzw. Canary |
@@ -633,8 +638,10 @@ BastionCMS ist ein CMS, keine Plattform. Kubernetes ist ein unterstütztes Betri
 **Folgen für den Kern.** Damit dasselbe Binary in allen Profilen läuft, haben drei Bereiche austauschbare Backends, gewählt beim Start per Konfiguration:
 
 - **Ablage:** S3-kompatibel oder lokales Dateisystem, beide inhaltsadressiert und mit getrennter Quarantäne.
-- **Cache:** im Prozess (immer), Valkey optional als zweite Stufe.
-- **Koordination:** PostgreSQL als Standard für Invalidierungen, Sperren und Einzelaufgaben. Valkey ist damit in keinem Profil Pflicht, sondern eine Beschleunigung für große Installationen.
+- **Cache:** Valkey bzw. Redis in der Referenzumgebung (Kubernetes und lokale Entwicklung); `InProcess` für Tests und Einzelhost.
+- **Koordination:** PostgreSQL für Invalidierungs-Log, Sperren und Einzelaufgaben. Valkey beschleunigt, ist aber nie Quelle der Wahrheit.
+
+**Priorität der Profile** (ADR 0006): Profil L ist die Referenz und wird zuerst umgesetzt, lokal auf k3d bzw. kind mit demselben Helm-Chart und für den schnellen Zyklus mit Compose. Die Profile S und M bleiben möglich, werden aber nachrangig ausgearbeitet.
 
 Die Konfiguration ist in allen Profilen dieselbe typisierte Datei. Ein Wechsel von S nach L ist ein Umzug der Daten (PostgreSQL-Dump bzw. Replikation, Medien kopieren), kein Umbau.
 
@@ -784,7 +791,9 @@ Die Umsetzung beginnt mit den Teilen, die am schwersten nachzurüsten sind: Exte
 
 - [ ] Rich-Text-Editor im Backend: eingebettete, auditierte JS-Bibliothek mit festem Hash oder eigener Editor in Rust/WASM (mehr Aufwand, keine JS-Lieferkette).
 - [ ] Policy-Engine: Cedar oder eigene, kleinere DSL.
-- [ ] Gemeinsamer Cache: Valkey oder nur PostgreSQL plus lokale Caches (eine Komponente weniger, weniger Durchsatz).
+- [x] Gemeinsamer Cache: Valkey bzw. Redis (ADR 0003).
+- [ ] Autorisierung an die Schreibtransaktion binden, `Validated<T>` an den Kontext (ADR 0007, vorgeschlagen).
+- [ ] Speicher-Allocator im Image (musl-Standard oder Alternative mit C-Code), Entscheidung nach dem ersten Lasttest.
 - [ ] Lizenz und Governance: Copyleft (GPL/AGPL) wie TYPO3 und WordPress oder freizügig (Apache-2.0/MIT); Stiftung oder Firma als Träger.
 - [ ] Extension-Registry: zentral öffentlich, nur privat pro Organisation oder beides.
 - [ ] Zielgruppe der ersten Version: Behörden und KRITIS (strengere Standards, z. B. BSI-Grundschutz) oder allgemeine Unternehmenswebsites.

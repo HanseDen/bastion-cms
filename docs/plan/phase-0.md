@@ -4,8 +4,11 @@
 ein Redakteur mit wenig Rechten nichts außerhalb ihrer Rechte erreichen, und dass ungeprüfte
 Daten weder gespeichert noch ausgegeben werden können.
 
-**Umfang:** Profil S (Einzelserver), eine Site, eine Sprache. Kein Valkey, kein Castellan,
-keine Headless-API, noch kein Backend-UI und kein Login (kommt in Phase 1 mit MFA).
+**Umfang:** eine Site, eine Sprache, lokal lauffähig (Compose und k3d/kind, ADR 0006).
+Kein Castellan, keine Headless-API, noch kein Backend-UI und kein Login (kommt in Phase 1 mit MFA).
+Valkey ist in der lokalen Umgebung dabei, der Cache selbst wird in Phase 1 umgesetzt (ADR 0003).
+
+**Prioritäten:** Sicherheit > Datenintegrität > Performance > Funktionsumfang > Komfort (ADR 0002).
 
 **Abnahme der Phase:**
 
@@ -84,6 +87,8 @@ keine eigenen Permissions.
 - Der Teilbaum wird über eine vom Domain-Crate gelieferte Abstammungsfunktion geprüft,
   nicht über Pfad-Strings.
 - Rollen sind Daten, keine Codepfade; eine Rolle ohne Grants erlaubt nichts.
+- **Vorher ADR 0007 entscheiden** (Token an die Schreibtransaktion binden, sonst TOCTOU beim
+  Verschieben von Seiten).
 
 **Abnahme (Negativtests):** Grant auf /presse erlaubt /presse/2026, aber nicht /pressearchiv,
 nicht /karriere und nicht die Site; verschobene Seiten verlieren bzw. gewinnen Rechte
@@ -109,6 +114,8 @@ Schema validiert. Felder: `text`, `slug`, `link`, `select`.
 - Links: nur `https`, `mailto`, `tel` und interne Referenzen (`page:<id>`); Parsing über `url`.
 - Slugs: nur `[a-z0-9-]`, keine führenden oder doppelten Bindestriche, Längenlimit.
 - DTOs mit `#[serde(deny_unknown_fields)]`; unbekannte Felder führen zur Ablehnung.
+- `Validated` ist an den Kontext gebunden (Site, Schema-Version, ADR 0007); Grenzwerte entstehen
+  nur aus der Deployment-Basis und lassen sich nur verschärfen (I9).
 
 **Abnahme:** `javascript:`, `data:`, `JaVaScRiPt:`, `java\tscript:`, `//evil.example`,
 `https://user:pass@…` werden abgelehnt; interne Referenzen auf eine fremde Site werden abgelehnt;
@@ -121,6 +128,9 @@ ein Payload mit zusätzlichem Feld wird abgelehnt.
 Renderer, der daraus `Html` erzeugt. Text wird immer kodiert.
 
 - `Html` ist nur in `bastioncms-render` konstruierbar (`compile_fail`-Test).
+- Klären, wo der Sanitizer für externe Fragmente liegt: Er erzeugt `Html`, gehört also nach
+  `bastioncms-render` (nicht nach Portcullis, das unterhalb von Render liegt).
+- Benchmark (`criterion`) für das Rendern eines typischen Rich-Text-Dokuments.
 - Links im AST sind bereits validierte Links aus P0-05.
 - Verschachtelungstiefe und Knotenanzahl sind begrenzt.
 
@@ -134,8 +144,13 @@ abgelehnt; Fuzz-Target für den Renderer angelegt (siehe P0-14).
 speichert. Jede Schreibmethode verlangt `&Authorized<…>` und `Validated<…>` und erzeugt einen
 Audit-Eintrag; das Ziel wird immer aus dem Token genommen.
 
+- Lesender und schreibender Teil in getrennten Crates bzw. Modulen mit getrennten Traits,
+  damit Delivery später nur den lesenden Teil einbindet (ADR 0006).
+- Schreibmethoden arbeiten in einem Transaktionsobjekt, an das das Token gebunden ist (ADR 0007).
+
 **Abnahme:** Kein Schreibweg ohne Token oder ohne `Validated` (`compile_fail`); eine abgelehnte
-Aktion erzeugt keinen Audit-Eintrag; ein Token für Seite A schreibt nie Seite B.
+Aktion erzeugt keinen Audit-Eintrag; ein Token für Seite A schreibt nie Seite B; ein Token
+überlebt seine Transaktion nicht (`compile_fail`).
 
 ### ☐ P0-08 Domain: Seitenbaum und Workflow als Typestate
 
@@ -151,8 +166,11 @@ ausdrückliche Entscheidung (rekursiv oder Ablehnung).
 **Ziel:** Eine Komponente mit der Welt `hook-extension` (Hook `before-save`, Rückgabe
 `accept | reject(string) | enrich(patches)`) laden und ausführen.
 
-- Nur vorkompilierte, signierte Module laden; ein Modul mit unbekannten Imports wird beim
-  Laden abgelehnt.
+- Signierte `.wasm`-Komponenten beim Start prüfen (Signatur, Hash) und kompilieren; keine
+  vorkompilierten Artefakte, kein `unsafe`, kein Dateicache (ADR 0005). Ein Modul mit unbekannten
+  Imports wird beim Laden abgelehnt.
+- Messen: Kompilierzeit pro Komponente und Kosten für Instanziierung plus Aufruf
+  (Ziel < 1 ms ohne eigene Rechenzeit, ADR 0002).
 - Limits: Speicher pro Instanz, Rechenzeit über Epoch-Unterbrechung, frische Instanz pro Aufruf.
 - Kein WASI-Dateisystem, keine Sockets, keine Uhr mit hoher Auflösung.
 
@@ -172,15 +190,20 @@ Firewall (P0-04/05).
 Seite ändern, die der Benutzer nicht bearbeiten darf (Confused Deputy); ein Patch mit
 `javascript:`-Link wird von der Firewall abgelehnt.
 
-### ☐ P0-11 Keep: PostgreSQL für Profil S
+### ☐ P0-11 Keep: PostgreSQL
 
 **Ziel:** `ContentRepository` auf PostgreSQL mit `sqlx`, Migrationen, getrennten Rollen
 (`bastion_delivery` nur lesend, `bastion_backend`, `bastion_migrate`), Row-Level-Security nach Site,
 Audit-Tabelle nur anfügbar.
 
+- Site-Kontext für RLS nur per `SET LOCAL` in der Transaktion (funktioniert mit dem Pooler im
+  Transaktionsmodus); Anwendungsrollen besitzen keine Tabellen, `FORCE ROW LEVEL SECURITY`.
+
 **Abnahme:** Integrationstests gegen eine lokale Test-Datenbank (per Skript gestartet, kein
 Netzwerk nach außen): Delivery-Rolle kann nicht schreiben; RLS verhindert Zugriff auf fremde Site
-auch bei absichtlich falscher Abfrage; `UPDATE`/`DELETE` auf Audit schlägt fehl.
+auch bei absichtlich falscher Abfrage; `UPDATE`/`DELETE` auf Audit schlägt fehl; ohne gesetzten
+Site-Kontext liefert eine Abfrage nichts (fail closed); der Site-Kontext einer Transaktion ist
+in der nächsten Transaktion derselben Verbindung nicht mehr gesetzt.
 **Neue Abhängigkeiten:** `sqlx`, `tokio`.
 
 ### ☐ P0-12 Render: Template-Sandbox
@@ -198,11 +221,14 @@ und `onclick=`.
 
 **Ziel:** Ein Binary liefert eine Seite aus PostgreSQL über die Template-Sandbox aus;
 eine CLI legt Site, Seiten und Inhalte mit einem Service-Principal an (alle Schreibvorgänge über
-Warden, Portcullis und Keep). Sicherheits-Header inklusive CSP mit Nonce.
+Warden, Portcullis und Keep). Sicherheits-Header inklusive hash-basierter CSP (ADR 0004).
+Delivery hängt nur vom lesenden Teil von Keep ab (CI-Check per `cargo tree`, ADR 0006).
+Startup-, Readiness- und Liveness-Endpunkte; sauberes Beenden bei `SIGTERM`.
 
 **Abnahme:** Unbekannte Hosts → 404 ohne Details; Pfade mit `..`, `%2e%2e`, doppelten
 Schrägstrichen oder Steuerzeichen werden abgelehnt; unbekannte Query-Parameter landen nicht in
-der Antwort; alle Sicherheits-Header sind gesetzt (Test prüft jeden einzeln).
+der Antwort; alle Sicherheits-Header sind gesetzt (Test prüft jeden einzeln); die CSP enthält
+weder `unsafe-inline` noch eine Nonce, die in einem Cache-Eintrag landen könnte.
 **Neue Abhängigkeiten:** `axum` (und damit `hyper`).
 
 ### ☐ P0-14 Fuzzing
@@ -212,6 +238,25 @@ Template-Linter und Pfad-Normalisierung. Kurzlauf (z. B. 60 s pro Target) als ei
 
 **Hinweis:** `cargo-fuzz` braucht eine Nightly-Toolchain; das Fuzzing läuft daher getrennt von
 `verify.sh` und nutzt die Nightly-Toolchain nur dafür.
+
+### ☐ P0-16 Lokale Umgebung: Compose und Kubernetes (k3d/kind)
+
+**Ziel:** Compose-Datei (PostgreSQL, Valkey) für den schnellen Zyklus; Helm-Chart, das auf
+k3d bzw. kind mit CloudNativePG und Valkey läuft (ADR 0006).
+
+- Pod Security `restricted`, `readOnlyRootFilesystem`, keine Linux-Capabilities, kein
+  Service-Account-Token, NetworkPolicies standardmäßig auf Verweigern.
+- Konfiguration nur aus ConfigMap und Secret-Dateien; fehlerhafte Konfiguration verhindert den Start.
+
+**Abnahme:** Gatehouse liefert im lokalen Cluster eine Seite aus; ein Test belegt, dass Delivery
+Valkey und PostgreSQL erreicht, aber nichts sonst (NetworkPolicy); mit ungültiger Konfiguration
+wird der Pod nicht ready; das Binary läuft ohne einen einzigen beschreibbaren Pfad außer `/tmp`
+(`emptyDir` mit Limit).
+
+### ☐ P0-17 Erste Performance-Messung
+
+**Ziel:** Lasttest gegen Gatehouse im lokalen Cluster, Vergleich mit den Zielen aus ADR 0002.
+Ergebnis entscheidet die Allocator-Frage (musl-Standard oder Alternative) als eigenes ADR.
 
 ### ☐ P0-15 Abschluss-Review der Phase
 
@@ -242,3 +287,6 @@ Am Ende von Phase 0 muss es für jeden dieser Angriffe mindestens einen Test geb
 | A13 | Zugriff auf fremde Site per SQL | Row-Level-Security (P0-11) |
 | A14 | Audit-Eintrag wird geändert oder gelöscht | PostgreSQL-Rechte (P0-11) |
 | A15 | Pfad-Traversal oder Host-Header-Tricks bei der Auslieferung | Gatehouse (P0-13) |
+| A16 | Seite wird zwischen Autorisierung und Schreiben verschoben (TOCTOU) | Warden + Keep (P0-03, P0-07) |
+| A17 | Manipulierte oder unsignierte WASM-Komponente wird geladen | Casemate (P0-09) |
+| A18 | Delivery-Binary enthält Schreibcode | CI-Check (P0-13) |
