@@ -8,8 +8,12 @@
 //! can never be passed where another kind (for example a [`SiteId`]) is expected.
 
 mod tree;
+mod workflow;
 
-pub use tree::{MAX_TREE_DEPTH, MAX_TREE_PAGES, PageTree, TreeError, TreeVersion};
+pub use tree::{DeleteMode, MAX_TREE_DEPTH, MAX_TREE_PAGES, PageTree, TreeError, TreeVersion};
+pub use workflow::{
+    Approved, Content, Draft, InReview, Published, ReviewRule, WorkflowError, WorkflowState,
+};
 
 /// Identifier of a site (one website in a multi-site installation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

@@ -59,8 +59,10 @@ pub enum TreeError {
     TooManyPages,
     /// A page cannot be moved below itself or one of its descendants.
     MoveIntoOwnSubtree,
-    /// The root page cannot be moved or get a parent.
+    /// The root page cannot be moved, deleted or get a parent.
     RootIsFixed,
+    /// The page has children and the delete mode does not allow removing them.
+    HasChildren,
     /// No further tree version is available.
     VersionOverflow,
 }
@@ -72,6 +74,16 @@ impl core::fmt::Display for TreeError {
 }
 
 impl core::error::Error for TreeError {}
+
+/// What to do with the children of a page that is deleted. There is deliberately no
+/// default: the caller has to decide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteMode {
+    /// Refuse to delete a page that has children.
+    RefuseIfChildren,
+    /// Delete the page together with everything below it.
+    Recursive,
+}
 
 /// The page tree of one site.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -267,6 +279,42 @@ impl PageTree {
         }
         self.version = next;
         Ok(())
+    }
+
+    /// Deletes a page. Returns the removed pages (the page first, then its descendants).
+    ///
+    /// # Security
+    ///
+    /// Deleting increases the tree version, so tokens issued before the deletion are refused
+    /// by the store, also if a page with the same id is created again later.
+    ///
+    /// # Errors
+    ///
+    /// [`TreeError::RootIsFixed`] for the root, [`TreeError::UnknownPage`],
+    /// [`TreeError::HasChildren`] with [`DeleteMode::RefuseIfChildren`],
+    /// [`TreeError::VersionOverflow`]. On error the tree is unchanged.
+    pub fn delete(&mut self, page: PageId, mode: DeleteMode) -> Result<Vec<PageId>, TreeError> {
+        if page == self.root {
+            return Err(TreeError::RootIsFixed);
+        }
+        if !self.contains(page) {
+            return Err(TreeError::UnknownPage);
+        }
+        let mut removed = vec![page];
+        for &candidate in self.parents.keys() {
+            if candidate != page && self.is_within(candidate, page)? {
+                removed.push(candidate);
+            }
+        }
+        if removed.len() > 1 && mode == DeleteMode::RefuseIfChildren {
+            return Err(TreeError::HasChildren);
+        }
+        let next = self.next_version()?;
+        for gone in &removed {
+            self.parents.remove(gone);
+        }
+        self.version = next;
+        Ok(removed)
     }
 
     fn next_version(&self) -> Result<TreeVersion, TreeError> {
@@ -487,6 +535,52 @@ mod tests {
             ),
             Err(TreeError::UnknownParent)
         );
+    }
+
+    #[test]
+    fn deleting_a_page_with_children_needs_an_explicit_decision() {
+        let mut tree = sample();
+        let before = tree.clone();
+        assert_eq!(
+            tree.delete(PRESSE, DeleteMode::RefuseIfChildren),
+            Err(TreeError::HasChildren)
+        );
+        assert_eq!(tree, before);
+        let removed = tree.delete(PRESSE, DeleteMode::Recursive).unwrap();
+        assert_eq!(removed, vec![PRESSE, PRESSE_2026]);
+        assert!(!tree.contains(PRESSE) && !tree.contains(PRESSE_2026));
+        assert!(tree.contains(KARRIERE));
+    }
+
+    #[test]
+    fn leaf_can_be_deleted_without_recursion() {
+        let mut tree = sample();
+        assert_eq!(
+            tree.delete(KARRIERE, DeleteMode::RefuseIfChildren),
+            Ok(vec![KARRIERE])
+        );
+    }
+
+    #[test]
+    fn root_and_unknown_pages_cannot_be_deleted() {
+        let mut tree = sample();
+        assert_eq!(
+            tree.delete(ROOT, DeleteMode::Recursive),
+            Err(TreeError::RootIsFixed)
+        );
+        assert_eq!(
+            tree.delete(PageId::new(999), DeleteMode::Recursive),
+            Err(TreeError::UnknownPage)
+        );
+    }
+
+    #[test]
+    fn deleting_and_recreating_a_page_id_changes_the_version() {
+        let mut tree = sample();
+        let before = tree.version();
+        tree.delete(KARRIERE, DeleteMode::RefuseIfChildren).unwrap();
+        tree.insert(KARRIERE, PRESSE).unwrap();
+        assert!(tree.version() > before);
     }
 
     #[test]
