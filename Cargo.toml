@@ -15,6 +15,15 @@ bastioncms-domain = { path = "crates/bastioncms-domain" }
 bastioncms-warden = { path = "crates/bastioncms-warden" }
 bastioncms-portcullis = { path = "crates/bastioncms-portcullis" }
 bastioncms-keep = { path = "crates/bastioncms-keep" }
+bastioncms-render = { path = "crates/bastioncms-render" }
+
+# Externe Abhaengigkeiten, freigegeben am 2026-11-28 (siehe deps-allowlist.txt).
+unicode-normalization = "0.1.26"
+url = "2.5.9"
+serde = { version = "1.0.229", features = ["derive"] }
+# Nur dev-dependencies:
+serde_json = "1.0.154"
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 
 # Diese Lints sind Teil der Sicherheitsarchitektur. Nicht abschwaechen.
 [workspace.lints.rust]

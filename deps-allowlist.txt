@@ -1,3 +1,8 @@
 # Freigegebene DIREKTE Abhaengigkeiten der Workspace-Crates.
 # Format: <crate-name>   # Zweck, Freigabedatum, wer
 # Neue Eintraege nur durch den Menschen. Kandidaten fuer Phase 0 stehen in docs/plan/phase-0.md.
+unicode-normalization   # NFC-Normalisierung in Portcullis (P0-04), 2026-11-28, Freigabe durch Maintainer
+proptest                # Property-Tests, nur dev-dependency, minimale Features (P0-04), 2026-11-28, Freigabe durch Maintainer
+url                     # URL-Parsing nach WHATWG, >= 2.5.9 wegen RUSTSEC-2026-0592 (P0-05), 2026-11-28, Freigabe durch Maintainer
+serde                   # feste DTOs mit deny_unknown_fields, nur derive (P0-05), 2026-11-28, Freigabe durch Maintainer
+serde_json              # vorerst nur dev-dependency fuer DTO-Tests (P0-05), 2026-11-28, Freigabe durch Maintainer
