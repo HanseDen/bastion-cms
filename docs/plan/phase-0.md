@@ -95,7 +95,7 @@ keine eigenen Permissions.
 nicht /karriere und nicht die Site; verschobene Seiten verlieren bzw. gewinnen Rechte
 entsprechend ihrer neuen Position; zyklische Bäume werden abgelehnt statt endlos durchlaufen.
 
-### ☐ P0-04 Portcullis: Unicode-Normalisierung und Property-Tests
+### ☑ P0-04 Portcullis: Unicode-Normalisierung und Property-Tests
 
 **Ziel:** NFC-Normalisierung in `validate_plain_text`, Property-Tests für die Validierung.
 
@@ -106,6 +106,11 @@ entsprechend ihrer neuen Position; zyklische Bäume werden abgelehnt statt endlo
 **Abnahme:** Property-Test „jede akzeptierte Ausgabe enthält keine Steuer- und Bidi-Zeichen
 und ist NFC“; Property-Test „validieren ist idempotent“; Tests für Homoglyphen-Kombinationen.
 **Neue Abhängigkeiten:** `unicode-normalization`, `proptest` (dev).
+
+**Ergebnis:** Zusätzlich zur Aufgabe werden alle `Default_Ignorable_Code_Point`-Zeichen,
+Braille-Leerzeichen, nicht zugewiesene und private Codepunkte abgelehnt; Joiner und
+Variation Selectors sind nur an Positionen mit legitimer Verwendung erlaubt; Marks und
+Joiner pro Basiszeichen sind begrenzt; Tabs sind konfigurierbar (Standard: abgelehnt).
 
 ### ☐ P0-05 Portcullis: Schema-Validierung für Inhaltstypen
 
@@ -134,6 +139,8 @@ Renderer, der daraus `Html` erzeugt. Text wird immer kodiert.
 - Benchmark (`criterion`) für das Rendern eines typischen Rich-Text-Dokuments.
 - Links im AST sind bereits validierte Links aus P0-05.
 - Verschachtelungstiefe und Knotenanzahl sind begrenzt.
+- Eingebettete Textwerte werden bidi-isoliert ausgegeben (`<bdi>` bzw. `dir="auto"`), damit
+  rechts-nach-links-Text eines Werts nicht in den umgebenden Text überläuft (Review P0-04).
 
 **Abnahme:** Ein Test-Korpus mit typischen XSS-Payloads (Tags, Attribute, Entities,
 Unicode-Escapes) erscheint ausschließlich kodiert in der Ausgabe; zu tiefe Bäume werden
