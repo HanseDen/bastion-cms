@@ -7,11 +7,20 @@ if ! command -v cargo-deny >/dev/null 2>&1; then
   printf 'FEHLER: cargo-deny ist nicht installiert (cargo install --locked cargo-deny).\n' >&2
   exit 1
 fi
+if ! command -v docker >/dev/null 2>&1; then
+  printf 'FEHLER: docker fehlt (Test-Datenbank fuer die Integrationstests).\n' >&2
+  exit 1
+fi
 
+source scripts/test-env.sh
 step() { printf '\n==> %s\n' "$1"; }
 
 step "Formatierung"
 cargo fmt --all -- --check
+
+# Vor Clippy: die sqlx-Makros pruefen Abfragen gegen die Test-Datenbank.
+step "Testumgebung (Test-Extensions, Test-Datenbank)"
+prepare_test_env
 
 step "Clippy (Warnungen sind Fehler)"
 cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -24,6 +33,9 @@ scripts/check-no-c-deps.sh
 
 step "Nur freigegebene direkte Abhaengigkeiten"
 scripts/check-deps-allowlist.sh
+
+step "Delivery ohne Schreib-Crates (ADR 0006)"
+scripts/check-delivery-deps.sh
 
 step "Waechter selbst testen"
 scripts/test-guards.sh

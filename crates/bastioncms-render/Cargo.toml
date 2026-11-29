@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 bastioncms-domain.workspace = true
 bastioncms-portcullis.workspace = true
+minijinja.workspace = true
+serde.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

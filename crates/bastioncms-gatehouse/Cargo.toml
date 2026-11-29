@@ -1,0 +1,27 @@
+[package]
+name = "bastioncms-gatehouse"
+description = "Gatehouse: delivery binary; depends only on the read side of Keep (ADR 0006)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Keine Abhaengigkeit auf bastioncms-keep (Schreibseite); scripts/check-delivery-deps.sh prueft das.
+[dependencies]
+bastioncms-domain.workspace = true
+bastioncms-portcullis.workspace = true
+bastioncms-render.workspace = true
+bastioncms-keep-read.workspace = true
+axum.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

@@ -11,6 +11,9 @@ publish.workspace = true
 bastioncms-domain.workspace = true
 bastioncms-warden.workspace = true
 bastioncms-portcullis.workspace = true
+bastioncms-keep-read.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

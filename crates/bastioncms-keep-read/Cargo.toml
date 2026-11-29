@@ -1,0 +1,21 @@
+[package]
+name = "bastioncms-keep-read"
+description = "Keep (read side): read-only repositories for delivery; contains no write paths"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bastioncms-domain.workspace = true
+bastioncms-warden.workspace = true
+bastioncms-portcullis.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

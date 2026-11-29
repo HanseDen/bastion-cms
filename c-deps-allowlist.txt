@@ -1,5 +1,17 @@
 # Abhaengigkeiten mit C-Code (*-sys, cc, cmake, bindgen), die bewusst erlaubt sind.
-# Format: <crate-name>   # Begruendung
-# Grundsatz: keine C-Bibliotheken im Prozess. Einzige vorgesehene Ausnahme ist die
-# Kryptografie (aws-lc), sobald TLS bzw. Krypto gebraucht wird. Erst dann eintragen:
+# Format (siehe scripts/c-deps-lib.sh):
+#   <crate>                                       # reines Rust: darf keine C-Datei enthalten
+#   <crate> version=<v> <pfad>=sha256:<hash> ...  # genau diese C-Dateien in dieser Version
+# Grundsatz: keine C-Bibliotheken im Prozess. Vorgesehene Ausnahme ist die Kryptografie
+# (aws-lc), sobald TLS gebraucht wird (P0-16). Erst dann eintragen:
 # aws-lc-sys   # Krypto-Provider fuer rustls, FIPS-validiert, aktiv gepflegt
+#
+# Bei einem Update: C-Dateien lesen, dann Version und Hash erneuern (sha256sum).
+
+# Reine Rust-Syscall-Definitionen fuer rustix (von wasmtime genutzt), kein C. 2026-11-29.
+linux-raw-sys
+
+# wasmtime baut auf Linux immer src/runtime/vm/helpers.c (67 Zeilen): nur schwache
+# Symbol-Referenzen auf libunwind, keine Logik. Nicht abschaltbar ohne den Runtime-Teil.
+# Gelesen und freigegeben 2026-11-29 (Maintainer).
+wasmtime version=51.0.0 src/runtime/vm/helpers.c=sha256:9ca188454fa36ff71884c5a6fae4eaf2e339e78b0d035da2853bf76347ee91a2

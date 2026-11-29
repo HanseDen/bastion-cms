@@ -34,6 +34,10 @@ if ! [[ "$baseline" =~ ^[0-9]{1,3}\.[0-9]{2}$ ]]; then
   exit 1
 fi
 
+# Dieselbe Testumgebung wie verify.sh (Test-Extensions, Wegwerf-PostgreSQL).
+source scripts/test-env.sh
+prepare_test_env
+
 raw=$(cargo llvm-cov --workspace --locked --json --summary-only | jq -r '.data[0].totals.lines.percent')
 if ! [[ "$raw" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
   echo "FEHLER: Abdeckung konnte nicht ermittelt werden ('$raw')." >&2

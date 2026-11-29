@@ -2,4 +2,6 @@
 # Fest gepinnt. Updates bewusst per eigenem Commit (Sicherheitsupdates mit hoher Prioritaet).
 channel = "1.97.0"
 components = ["clippy", "rustfmt"]
+# Fuer die Test-Extensions (P0-09): no_std-Gaeste und Gaeste mit std/WASI.
+targets = ["wasm32-unknown-unknown", "wasm32-wasip2"]
 profile = "minimal"

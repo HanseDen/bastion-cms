@@ -33,5 +33,43 @@ must_pass  identifier          'let not_unsafe_fn = 1;'
 must_pass  harmless-allow      '#[allow(clippy::too_many_lines)] fn f() {}'
 must_pass  method-expect       'let x = y.expect("msg");'
 
+# --- C-Abhaengigkeiten (scripts/c-deps-lib.sh) ---------------------------------------------
+source scripts/c-deps-lib.sh
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/pure/src" "$tmp/withc/src"
+echo 'fn f() {}' > "$tmp/pure/src/lib.rs"
+echo 'int helper(void) { return 0; }' > "$tmp/withc/src/helper.c"
+hash=$(sha256sum "$tmp/withc/src/helper.c" | cut -d' ' -f1)
+
+c_case() { # <erwartet: pass|block> <name> <allowlist-inhalt> <crate> <version> <verzeichnis>
+  printf '%s\n' "$3" > "$tmp/allow.txt"
+  c_dep_check "$4" "$5" "$6" "$tmp/allow.txt" 2>/dev/null
+  local rc=$?
+  if [[ $1 == pass && $rc -ne 0 ]]; then echo "WAECHTER-FEHLER: faelschlich blockiert: $2" >&2; fail=1; fi
+  if [[ $1 == block && $rc -eq 0 ]]; then echo "WAECHTER-FEHLER: nicht erkannt: $2" >&2; fail=1; fi
+}
+
+c_case block not-allowlisted    'other-sys'                                   foo-sys 1.0.0 "$tmp/pure"
+c_case pass  pure-allowlisted   'foo-sys   # reines Rust'                     foo-sys 1.0.0 "$tmp/pure"
+c_case block unpinned-c-file    'foo   # reines Rust'                         foo     1.0.0 "$tmp/withc"
+c_case pass  pinned-c-file      "foo version=1.0.0 src/helper.c=sha256:$hash" foo     1.0.0 "$tmp/withc"
+c_case block other-version      "foo version=1.0.0 src/helper.c=sha256:$hash" foo     1.0.1 "$tmp/withc"
+c_case block wrong-hash         "foo version=1.0.0 src/helper.c=sha256:00"    foo     1.0.0 "$tmp/withc"
+c_case block comment-only-match '# foo version=1.0.0'                         foo     1.0.0 "$tmp/pure"
+echo 'int more(void);' > "$tmp/withc/src/extra.h"
+c_case block extra-c-file       "foo version=1.0.0 src/helper.c=sha256:$hash" foo     1.0.0 "$tmp/withc"
+
+# --- Delivery ohne Schreib-Crates (scripts/check-delivery-deps.sh) -------------------------
+delivery_case() { # <erwartet: pass|block> <name> <paketliste>
+  printf '%s\n' "$3" | scripts/check-delivery-deps.sh --stdin >/dev/null 2>&1
+  local rc=$?
+  if [[ $1 == pass && $rc -ne 0 ]]; then echo "WAECHTER-FEHLER: faelschlich blockiert: $2" >&2; fail=1; fi
+  if [[ $1 == block && $rc -eq 0 ]]; then echo "WAECHTER-FEHLER: nicht erkannt: $2" >&2; fail=1; fi
+}
+delivery_case pass  read-side-only  $'bastioncms-gatehouse v0.0.1\nbastioncms-keep-read v0.0.1'
+delivery_case block write-side      $'bastioncms-gatehouse v0.0.1\nbastioncms-keep v0.0.1 (/x)'
+delivery_case block cli             $'bastioncms-mason v0.0.1'
+
 if [[ $fail -ne 0 ]]; then exit 1; fi
 echo "OK: Waechter erkennen alle Testfaelle korrekt."

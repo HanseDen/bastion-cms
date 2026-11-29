@@ -233,6 +233,18 @@ Endlosschleife, eine mit Speicherbombe, eine mit unerlaubtem Import. Nur die har
 durch; die anderen werden abgebrochen bzw. abgelehnt, der Host bleibt stabil.
 **Neue Abhängigkeiten:** `wasmtime`, für die Test-Extensions `wit-bindgen`.
 
+**Vorbereitet (2026-11-29):** freigegeben sind `wasmtime` 51 (Features `runtime`, `cranelift`,
+`component-model`, `std`; ohne `cache`, WASI und `async`), `ed25519-dalek`, `sha2`, für die Gäste
+`wit-bindgen` und `dlmalloc`. wasmtime baut auf Linux `helpers.c` (67 Zeilen, nur schwache
+Symbole); Version und Hash stehen in `c-deps-allowlist.txt`, `check-no-c-deps.sh` prüft jetzt
+den tatsächlich gebauten Graphen. Test-Extensions liegen in `test-extensions/` (eigener
+Workspace, je Gast eine Datei `build-target`) und werden von `scripts/build-test-extensions.sh`
+gebaut. Ergebnis der Probe: Ein Rust-Gast mit `std` auf `wasm32-wasip2` importiert 14
+WASI-Schnittstellen (gut als Extension „unerlaubter Import“); die harmlose Extension ist daher
+`no_std` auf `wasm32-unknown-unknown` mit `dlmalloc`, ohne eigenes `unsafe`, und wird mit
+`wasm-tools component new` zur Komponente (keine Importe). Der Signierschlüssel der Tests wird
+aus einem im Test stehenden, als „nur Test“ markierten Seed erzeugt.
+
 ### ☐ P0-10 Casemate: Capabilities und Schnittmenge mit Benutzerrechten
 
 **Ziel:** Host-Funktion `content.get` und das `enrich`-Ergebnis werden gegen das Manifest der
@@ -266,6 +278,13 @@ Site-Kontext liefert eine Abfrage nichts (fail closed); der Site-Kontext einer T
 in der nächsten Transaktion derselben Verbindung nicht mehr gesetzt.
 **Neue Abhängigkeiten:** `sqlx`, `tokio`.
 
+**Vorbereitet (2026-11-29):** `sqlx` ohne TLS bis P0-16 (Krypto-Provider enthält C; dann
+aws-lc-rs). Verbindungen zu anderen Hosts als `127.0.0.1` lehnt die Konfiguration bis dahin ab.
+Lesender Teil als eigenes Crate `bastioncms-keep-read`. `scripts/test-db.sh` startet
+`postgres:17-alpine` (per Digest gepinnt, tmpfs, `--read-only`, `--cap-drop ALL`, Port nur auf
+127.0.0.1, Zufallspasswort); `verify.sh` und `check-coverage.sh` starten sie vor Clippy, weil
+die sqlx-Makros gegen die Datenbank prüfen (kein `.sqlx`-Offline-Cache, kein `sqlx-cli`).
+
 ### ☐ P0-12 Render: Template-Sandbox
 
 **Ziel:** Templates für Seite und Inhaltselemente mit automatischem Escaping; kein `raw`-Filter,
@@ -276,6 +295,11 @@ Ein Linter lehnt Inline-Skripte und `on*`-Attribute ab.
 wird abgelehnt; eine endlose Template-Rekursion wird abgebrochen; der Linter findet `<script>`
 und `onclick=`.
 **Neue Abhängigkeiten:** `minijinja`.
+
+**Vorbereitet (2026-11-29):** `minijinja` ohne `builtins` (Features `multi_template`, `fuel`,
+`serde`). Achtung: `|safe` funktioniert auch ohne `builtins` (Probe: `{{ x|safe }}` gibt `<b>`
+roh aus). Der Linter bzw. die Template-Prüfung beim Laden muss `safe` und `|escape(false)`-artige
+Konstrukte daher selbst ablehnen; ein Test belegt das.
 
 ### ☐ P0-13 Minimale Auslieferung (Gatehouse) und CLI (Mason)
 
@@ -292,6 +316,11 @@ Schrägstrichen oder Steuerzeichen werden abgelehnt; unbekannte Query-Parameter 
 der Antwort; alle Sicherheits-Header sind gesetzt (Test prüft jeden einzeln); die CSP enthält
 weder `unsafe-inline` noch eine Nonce, die in einem Cache-Eintrag landen könnte.
 **Neue Abhängigkeiten:** `axum` (und damit `hyper`).
+
+**Vorbereitet (2026-11-29):** `axum` (nur `http1`, `tokio`), `tracing`, `tracing-subscriber`
+(JSON, ohne `env-filter`). Gerüste `bastioncms-gatehouse` und `bastioncms-mason` angelegt;
+`scripts/check-delivery-deps.sh` (in `verify.sh`) lehnt `bastioncms-keep` und `bastioncms-mason`
+im Graphen von Gatehouse ab.
 
 ### ☐ P0-14 Fuzzing
 
