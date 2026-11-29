@@ -1,6 +1,6 @@
 # ADR 0009: Rechte beim Verschieben von Seiten
 
-- **Status:** vorgeschlagen
+- **Status:** angenommen
 - **Datum:** 2026-11-29
 
 ## Kontext
@@ -11,7 +11,7 @@ gewinnt Rechte an ihr; Redakteure des alten Teilbaums verlieren sie. Die Review 
 (H2) zeigte drei Wege zur Rechteausweitung, solange nur `MovePage` auf der Seite und
 `EditContent` auf dem Ziel verlangt wurden.
 
-## Entscheidung (Vorschlag)
+## Entscheidung
 
 Eine Seite darf nur verschoben werden, wenn der Prinzipal
 
@@ -32,6 +32,31 @@ ignoriert.
 Beide Tokens müssen zum selben Prinzipal und zur selben Site gehören. Der Audit-Eintrag
 enthält alten und neuen Elternknoten und die Zahl der verschobenen Seiten.
 
+### Vier-Augen-Prinzip (konfigurierbar, Standard: an)
+
+Ob ein Verschieben einen zweiten Prinzipal braucht, ist konfigurierbar (`MoveReview`):
+
+- **Standard `FourEyes`:** Ein Verschieben ist zunächst nur ein Antrag. Beim Antrag werden die
+  Regeln 1–5 für den Antragsteller geprüft; ein unzulässiger Antrag wird gar nicht angelegt.
+  Ein anderer Prinzipal gibt ihn frei, nicht in derselben Transaktion wie der Antrag. Er
+  braucht `MovePage` auf der Seite und auf dem neuen Elternknoten, und auch er darf durch die
+  Verschiebung auf keiner verschobenen Seite eine Permission gewinnen (Regel 5 gilt für beide).
+  Bei der Freigabe werden die Regeln für den Antragsteller erneut geprüft, erst dann wird
+  verschoben. Direktes Verschieben wird abgelehnt.
+- **`Direct`:** Der Betreiber kann für die ganze Installation direktes Verschieben erlauben.
+- **Monotonie (I9):** Eine einzelne Site kann das Vier-Augen-Prinzip wieder einschalten, aber
+  nie abschalten. Das Einschalten ist eine Setup-Aktion mit Audit-Eintrag.
+- Ein Antrag verfällt, sobald sich der Baum der Site oder die Policy ändert (fail closed): Der
+  Freigebende soll nie über einen anderen Zustand entscheiden, als beantragt wurde. Verfallene
+  Anträge werden sofort entfernt, mit einem Audit-Eintrag, der dem Auslöser zugerechnet wird.
+- Antragsteller dürfen ihren Antrag zurückziehen; jeder mit `MovePage` auf der Seite darf
+  ihn ablehnen. Antrag, Freigabe und Ablehnung erzeugen je einen Audit-Eintrag; die Freigabe
+  nennt Antragsteller und Freigebenden.
+- Pro Seite gibt es höchstens einen offenen Antrag, pro Site höchstens `MAX_PENDING_MOVES`
+  (256). Eine Site kann so keine andere blockieren.
+- Ein fehlender Antrag und ein Antrag für eine andere Seite oder Site liefern denselben
+  Fehler; ein Token verrät nicht, welche Anträge anderswo offen sind.
+
 ## Sicherheitsfolgen
 
 - Schließt die Szenarien A (Struktur-Recht plus Teilbaum-Recht holt fremde Seiten in den
@@ -41,9 +66,16 @@ enthält alten und neuen Elternknoten und die Zahl der verschobenen Seiten.
   `MovePage` auf Nachkommen verschafft (Nachprüfung der Review von P0-07).
 - Rechte Dritter ändern sich weiterhin durch jedes erlaubte Verschieben (Teilbaum-Grants
   folgen der Position): Wer Rechte auf den Ziel-Teilbaum hat, gewinnt sie an den
-  verschobenen Seiten. Das ist gewollt, aber eine Absprache zwischen zwei Prinzipalen
-  (A verschiebt, B veröffentlicht) bleibt möglich; dagegen hilft nur ein Vier-Augen-Prinzip
-  für Verschiebungen. Jede Verschiebung ist im Audit nachvollziehbar.
+  verschobenen Seiten. Das ist gewollt. Gegen das Zusammenspiel zweier Prinzipale
+  (A verschiebt, B veröffentlicht) hilft das Vier-Augen-Prinzip, das standardmäßig gilt; mit
+  `Direct` nimmt der Betreiber dieses Risiko bewusst in Kauf. Jede Verschiebung ist im Audit
+  nachvollziehbar.
+- Das Vier-Augen-Prinzip schützt nicht vor zwei zusammenarbeitenden Prinzipalen, die beide
+  ohne Rechtegewinn verschieben dürfen; es macht eine Verschiebung aber von zwei Personen
+  abhängig und im Audit zwei Personen zurechenbar. Weil Regel 5 auch für den Freigebenden
+  gilt, kann sich keiner der beiden durch die Verschiebung Rechte verschaffen.
+- Die Schutzwirkung hängt daran, dass Handler Prinzipale korrekt authentifizieren; Chancery
+  soll für Freigaben eine eigene Sitzung mit MFA verlangen (Review-Hinweis, Phase 1).
 
 ## Konsequenzen
 
@@ -55,5 +87,7 @@ enthält alten und neuen Elternknoten und die Zahl der verschobenen Seiten.
 ## Verworfene Alternativen
 
 - **Nur `MovePage` auf der Seite:** erlaubt Rechteausweitung (Szenario A).
-- **Vier-Augen-Freigabe für Verschiebungen:** sinnvoll als spätere Option pro Site, ersetzt
-  aber nicht die Rechteprüfung.
+- **Vier-Augen-Freigabe statt Rechteprüfung:** Die Freigabe ergänzt die Regeln 1–5, ersetzt
+  sie aber nicht; ein Freigebender soll keine Rechteausweitung absegnen können.
+- **Antrag bleibt bei Baumänderungen gültig:** würde den Freigebenden über einen anderen
+  Zustand entscheiden lassen als beantragt; verworfen zugunsten von fail closed.

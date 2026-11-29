@@ -187,7 +187,9 @@ Fehler alles zurück. `save_page` nimmt nur `Validated<PageRecord>` und ein Toke
 Transaktion; geprüft werden Site, Schema-, Policy- und Baumversion sowie die Kette der
 Vorfahren. Nach der Abschluss-Review hält Keep Policy und Bäume selbst, Tokens entstehen nur über
 `Transaction::authorize`, die Brand der Transaktion wird nicht herausgegeben. Verschieben
-folgt ADR 0009 (vorgeschlagen). Rollback auch bei Panic, keine wiederverwendeten
+folgt ADR 0009 (angenommen): standardmäßig mit Vier-Augen-Prinzip als Antrag und Freigabe
+(`request_move`/`approve_move`/`reject_move`), installationsweit abschaltbar, pro Site nur
+wieder einschaltbar. P0-11 braucht dafür eine Tabelle offener Anträge. Rollback auch bei Panic, keine wiederverwendeten
 Revisionsnummern, eindeutige Slugs unter Geschwistern, Schema-Vergleich auf Gleichheit.
 Ein eigener Repository-Trait folgt mit der PostgreSQL-Implementierung (P0-11),
 wenn die asynchrone Form der Transaktion feststeht.
