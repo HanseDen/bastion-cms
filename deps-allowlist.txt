@@ -15,6 +15,7 @@ minijinja               # Template-Sandbox, ohne builtins (P0-12), 2026-11-29, F
 axum                    # HTTP fuer Gatehouse, nur http1 (P0-13), 2026-11-29, Freigabe durch Maintainer
 tracing                 # strukturierte Logs (P0-13), 2026-11-29, Freigabe durch Maintainer
 tracing-subscriber      # Log-Ausgabe als JSON, ohne env-filter (P0-13), 2026-11-29, Freigabe durch Maintainer
+tower                   # nur dev-dependency: Router-Tests ohne Socket (P0-13), 2026-11-29, Freigabe durch Maintainer
 # Nur im separaten Workspace test-extensions/ (WASM-Gaeste, laufen nur in der Sandbox):
 wit-bindgen             # Bindings der Test-Extensions (P0-09), 2026-11-29, Freigabe durch Maintainer
 dlmalloc                # Allocator der no_std-Test-Extension, kein eigenes unsafe (P0-09), 2026-11-29, Freigabe durch Maintainer

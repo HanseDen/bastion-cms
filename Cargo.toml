@@ -44,6 +44,8 @@ minijinja = { version = "3.1.0", default-features = false, features = ["multi_te
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std", "json"] }
+# Nur dev-dependency: Anfragen direkt an den Router (ServiceExt::oneshot), ohne Socket.
+tower = { version = "0.5.3", default-features = false, features = ["util"] }
 
 # Diese Lints sind Teil der Sicherheitsarchitektur. Nicht abschwaechen.
 [workspace.lints.rust]

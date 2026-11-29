@@ -138,7 +138,15 @@ scripts/check-no-c-deps.sh        # keine C-Bibliotheken außer Allowlist
 scripts/check-deps-allowlist.sh   # nur freigegebene direkte Abhängigkeiten
 cargo deny check                  # Advisories, Lizenzen, Quellen (Pflicht, verify.sh schlägt ohne fehl)
 scripts/check-coverage.sh         # Testabdeckung messen, darf nicht sinken (--update hebt die Baseline an)
+scripts/check-delivery-deps.sh    # Gatehouse haengt nicht von Schreib-Crates ab (ADR 0006)
+scripts/build-test-extensions.sh  # Test-Extensions (test-extensions/) zu WASM-Komponenten bauen
+eval "$(scripts/test-db.sh start)"  # Wegwerf-PostgreSQL, setzt DATABASE_URL (sqlx-Makros brauchen sie)
+scripts/test-db.sh stop           # Test-Datenbank beenden
 ```
+
+`verify.sh` und `check-coverage.sh` bauen die Test-Extensions und starten die Test-Datenbank
+selbst (benötigt Docker und `wasm-tools`). `test-extensions/` ist ein eigener Workspace: Gäste
+laufen nur in der Sandbox; eigener `unsafe`-Code ist auch dort verboten (Edit-Hook).
 
 ---
 
