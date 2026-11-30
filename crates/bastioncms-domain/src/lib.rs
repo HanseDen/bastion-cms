@@ -67,6 +67,16 @@ impl PrincipalId {
     pub const fn get(self) -> u64 {
         self.0
     }
+
+    /// First identifier of the range reserved for service accounts (CLI, workers). Users are
+    /// below it, so an audit entry of a service can never be mistaken for one of a user.
+    pub const FIRST_SERVICE: u64 = 1 << 62;
+
+    /// Whether the identifier is in the range reserved for service accounts.
+    #[must_use]
+    pub const fn is_service(self) -> bool {
+        self.0 >= Self::FIRST_SERVICE
+    }
 }
 
 /// A resource that an action is performed on.
@@ -91,6 +101,14 @@ impl ResourceRef {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_principals_have_their_own_range() {
+        assert!(!PrincipalId::new(1).is_service());
+        assert!(!PrincipalId::new(PrincipalId::FIRST_SERVICE - 1).is_service());
+        assert!(PrincipalId::new(PrincipalId::FIRST_SERVICE).is_service());
+        assert!(PrincipalId::new(u64::MAX).is_service());
+    }
 
     #[test]
     fn resource_reports_its_site() {

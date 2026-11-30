@@ -4,7 +4,9 @@
 //!
 //! - A transaction is bound to one site: the site context for row-level security is set with
 //!   `set_config('bastion.site', …, true)` (transaction-local), and the page tree is read and
-//!   locked (`FOR SHARE` on the site row) in the same transaction. Tokens are issued only by
+//!   locked (`FOR NO KEY UPDATE` on the site row) in the same transaction. Write transactions
+//!   of one site therefore run one after the other; two of them cannot both hold a shared
+//!   lock and then deadlock when a tree change raises the version (review P0-13, L1). Tokens are issued only by
 //!   [`PgTransaction::authorize`], with the transaction's brand, the store's policy and this
 //!   tree (ADR 0007).
 //! - Before writing, the token is re-checked against policy and tree (versions and decision
@@ -27,7 +29,7 @@ use bastioncms_domain::{MAX_TREE_PAGES, PageId, PageTree, PrincipalId, ResourceR
 use bastioncms_keep_read::{LocalPool, begin_for_site, db_id};
 use bastioncms_portcullis::{LinkTarget, PageRecord, PageSchema, SafeLink, Validated};
 use bastioncms_warden::{
-    Authorized, Brand, Denied, EditContent, Permission, PolicyEngine, with_brand_async,
+    Authorized, Brand, CreatePage, Denied, EditContent, Permission, PolicyEngine, with_brand_async,
 };
 use sqlx::migrate::Migrator;
 use sqlx::{Postgres, Transaction};
@@ -69,6 +71,12 @@ impl AuditSource {
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         };
         (part_ok(extension) && part_ok(field)).then(|| Self(format!("{extension}:{field}")))
+    }
+
+    /// The source of changes made through the setup CLI (Mason).
+    #[must_use]
+    pub fn cli() -> Self {
+        Self("mason:cli".to_owned())
     }
 
     /// The source as stored.
@@ -187,14 +195,15 @@ impl PgContentStore {
 }
 
 /// Reads the site's tree and locks the site row, so the tree cannot change until the
-/// transaction ends.
+/// transaction ends and write transactions of the site are serialized.
 async fn load_tree(
     tx: &mut Transaction<'static, Postgres>,
     site: SiteId,
 ) -> Result<PageTree, StoreError> {
     let id = db_id(site.get()).map_err(|_| StoreError::UnknownSite)?;
     let row = sqlx::query!(
-        "SELECT root_page, tree_version FROM bastion.sites WHERE site_id = $1 FOR SHARE",
+        "SELECT root_page, tree_version FROM bastion.sites WHERE site_id = $1
+         FOR NO KEY UPDATE",
         id
     )
     .fetch_optional(&mut **tx)
@@ -347,6 +356,68 @@ impl<'b> PgTransaction<'b, '_> {
         result
     }
 
+    /// Creates an empty page below the token's page (the parent). The tree of this
+    /// transaction changes, so tokens issued before no longer match it.
+    ///
+    /// # Errors
+    ///
+    /// Any [`StoreError`] from the re-check of the token; [`StoreError::TreeRefused`] if the
+    /// page exists or the tree would grow too deep or too large; [`StoreError::Database`].
+    /// An error after the first database write poisons the transaction.
+    pub async fn create_page(
+        &mut self,
+        auth: &Authorized<'b, CreatePage>,
+        page: PageId,
+    ) -> Result<Revision, StoreError> {
+        let (site, parent) = verify_token(auth, &self.store.policy, &self.tree)?;
+        let mut tree = self.tree.clone();
+        tree.insert(page, parent)
+            .map_err(|_| StoreError::TreeRefused)?;
+        let ids = (
+            to_db(site.get())?,
+            to_db(page.get())?,
+            to_db(parent.get())?,
+            to_db(auth.principal().get())?,
+        );
+        let result = self.insert_page(ids, auth.permission_name()).await;
+        match result {
+            Ok(revision) => {
+                // The database trigger raised the tree version by one, like `insert`.
+                self.tree = tree;
+                Ok(revision)
+            }
+            Err(error) => {
+                self.poisoned = true;
+                Err(error)
+            }
+        }
+    }
+
+    async fn insert_page(
+        &mut self,
+        (site, page, parent, principal): (i64, i64, i64, i64),
+        permission: &'static str,
+    ) -> Result<Revision, StoreError> {
+        sqlx::query!(
+            "INSERT INTO bastion.pages (site_id, page_id, parent_id) VALUES ($1, $2, $3)",
+            site,
+            page,
+            parent
+        )
+        .execute(&mut *self.tx)
+        .await
+        .map_err(database)?;
+        audit(
+            &mut self.tx,
+            site,
+            principal,
+            "create_page",
+            permission,
+            page,
+        )
+        .await
+    }
+
     async fn write_page(&mut self, write: PageWrite) -> Result<Revision, StoreError> {
         let revision = sqlx::query_scalar!(r#"SELECT nextval('bastion.revisions') AS "revision!""#)
             .fetch_one(&mut *self.tx)
@@ -392,6 +463,98 @@ impl<'b> PgTransaction<'b, '_> {
         .await
         .map_err(database)?;
         Ok(Revision(from_db(revision)?))
+    }
+}
+
+/// Takes a revision number and writes an audit entry without sources.
+async fn audit(
+    tx: &mut Transaction<'static, Postgres>,
+    site: i64,
+    principal: i64,
+    action: &'static str,
+    permission: &'static str,
+    page: i64,
+) -> Result<Revision, StoreError> {
+    let revision = sqlx::query_scalar!(r#"SELECT nextval('bastion.revisions') AS "revision!""#)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(database)?;
+    sqlx::query!(
+        "INSERT INTO bastion.audit (site_id, principal, action, permission, page_id, revision)
+         VALUES ($1, $2, $3, $4, $5, $6)",
+        site,
+        principal,
+        action,
+        permission,
+        page,
+        revision,
+    )
+    .execute(&mut **tx)
+    .await
+    .map_err(database)?;
+    Ok(Revision(from_db(revision)?))
+}
+
+/// Setup operations of the operator, through a pool of the role `bastion_migrate`.
+///
+/// # Security
+///
+/// Only the CLI (Mason) uses this; the application roles cannot create sites. Every
+/// operation is audited with the operator principal.
+#[derive(Debug)]
+pub struct PgAdmin {
+    pool: LocalPool,
+}
+
+impl PgAdmin {
+    /// Operator access through `pool` (role `bastion_migrate`).
+    #[must_use]
+    pub const fn new(pool: LocalPool) -> Self {
+        Self { pool }
+    }
+
+    /// Creates a site with its root page.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::SiteExists`] if the site exists; [`StoreError::UnknownSite`] for an
+    /// identifier beyond the database range; [`StoreError::Database`].
+    pub async fn create_site(
+        &self,
+        by: PrincipalId,
+        site: SiteId,
+        root: PageId,
+    ) -> Result<Revision, StoreError> {
+        let mut tx = begin_for_site(self.pool.pool(), site)
+            .await
+            .map_err(|_| StoreError::UnknownSite)?;
+        let (site, root, by) = (
+            to_db(site.get()).map_err(|_| StoreError::UnknownSite)?,
+            to_db(root.get())?,
+            to_db(by.get())?,
+        );
+        sqlx::query!(
+            "INSERT INTO bastion.sites (site_id, root_page) VALUES ($1, $2)",
+            site,
+            root
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| match error {
+            sqlx::Error::Database(db) if db.is_unique_violation() => StoreError::SiteExists,
+            _ => StoreError::Database,
+        })?;
+        sqlx::query!(
+            "INSERT INTO bastion.pages (site_id, page_id, parent_id) VALUES ($1, $2, NULL)",
+            site,
+            root
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(database)?;
+        let revision = audit(&mut tx, site, by, "add_site", "system.add_site", root).await?;
+        tx.commit().await.map_err(database)?;
+        Ok(revision)
     }
 }
 

@@ -10,7 +10,6 @@ publish.workspace = true
 # Keine Abhaengigkeit auf bastioncms-keep (Schreibseite); scripts/check-delivery-deps.sh prueft das.
 [dependencies]
 bastioncms-domain.workspace = true
-bastioncms-portcullis.workspace = true
 bastioncms-render.workspace = true
 bastioncms-keep-read.workspace = true
 axum.workspace = true
@@ -21,7 +20,6 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-proptest.workspace = true
 tower.workspace = true
 
 [lints]

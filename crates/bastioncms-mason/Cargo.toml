@@ -12,6 +12,7 @@ bastioncms-domain.workspace = true
 bastioncms-warden.workspace = true
 bastioncms-portcullis.workspace = true
 bastioncms-keep.workspace = true
+bastioncms-keep-read.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -20,6 +21,7 @@ serde_json.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+sqlx.workspace = true
 
 [lints]
 workspace = true

@@ -497,7 +497,19 @@ aufgenommen und durch die Regeln oben behoben. Zusätzlich prüft ein Round-Trip
 gerenderte Ausgabe jeder akzeptierten Vorlage für alle Kombinationen von Flags selbst die
 Prüfung besteht.
 
+Nachprüfung: Vier weitere Umgehungen behoben. Ein Ausdruck konnte das RCDATA-Ende zusammensetzen
+(`</ti{{ 'tle' }}`), ein Partial auf `<` enden (auch `x<\n`), `</` ohne Buchstaben wird im Browser
+zum Bogus-Kommentar, und ein Doctype endet am ersten `>` auch in Anführungszeichen. Elemente
+stehen jetzt in einer Allowlist statt in einer Denylist, Elementnamen sind `[a-z0-9-]`, als
+Doctype gilt nur genau `<!doctype html>`.
+
 Offen:
+- Einelementige Listenliterale nach Schlüsselwörtern (`in[x]`) sind syntaktisch möglich, aber
+  harmlos (keine Kommas, Listen werden nicht ausgegeben).
+- `data-*` nimmt Ausdrücke auf; ein späteres JavaScript-Framework, das `data-*` auswertet, würde
+  das gefährlich machen.
+- Ein Tausch einer Theme-Datei gegen einen FIFO zwischen Prüfung und Öffnen blockiert den Start
+  (braucht Schreibzugriff auf das Theme).
 - Bedingte Attribute (`class="{% if %}…"`) sind nicht mehr möglich; Themes duplizieren das
   Element im Zweig. Ein kontextzusammenführender Linter (wie Go `html/template`) könnte das
   später wieder erlauben.
@@ -508,7 +520,7 @@ Offen:
 Offen: Links in Templates (`href` mit Werten) brauchen einen eigenen Werttyp aus `SafeLink`;
 bis dahin rendert der Rich-Text-Renderer Links, Templates setzen nur feste URLs.
 
-### ☐ P0-13 Minimale Auslieferung (Gatehouse) und CLI (Mason)
+### ☑ P0-13 Minimale Auslieferung (Gatehouse) und CLI (Mason)
 
 **Ziel:** Ein Binary liefert eine Seite aus PostgreSQL über die Template-Sandbox aus;
 eine CLI legt Site, Seiten und Inhalte mit einem Service-Principal an (alle Schreibvorgänge über
@@ -528,6 +540,60 @@ weder `unsafe-inline` noch eine Nonce, die in einem Cache-Eintrag landen könnte
 (JSON, ohne `env-filter`). Gerüste `bastioncms-gatehouse` und `bastioncms-mason` angelegt;
 `scripts/check-delivery-deps.sh` (in `verify.sh`) lehnt `bastioncms-keep` und `bastioncms-mason`
 im Graphen von Gatehouse ab.
+
+**Ergebnis:**
+- **Gatehouse** (`bastioncms-gatehouse`, Binary und Bibliothek):
+  - nur `GET`/`HEAD`, Body-Limit 0;
+  - Site aus dem `Host` gegen eine feste Tabelle, unbekannt → 404 ohne Inhalt, mehrdeutig
+    (zwei `Host`, absolute URI mit anderem Host) → 400;
+  - nur kanonische Slug-Pfade, sonst 400 vor jeder Abfrage; Query-Strings werden ignoriert;
+  - Seite per rekursiver Abfrage in einer Transaktion (Rolle `bastion_delivery`), gerendert nur
+    über die Template-Sandbox;
+  - auf jeder Antwort, auch axums 405: CSP `default-src 'none'` … ohne `unsafe-inline` und
+    ohne Nonce, `nosniff`, `DENY`, `no-referrer`, COOP/CORP, Permissions-Policy, HSTS,
+    `no-store`;
+  - je Seite Zeitlimit (5 s) und höchstens 256 gleichzeitig, sonst sofort 503;
+  - Health-Endpunkte; Readiness erst nach Theme, Probe-Rendering von `page.html` und
+    Datenbank, bei `SIGTERM` nicht mehr ready und sauberes Beenden (Test mit echtem Signal);
+  - Konfiguration als JSON mit `deny_unknown_fields` (doppelte Hosts abgelehnt), Datenbank-URL
+    aus einer eigenen Datei, Dateien nur bis zum Limit gelesen.
+- **Mason** (`bastioncms-mason`): `migrate`, `create-site` (Rolle `bastion_migrate`),
+  `create-page` und `save-page` (Rolle `bastion_backend`).
+  - Akteure nur aus dem reservierten Bereich der Service-Principals
+    (`PrincipalId::is_service`).
+  - Seiteninhalte als strenges DTO durch die Firewall; Audit mit Quelle `mason:cli`.
+  - URLs nur aus Dateien.
+- **Keep:**
+  - `PgTransaction::create_page` (Recht `page.create` auf der Elternseite) und
+    `PgAdmin::create_site`; Migration `0002_create_pages.sql` (Spaltenrecht `INSERT` und
+    Trigger, der die Baumversion erhöht).
+  - Die Site-Zeile wird mit `FOR NO KEY UPDATE` gesperrt: Schreibtransaktionen einer Site laufen
+    nacheinander. Mit `FOR SHARE` gerieten parallele Anlagen in einen Deadlock (Test belegt).
+
+Review (security-reviewer), umgesetzt:
+- M1: Service-Bereich und Audit-Quelle.
+- M3: mehrdeutige Hosts.
+- M4: eine Abfrage je Seite, Zeitlimit, Lastabwurf.
+- L1: Deadlock.
+- L2: Header auch auf 405.
+- L3: doppelte Hosts, Site-Bereich.
+- L4: Lesen mit Limit.
+- H1: Probe-Rendering beim Start.
+- H2: Auflösung und Lesen in einer Transaktion.
+- H3: neue Migration statt Änderung an `0001`.
+- H4: unnötige Abhängigkeiten von Gatehouse entfernt.
+- H7: Testdateien mit Passwort `0600`.
+
+Offen:
+- `PgAdmin::create_site` verlangt kein `Authorized` (Ausnahme von I4 für die Einrichtung durch den
+  Betreiber); sie braucht die Rolle `bastion_migrate`, die Tabellen besitzt. Eine System-Permission
+  bzw. eigene Rolle zum Anlegen von Sites sollte das in Phase 1 ersetzen (ADR offen, M2).
+- Mason baut seine Policy selbst; die eigentliche Grenze ist das Datenbank-Credential. Eine
+  gespeicherte, autoritative Policy folgt in Phase 1.
+- Kein Header-Read-Timeout im HTTP-Server (Slowloris); in Kubernetes vor einem Ingress betreiben
+  oder mit `hyper`-Timern nachrüsten. Kein Drain-Fenster zwischen „not ready“ und Beenden.
+- Delivery liefert jeden gespeicherten Stand; einen Veröffentlichungsstatus gibt es noch nicht.
+- Das Audit von `create_page` nennt die Elternseite nicht.
 
 ### ☐ P0-14 Fuzzing
 

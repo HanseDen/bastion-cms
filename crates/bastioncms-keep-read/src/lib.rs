@@ -16,8 +16,9 @@
 //!   ([`check_local`]).
 //! - SQL only through the `sqlx` macros, always parameterized (invariant I7).
 
-use bastioncms_domain::{PageId, SiteId};
-use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
+use bastioncms_domain::{MAX_TREE_DEPTH, PageId, SiteId};
+pub use sqlx::postgres::PgConnectOptions;
+use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{Postgres, Transaction};
 
 /// Why a read failed. Details go to the log only.
@@ -185,6 +186,66 @@ impl PageReader {
     #[must_use]
     pub const fn new(pool: LocalPool) -> Self {
         Self { pool }
+    }
+
+    /// The saved page at the slug path `segments` below the site's root (empty: the root),
+    /// resolved and read in one query (review P0-13, M4 and H2). `None` if a segment does not
+    /// match, the page was never saved, or the path is deeper than the tree may be.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError`].
+    pub async fn page_at(
+        &self,
+        site: SiteId,
+        segments: &[&str],
+    ) -> Result<Option<(PageId, StoredPage)>, ReadError> {
+        if segments.len() > MAX_TREE_DEPTH {
+            return Ok(None);
+        }
+        let site_id = db_id(site.get())?;
+        let segments: Vec<String> = segments.iter().map(|s| (*s).to_owned()).collect();
+        let mut tx = begin_for_site(self.pool.pool(), site).await?;
+        let row = sqlx::query!(
+            r#"WITH RECURSIVE path (page_id, depth) AS (
+                   SELECT root_page, 0 FROM bastion.sites WHERE site_id = $1
+                   UNION ALL
+                   SELECT child.page_id, path.depth + 1
+                   FROM path
+                   JOIN bastion.pages child
+                     ON child.site_id = $1
+                    AND child.parent_id = path.page_id
+                    AND child.slug = ($2::text[])[path.depth + 1]
+                   WHERE path.depth < cardinality($2::text[])
+               )
+               SELECT page.page_id AS "page_id!", page.title AS "title!", page.slug AS "slug!",
+                      page.teaser, page.link, page.layout AS "layout!",
+                      page.revision AS "revision!"
+               FROM path
+               JOIN bastion.pages page ON page.site_id = $1 AND page.page_id = path.page_id
+               WHERE path.depth = cardinality($2::text[]) AND page.revision IS NOT NULL"#,
+            site_id,
+            &segments,
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| ReadError::Database)?;
+        tx.commit().await.map_err(|_| ReadError::Database)?;
+        row.map(|row| {
+            let page = PageId::new(u64::try_from(row.page_id).map_err(|_| ReadError::OutOfRange)?);
+            Ok((
+                page,
+                StoredPage {
+                    title: row.title,
+                    slug: row.slug,
+                    teaser: row.teaser,
+                    link: row.link,
+                    layout: row.layout,
+                    revision: u64::try_from(row.revision).map_err(|_| ReadError::OutOfRange)?,
+                },
+            ))
+        })
+        .transpose()
     }
 
     /// The saved page, or `None` if it does not exist, was never saved, or belongs to

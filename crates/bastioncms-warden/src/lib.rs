@@ -171,6 +171,8 @@ permissions! {
     PublishContent => "content.publish",
     /// Move a page within the page tree.
     MovePage => "page.move",
+    /// Create a page below a page (the permission is checked on the parent).
+    CreatePage => "page.create",
 }
 
 /// Marker for an invariant lifetime: `'b` can neither grow nor shrink.

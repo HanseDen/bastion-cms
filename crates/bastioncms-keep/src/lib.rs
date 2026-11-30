@@ -129,7 +129,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod pg;
 
-pub use pg::{AuditSource, MAX_AUDIT_SOURCES, PgContentStore, PgTransaction, migrator};
+pub use pg::{AuditSource, MAX_AUDIT_SOURCES, PgAdmin, PgContentStore, PgTransaction, migrator};
 
 use bastioncms_domain::{PageId, PageTree, PrincipalId, ResourceRef, SiteId, TreeVersion};
 use bastioncms_portcullis::{LinkTarget, PageRecord, PageSchema, Validated};
@@ -143,6 +143,13 @@ use bastioncms_warden::{
 pub struct Revision(u64);
 
 impl Revision {
+    /// A revision number as an editor or client reported it, e.g. the revision a save
+    /// started from (optimistic locking). It proves nothing; the store compares it.
+    #[must_use]
+    pub const fn from_stored(raw: u64) -> Self {
+        Self(raw)
+    }
+
     /// Raw revision number.
     #[must_use]
     pub const fn get(self) -> u64 {

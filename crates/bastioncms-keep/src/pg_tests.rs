@@ -11,7 +11,7 @@ use std::fmt::Write;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{AuditSource, MAX_AUDIT_SOURCES, PgContentStore, migrator};
+use super::{AuditSource, MAX_AUDIT_SOURCES, PgAdmin, PgContentStore, migrator};
 use crate::StoreError;
 use bastioncms_domain::{PageId, PrincipalId, ResourceRef, SiteId};
 use bastioncms_keep_read::{LocalPool, PageReader, begin_for_site};
@@ -19,12 +19,13 @@ use bastioncms_portcullis::{
     DeploymentBase, PageInput, PageSchema, PageSchemaSpec, SchemaVersion, TextLimits, Untrusted,
     validate_page,
 };
-use bastioncms_warden::{EditContent, Grant, PolicyEngine, PolicyVersion, Scope};
+use bastioncms_warden::{CreatePage, EditContent, Grant, PolicyEngine, PolicyVersion, Scope};
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use sqlx::{Connection, PgConnection};
 use tokio::sync::OnceCell;
 
 struct Setup {
+    migrate: PgConnectOptions,
     password: String,
     admin: PgConnectOptions,
     backend: PgConnectOptions,
@@ -71,14 +72,15 @@ async fn setup() -> &'static Setup {
             // A previous run against the same container left the roles with the login right,
             // which the migration refuses (as it would for roles of another installation).
             sqlx::raw_sql(
-                "ALTER ROLE bastion_backend NOLOGIN; ALTER ROLE bastion_delivery NOLOGIN",
+                "ALTER ROLE bastion_backend NOLOGIN; ALTER ROLE bastion_delivery NOLOGIN; \
+                 ALTER ROLE bastion_migrate NOLOGIN",
             )
             .execute(&mut conn)
             .await
             .unwrap();
             migrator().run(&pool).await.unwrap();
             let password = random_hex(16);
-            for role in ["bastion_backend", "bastion_delivery"] {
+            for role in ["bastion_backend", "bastion_delivery", "bastion_migrate"] {
                 sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
                     "ALTER ROLE {role} LOGIN PASSWORD '{password}'"
                 )))
@@ -88,6 +90,7 @@ async fn setup() -> &'static Setup {
             }
             let as_role = |role: &str| admin.clone().username(role).password(&password);
             Setup {
+                migrate: as_role("bastion_migrate"),
                 password: password.clone(),
                 backend: as_role("bastion_backend"),
                 delivery: as_role("bastion_delivery"),
@@ -895,12 +898,16 @@ async fn backend_cannot_change_the_tree_or_identities() {
 
     let mut tx = begin_for_site(&backend, site).await.unwrap();
     let insert = sqlx::query!(
-        "INSERT INTO bastion.pages (site_id, page_id, parent_id) VALUES ($1, 50, 1)",
+        "INSERT INTO bastion.pages (site_id, page_id, parent_id, title, slug, layout, revision)
+         VALUES ($1, 50, 1, 'x', 'x', 'x', 1)",
         id
     )
     .execute(&mut *tx)
     .await;
-    assert!(insert.is_err(), "backend must not create pages");
+    assert!(
+        insert.is_err(),
+        "backend must not create pages with content"
+    );
     drop(tx);
     for column in ["parent_id", "site_id", "page_id"] {
         let mut tx = begin_for_site(&backend, site).await.unwrap();
@@ -1094,4 +1101,232 @@ async fn migration_refuses_roles_that_can_already_log_in() {
     save(&store, site, EDITOR, NEWS, input("A", "a", None), None, &[])
         .await
         .unwrap();
+}
+
+// --- setup operations (P0-13) -------------------------------------------------------------
+
+#[tokio::test]
+async fn operator_creates_sites_once_and_audited() {
+    let setup = setup().await;
+    let admin = PgAdmin::new(local(&setup.migrate, 1).await);
+    let site = SiteId::new(NEXT_SITE.fetch_add(1, Ordering::Relaxed));
+    let operator = PrincipalId::new(1000);
+    admin
+        .create_site(operator, site, PageId::new(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        admin.create_site(operator, site, PageId::new(1)).await,
+        Err(StoreError::SiteExists)
+    );
+    assert_eq!(
+        admin
+            .create_site(operator, SiteId::new(u64::MAX), PageId::new(1))
+            .await,
+        Err(StoreError::UnknownSite)
+    );
+    assert_eq!(audit_count(site).await, 1);
+    // the application roles cannot create sites
+    let backend = pool(&setup.backend, 1).await;
+    let other = SiteId::new(NEXT_SITE.fetch_add(1, Ordering::Relaxed));
+    let mut tx = begin_for_site(&backend, other).await.unwrap();
+    let insert = sqlx::query!(
+        "INSERT INTO bastion.sites (site_id, root_page) VALUES ($1, 1)",
+        i64::try_from(other.get()).unwrap()
+    )
+    .execute(&mut *tx)
+    .await;
+    assert!(insert.is_err());
+}
+
+async fn create(
+    store: &PgContentStore,
+    site: SiteId,
+    principal: PrincipalId,
+    parent: PageId,
+    page: PageId,
+) -> Result<(), StoreError> {
+    store
+        .transaction(site, async |tx| {
+            let auth = tx
+                .authorize::<CreatePage>(principal, ResourceRef::Page(site, parent))
+                .map_err(|_| StoreError::NotPermitted)?;
+            tx.create_page(&auth, page).await.map(|_| ())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn pages_are_created_below_permitted_parents() {
+    let site = new_site().await;
+    let store = PgContentStore::new(
+        local(&setup().await.backend, 2).await,
+        PolicyEngine::new(
+            PolicyVersion::new(1),
+            vec![
+                Grant::new::<CreatePage>(EDITOR, Scope::Page(site, NEWS)),
+                Grant::new::<EditContent>(EDITOR, Scope::Site(site)),
+            ],
+        ),
+        schema(),
+    );
+    let article = PageId::new(20);
+    create(&store, site, EDITOR, NEWS, article).await.unwrap();
+    assert_eq!(audit_count(site).await, 1);
+    // the new page can be filled and is found below its parent
+    save(
+        &store,
+        site,
+        EDITOR,
+        NEWS,
+        input("News", "news", None),
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    save(
+        &store,
+        site,
+        EDITOR,
+        article,
+        input("Artikel", "artikel", None),
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    let reader = PageReader::new(local(&setup().await.delivery, 1).await);
+    let (found, page) = reader
+        .page_at(site, &["news", "artikel"])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((found, page.title.as_str()), (article, "Artikel"));
+    assert_eq!(
+        reader.page_at(site, &[]).await.unwrap(),
+        None,
+        "root never saved"
+    );
+    assert_eq!(reader.page_at(site, &["news", "nope"]).await.unwrap(), None);
+    assert_eq!(reader.page_at(site, &["artikel"]).await.unwrap(), None);
+    let deep = vec!["news"; bastioncms_domain::MAX_TREE_DEPTH + 1];
+    assert_eq!(reader.page_at(site, &deep).await.unwrap(), None);
+    assert_eq!(
+        reader
+            .page_at(SiteId::new(999_999), &["news"])
+            .await
+            .unwrap(),
+        None
+    );
+
+    // no permission below another parent, no duplicate pages
+    assert_eq!(
+        create(&store, site, EDITOR, EVENTS, PageId::new(21)).await,
+        Err(StoreError::NotPermitted)
+    );
+    assert_eq!(
+        create(&store, site, EDITOR, NEWS, article).await,
+        Err(StoreError::TreeRefused)
+    );
+    assert_eq!(
+        create(&store, site, STRANGER, NEWS, PageId::new(22)).await,
+        Err(StoreError::NotPermitted)
+    );
+}
+
+#[tokio::test]
+async fn tokens_from_before_a_tree_change_no_longer_fit() {
+    let site = new_site().await;
+    let store = PgContentStore::new(
+        local(&setup().await.backend, 1).await,
+        PolicyEngine::new(
+            PolicyVersion::new(1),
+            vec![
+                Grant::new::<CreatePage>(EDITOR, Scope::Site(site)),
+                Grant::new::<EditContent>(EDITOR, Scope::Site(site)),
+            ],
+        ),
+        schema(),
+    );
+    let schema = schema();
+    let result = store
+        .transaction(site, async |tx| {
+            let edit = tx
+                .authorize::<EditContent>(EDITOR, ResourceRef::Page(site, NEWS))
+                .map_err(|_| StoreError::NotPermitted)?;
+            let record =
+                validate_page(Untrusted::new(input("A", "a", None)), &schema, tx.tree()).unwrap();
+            let create = tx
+                .authorize::<CreatePage>(EDITOR, ResourceRef::Page(site, NEWS))
+                .map_err(|_| StoreError::NotPermitted)?;
+            tx.create_page(&create, PageId::new(30)).await?;
+            tx.save_page(&edit, record, None).await
+        })
+        .await;
+    assert_eq!(result, Err(StoreError::StaleTree));
+    assert_eq!(
+        audit_count(site).await,
+        0,
+        "the whole transaction rolled back"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_page_creations_on_one_site_do_not_deadlock() {
+    // Review P0-13, L1: both transactions used to hold a shared lock on the site row and
+    // then wait for each other when the trigger raised the tree version.
+    let site = new_site().await;
+    let store = PgContentStore::new(
+        local(&setup().await.backend, 4).await,
+        PolicyEngine::new(
+            PolicyVersion::new(1),
+            vec![Grant::new::<CreatePage>(EDITOR, Scope::Site(site))],
+        ),
+        schema(),
+    );
+    let pages: Vec<PageId> = (40..48).map(PageId::new).collect();
+    let results = futures_join(&store, site, &pages).await;
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    assert_eq!(audit_count(site).await, 8);
+}
+
+async fn futures_join(
+    store: &PgContentStore,
+    site: SiteId,
+    pages: &[PageId],
+) -> Vec<Result<(), StoreError>> {
+    join_all(
+        pages
+            .iter()
+            .map(|page| create(store, site, EDITOR, NEWS, *page))
+            .collect(),
+    )
+    .await
+}
+
+/// Runs futures concurrently on the current task.
+async fn join_all<F: std::future::Future<Output = Result<(), StoreError>>>(
+    futures: Vec<F>,
+) -> Vec<Result<(), StoreError>> {
+    let mut futures: Vec<std::pin::Pin<Box<F>>> = futures.into_iter().map(Box::pin).collect();
+    let mut outcomes: Vec<Option<Result<(), StoreError>>> = futures.iter().map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut pending = false;
+        for (future, outcome) in futures.iter_mut().zip(outcomes.iter_mut()) {
+            if outcome.is_none() {
+                match future.as_mut().poll(cx) {
+                    std::task::Poll::Ready(result) => *outcome = Some(result),
+                    std::task::Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
+    })
+    .await;
+    outcomes.into_iter().flatten().collect()
 }
