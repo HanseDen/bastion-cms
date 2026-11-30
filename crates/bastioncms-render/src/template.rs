@@ -491,26 +491,94 @@ fn check_name(name: &str) -> Result<(), TemplateError> {
 // construct is the same in every rendering. Whitespace control is refused because it removes
 // output the check would otherwise see.
 
-/// Elements that are refused outright: scripts and styles, embedded documents, elements
-/// whose content the browser parses differently (raw text, foreign content).
-const FORBIDDEN_ELEMENTS: [&str; 17] = [
-    "script",
-    "style",
-    "iframe",
-    "frame",
-    "frameset",
-    "object",
-    "embed",
-    "applet",
-    "base",
-    "noscript",
-    "xmp",
-    "noembed",
-    "noframes",
-    "plaintext",
-    "svg",
-    "math",
-    "portal",
+/// Elements a template may use (allowlist, I5). Everything else is refused, in particular
+/// scripts and styles, embedded documents, raw-text elements and foreign content (SVG, `MathML`),
+/// whose content the browser parses differently.
+const ALLOWED_ELEMENTS: [&str; 84] = [
+    "html",
+    "head",
+    "body",
+    "meta",
+    "link",
+    "title",
+    "main",
+    "header",
+    "footer",
+    "nav",
+    "section",
+    "article",
+    "aside",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "hgroup",
+    "p",
+    "a",
+    "ul",
+    "ol",
+    "li",
+    "dl",
+    "dt",
+    "dd",
+    "div",
+    "span",
+    "img",
+    "picture",
+    "source",
+    "figure",
+    "figcaption",
+    "table",
+    "thead",
+    "tbody",
+    "tfoot",
+    "tr",
+    "th",
+    "td",
+    "caption",
+    "colgroup",
+    "col",
+    "strong",
+    "em",
+    "b",
+    "i",
+    "u",
+    "s",
+    "small",
+    "br",
+    "hr",
+    "wbr",
+    "blockquote",
+    "q",
+    "pre",
+    "code",
+    "kbd",
+    "samp",
+    "var",
+    "time",
+    "address",
+    "abbr",
+    "mark",
+    "sub",
+    "sup",
+    "details",
+    "summary",
+    "bdi",
+    "bdo",
+    "cite",
+    "dfn",
+    "data",
+    "textarea",
+    "input",
+    "label",
+    "button",
+    "form",
+    "select",
+    "option",
+    "fieldset",
+    "legend",
 ];
 
 /// Elements whose content is text up to their end tag (RCDATA); expressions are allowed
@@ -559,6 +627,8 @@ enum Html5 {
     Text,
     /// Text content of `title` or `textarea` up to `</name`.
     Rcdata(&'static str),
+    /// Inside `<!doctype html>`; the number of characters still to read.
+    Doctype(usize),
     /// Reading the element name after `<` (or `</`, `<!`).
     TagName(String),
     /// Inside a tag, between attributes.
@@ -598,6 +668,9 @@ pub fn check_source(source: &str) -> Result<(), TemplateError> {
     // join `<` or `<!` with what follows them in the output.
     let mut recent = String::new();
     let mut element = String::new();
+    // The literal text since the last whitespace or `>`, to keep expressions out of end tags
+    // in RCDATA.
+    let mut rcdata_word = String::new();
     let mut rest = source;
     while let Some(c) = rest.chars().next() {
         let construct = ["{#", "{{", "{%"]
@@ -629,7 +702,10 @@ pub fn check_source(source: &str) -> Result<(), TemplateError> {
                     check_expression(expression, false)?;
                     let allowed = match &html {
                         Html5::Text => in_clean_text,
-                        Html5::Rcdata(_) => !mentions_html(expression),
+                        // `</ti{{ 'tle' }}` would complete the end tag (review P0-12)
+                        Html5::Rcdata(_) => {
+                            !mentions_html(expression) && !rcdata_word.contains('<')
+                        }
                         Html5::Quoted { attr, .. } => {
                             expression_attribute(attr) && !mentions_html(expression)
                         }
@@ -657,12 +733,22 @@ pub fn check_source(source: &str) -> Result<(), TemplateError> {
         } else {
             recent.clear();
         }
+        if c.is_ascii_whitespace() || c == '>' {
+            rcdata_word.clear();
+        } else {
+            rcdata_word.push(c);
+        }
         html = step(html, c, rest, &mut element)?;
         rest = rest.get(c.len_utf8()..).unwrap_or("");
     }
     // A template that ends anywhere but in text could be completed by whatever includes or
-    // extends it.
-    if html == Html5::Text {
+    // extends it, and so could one that ends in `<` or `<!`; minijinja drops one trailing
+    // newline, so that is ignored here (review P0-12).
+    let tail = recent
+        .strip_suffix("\r\n")
+        .or_else(|| recent.strip_suffix('\n'))
+        .unwrap_or(&recent);
+    if html == Html5::Text && !joins_markup(tail) {
         Ok(())
     } else {
         Err(TemplateError::UnsafePosition)
@@ -859,12 +945,16 @@ fn step(state: Html5, c: char, rest: &str, element: &mut String) -> Result<Html5
                 Html5::Rcdata(name)
             }
         }
+        Html5::Doctype(remaining) => match remaining.checked_sub(1) {
+            Some(0) | None => Html5::Text,
+            Some(left) => Html5::Doctype(left),
+        },
         Html5::TagName(mut name) => {
             if is_attr_end(c) && !(c == '/' && name.is_empty()) {
                 let lower = name.to_ascii_lowercase();
                 let closing = lower.starts_with('/');
                 let bare = lower.trim_start_matches('/').to_owned();
-                if bare.is_empty() || FORBIDDEN_ELEMENTS.contains(&bare.as_str()) {
+                if !ALLOWED_ELEMENTS.contains(&bare.as_str()) {
                     return Err(TemplateError::ForbiddenElement);
                 }
                 *element = if closing { String::new() } else { bare };
@@ -873,7 +963,9 @@ fn step(state: Html5, c: char, rest: &str, element: &mut String) -> Result<Html5
                 } else {
                     Html5::InTag
                 }
-            } else if c == '<' || c == '"' || c == '\'' || c == '=' {
+            } else if !(c.is_ascii_alphanumeric() || c == '-' || (c == '/' && name.is_empty())) {
+                // Element names are `[a-z0-9-]`; anything else is not a tag the browser and
+                // this check agree on.
                 return Err(TemplateError::ForbiddenElement);
             } else {
                 name.push(c);
@@ -898,16 +990,26 @@ fn step_text(c: char, rest: &str) -> Result<Html5, TemplateError> {
     if tail.starts_with('!') {
         // Only the doctype; HTML comments (with their many ways to end) are refused, theme
         // authors use `{# #}`.
-        if starts_with_ignore_case(tail, "!doctype") {
-            return Ok(Html5::TagName(String::new()));
+        // Only exactly `<!doctype html>`: a doctype ends at the first `>`, even in quotes.
+        const DOCTYPE: &str = "!doctype html>";
+        if starts_with_ignore_case(tail, DOCTYPE) {
+            return Ok(Html5::Doctype(DOCTYPE.len()));
         }
         return Err(TemplateError::ForbiddenElement);
     }
     if tail.starts_with('?') {
         return Err(TemplateError::ForbiddenElement);
     }
-    if next.is_some_and(|n| n.is_ascii_alphabetic() || n == '/') {
+    if next.is_some_and(|n| n.is_ascii_alphabetic()) {
         Ok(Html5::TagName(String::new()))
+    } else if next == Some('/') {
+        // `</` must be followed by a letter; otherwise the browser reads a bogus comment up to
+        // the next `>` (review P0-12).
+        if tail.chars().nth(1).is_some_and(|n| n.is_ascii_alphabetic()) {
+            Ok(Html5::TagName(String::new()))
+        } else {
+            Err(TemplateError::ForbiddenElement)
+        }
     } else {
         Ok(Html5::Text)
     }
@@ -993,7 +1095,7 @@ fn step_attribute(state: Html5, c: char, element: &str) -> Result<Html5, Templat
                 Html5::Unquoted { attr, value }
             }
         }
-        other @ (Html5::Text | Html5::Rcdata(_) | Html5::TagName(_)) => other,
+        other @ (Html5::Text | Html5::Rcdata(_) | Html5::Doctype(_) | Html5::TagName(_)) => other,
     })
 }
 

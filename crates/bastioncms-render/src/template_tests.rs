@@ -379,7 +379,6 @@ fn linter_refuses_expressions_where_escaping_does_not_help() {
         "<div style=\"color: {{ color }}\">",
         "<{{ tag }}>",
         "<{% if x %}script{% endif %}>",
-        "</{{ tag }}>",
         "<scr{{ part }}ipt>",
         "<scr{% if x %}{% endif %}ipt>",
         "<a on{% if x %}{% endif %}click=\"x\">",
@@ -786,4 +785,75 @@ fn capped_output_refuses_growth_beyond_the_limit() {
     assert!(output.write(b"d").is_err());
     assert!(output.exceeded);
     assert_eq!(output.bytes, b"abc");
+}
+
+#[test]
+fn re_review_bypasses_are_refused() {
+    // Re-review P0-12: RCDATA end assembled by an expression, a partial ending in `<`, end
+    // tags without a letter (bogus comments), a doctype with more than `html`, and elements
+    // outside the allowlist.
+    for source in [
+        "<title></ti{{ 'tle' }}><img src=x onerror=alert(1)></title>",
+        "<textarea></text{{ x }}area><img src=x onerror=y></textarea>",
+        "<title><{{ x }}</title>",
+        "x<",
+        "x<\n",
+        "x<\r\n",
+        "x<!",
+        "</1 x=\"><img src=x onerror=alert(1)>\">",
+        "</ x>",
+        "</_>",
+        "<!doctype html x=\"><img src=x onerror=alert(1)>\">",
+        "<!DOCTYPE html PUBLIC \"><img src=x onerror=y>\">",
+        "<!doctype{{ x }}html>",
+        "<!doctype html{# #}>",
+        "</{{ tag }}>",
+        "<a_b>",
+        "<custom-element>",
+        "<p:x>",
+        "<marquee>",
+    ] {
+        assert!(one(source).is_err(), "{source:?}");
+    }
+    let lt = theme(&[
+        ("lt.html", "x<\n"),
+        (
+            "page.html",
+            "{% include \"lt.html\" %}script>alert(1){% include \"lt.html\" %}/script>",
+        ),
+    ]);
+    assert!(lt.is_err());
+    // what stays allowed
+    for source in [
+        "<!DOCTYPE html><p>x</p>",
+        "<title>{{ t }} &amp; mehr</title>",
+        "<p>x < y</p>\n",
+        "<p>a</p><h2>b</h2>",
+    ] {
+        assert_eq!(check_source(source), Ok(()), "{source:?}");
+    }
+}
+
+#[test]
+fn recursion_limit_only_tightens_and_applies() {
+    let limits = ThemeLimits::default().tighten_recursion(5);
+    assert_eq!(limits.tighten_recursion(1000).recursion, 5);
+    let theme = Theme::new(
+        vec![
+            (
+                "page.html".to_owned(),
+                "{% include \"a.html\" %}".to_owned(),
+            ),
+            ("a.html".to_owned(), "{% include \"b.html\" %}".to_owned()),
+            ("b.html".to_owned(), "{% include \"c.html\" %}".to_owned()),
+            ("c.html".to_owned(), "x".to_owned()),
+        ],
+        limits.tighten_recursion(2),
+    )
+    .unwrap();
+    assert_eq!(
+        render(&theme, &TemplateContext::new()),
+        Err(TemplateRenderError::Limit)
+    );
+    assert_eq!(check_source("<a title >x</a>"), Ok(()));
 }
