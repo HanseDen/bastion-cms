@@ -791,6 +791,14 @@ impl<'b> Transaction<'b, '_> {
         self.store.trees.get(&site)
     }
 
+    /// The authoritative policy, as seen by this transaction. For decisions that must use
+    /// exactly the store's rules outside a token (for example what an extension may read for
+    /// a user, P0-10).
+    #[must_use]
+    pub const fn policy(&self) -> &PolicyEngine {
+        &self.store.policy
+    }
+
     /// Stores the record of the page the token was issued for.
     ///
     /// # Errors
@@ -1377,6 +1385,15 @@ mod tests {
         });
         assert_eq!(result, Err(StoreError::StalePolicy));
         assert!(content_audit(&store).is_empty());
+    }
+
+    #[test]
+    fn transaction_exposes_the_store_policy() {
+        let mut store = store_with(vec![]);
+        let version = store
+            .transaction(|tx| Ok::<_, StoreError>(tx.policy().version()))
+            .unwrap();
+        assert_eq!(version, PolicyVersion::new(1));
     }
 
     #[test]

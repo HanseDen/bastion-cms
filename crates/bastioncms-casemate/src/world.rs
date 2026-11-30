@@ -3,9 +3,10 @@
 //!
 //! # Security
 //!
-//! The host offers exactly one interface, `outcome` with the function `add-patch`. Any other
-//! import (WASI, sockets, clocks, other functions, other versions) refuses the component when
-//! it is loaded. Exports must match the world exactly.
+//! The host offers exactly two interfaces, `outcome` with the function `add-patch` and
+//! `content` with the function `get`; a component may import either or both. Any other import
+//! (WASI, sockets, clocks, other functions, other versions) refuses the component when it is
+//! loaded. Exports must match the world exactly.
 
 use wasmtime::Engine;
 use wasmtime::component::types::{self, ComponentItem};
@@ -17,6 +18,10 @@ pub(crate) const BEFORE_SAVE: &str = "before-save";
 pub(crate) const OUTCOME_INTERFACE: &str = "bastioncms:extension/outcome@0.1.0";
 /// The only function of [`OUTCOME_INTERFACE`].
 pub(crate) const ADD_PATCH: &str = "add-patch";
+/// The read interface the host offers.
+pub(crate) const CONTENT_INTERFACE: &str = "bastioncms:extension/content@0.1.0";
+/// The only function of [`CONTENT_INTERFACE`].
+pub(crate) const GET: &str = "get";
 
 /// Why a component does not fit the world.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,15 +35,22 @@ pub(crate) enum WorldMismatch {
 pub(crate) fn check(engine: &Engine, component: &Component) -> Result<(), WorldMismatch> {
     let ty = component.component_type();
     for (name, import) in ty.imports(engine) {
-        let offered = name == OUTCOME_INTERFACE
-            && matches!(&import.ty, ComponentItem::ComponentInstance(instance) if {
+        let expected: Option<(&str, TypeCheck)> = match name {
+            OUTCOME_INTERFACE => Some((ADD_PATCH, add_patch_fits)),
+            CONTENT_INTERFACE => Some((GET, get_fits)),
+            _ => None,
+        };
+        let offered = expected.is_some_and(|(function_name, fits)| {
+            matches!(&import.ty, ComponentItem::ComponentInstance(instance) if {
                 let mut functions = instance.exports(engine);
                 matches!(
                     (functions.next(), functions.next()),
-                    (Some((ADD_PATCH, function)), None)
-                        if matches!(&function.ty, ComponentItem::ComponentFunc(f) if add_patch_fits(f))
+                    (Some((name, function)), None)
+                        if name == function_name
+                            && matches!(&function.ty, ComponentItem::ComponentFunc(f) if fits(f))
                 )
-            });
+            })
+        });
         if !offered {
             return Err(WorldMismatch::Import);
         }
@@ -55,6 +67,31 @@ pub(crate) fn check(engine: &Engine, component: &Component) -> Result<(), WorldM
     } else {
         Err(WorldMismatch::Export)
     }
+}
+
+/// Structural check of one host function.
+type TypeCheck = fn(&types::ComponentFunc) -> bool;
+
+/// `func(page: u64) -> option<tuple<string, string, string, option<string>>>`, synchronous.
+fn get_fits(func: &types::ComponentFunc) -> bool {
+    let params: Vec<(&str, Type)> = func.params().collect();
+    let mut results = func.results();
+    let result_fits = match (results.next(), results.next()) {
+        (Some(Type::Option(option)), None) => match option.ty() {
+            Type::Tuple(tuple) => {
+                let fields: Vec<Type> = tuple.types().collect();
+                matches!(
+                    fields.as_slice(),
+                    [kind, title, slug, teaser]
+                        if is_string(kind) && is_string(title) && is_string(slug)
+                            && is_option_string(teaser)
+                )
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    !func.async_() && matches!(params.as_slice(), [("page", Type::U64)]) && result_fits
 }
 
 /// `func(field: string, value: string)`, synchronous, no result.

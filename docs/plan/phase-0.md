@@ -288,8 +288,8 @@ Offen (niedrig, aus der Review):
   Frist. Klären, ob wasmtime eine Obergrenze hat; sonst Komponenten mit Ressourcentypen ablehnen.
 - **L3:** Kompilierzeit und -speicher signierter Komponenten sind unbegrenzt (Start-DoS nur mit
   gültiger Signatur).
-- **N1 → P0-10:** Die Signatur deckt nur Domäne, Name und Hash. Capabilities müssen in den
-  signierten Text; Version/Widerruf und Bindung von Schlüsseln an Namensräume für Phase 1.
+- **N1 → P0-10:** erledigt (Capabilities in der signierten Nachricht, Format v1). Version/Widerruf
+  und Bindung von Schlüsseln an Namensräume für Phase 1.
 - `cargo deny` prüft den Workspace `test-extensions/` nicht (nur Testcode in der Sandbox).
 - Ein Flag „im Hook“, das `add-patch` außerhalb von `before-save` ablehnt, wäre eine
   Härtung (N1); ein Test braucht eine Komponente mit `start`-Funktion (WAT-Werkzeug).
@@ -298,7 +298,7 @@ Offen (niedrig, aus der Review):
 - Ein Timeout während der Instanziierung (Endlosschleife in einer `start`-Funktion) ist nicht
   eigens getestet; die Frist gilt ab Instanziierung.
 
-### ☐ P0-10 Casemate: Capabilities und Schnittmenge mit Benutzerrechten
+### ☑ P0-10 Casemate: Capabilities und Schnittmenge mit Benutzerrechten
 
 **Ziel:** Host-Funktion `content.get` und das `enrich`-Ergebnis werden gegen das Manifest der
 Extension und die Rechte des auslösenden Benutzers geprüft. Patches laufen erneut durch die
@@ -308,6 +308,44 @@ Firewall (P0-04/05).
 `content.write` auf Feld `slug` kann `title` nicht ändern; eine Extension kann über den Hook keine
 Seite ändern, die der Benutzer nicht bearbeiten darf (Confused Deputy); ein Patch mit
 `javascript:`-Link wird von der Firewall abgelehnt.
+
+**Ergebnis:** `Capabilities` (`content.read:<typ>`, `content.write` je Feld `title`, `slug`,
+`teaser`, `link`; leer = nichts erlaubt) sind Teil der signierten Nachricht (Format v1, Befund N1
+aus P0-09); ein Manifest kann nicht mehr beanspruchen, als signiert ist. Neue Host-Schnittstelle
+`content.get(page)`: Der Host autorisiert `ReadDraft` für den auslösenden Benutzer mit Policy und
+Seitenbaum des Kontexts, liest dann über `ContentReader` (nimmt nur ein `Authorized<ReadDraft>`)
+und prüft danach den Inhaltstyp gegen die Capability. Jede Verweigerung ist `none`, wie eine
+fehlende Seite; höchstens `MAX_READS` (16) Lesezugriffe je Aufruf. `add-patch` prüft den Feldnamen
+gegen die Capability, bevor der Wert gelesen wird; ein Feld außerhalb lässt den ganzen Aufruf
+scheitern (`CallError::NotPermitted`). `save_page_with_hooks` legt die Reihenfolge fest:
+`EditContent` des Benutzers in der Transaktion (ohne Recht läuft kein Hook), Vergleich der
+Policy-Version der Hook-Kette mit der des Tokens, Hooks der Reihe nach, Patches in die rohe
+Eingabe, Firewall, Speichern mit demselben Token. Test-Extension `reader` und neue Sondertitel in
+`harmless`.
+
+Review (security-reviewer): **M1** behoben. Die Hook-Kette nahm eine Policy von außen an und
+verglich nur die Versionsnummer; eine andere Policy mit gleicher Nummer hätte Leserechte
+erweitert. Jetzt liest der Host immer mit Policy und Seitenbaum der Transaktion
+(`Transaction::policy`). **L1** behoben: `ContentItem` nennt Site und Seite, der Host verwirft
+Antworten für eine andere als die angefragte Seite. **L2** behoben: `HookContext::new` und
+`before_save` sind crate-intern, nur `save_page_with_hooks` ruft Hooks auf. **N1** behoben:
+Lesezugriffe prüfen die Frist per Wanduhr (Host-Code unterliegt keiner Epoch-Unterbrechung).
+
+Messung (`--example measure`, Site mit 1000 Seiten, In-Memory-Store): Speichern ohne Hook p50
+22,6 µs, mit einem Hook p50 80,5 µs, p99 181,7 µs. Der Hook kostet also rund 60 µs, davon
+etwa 10 µs Instanz und Aufruf, der Rest sind die Kopien von Baum und Policy je Speichervorgang
+(Ziel < 1 ms erreicht).
+
+Offen:
+- **L3:** Das Audit nennt nicht, welche Extension welches Feld geändert hat (I13). Wird mit der
+  Audit-Tabelle in P0-11 umgesetzt.
+- Baum und Policy werden je Speichervorgang kopiert (`'static` für den Store von wasmtime);
+  bei sehr großen Sites durch geteilte, versionierte Snapshots ersetzen.
+- `HookOutcome`/`FieldPatch` haben öffentliche Felder; außerhalb erzeugte Werte erreichen die
+  Pipeline nicht, private Felder wären trotzdem sauberer (N3).
+- Freigabe der Capabilities pro Site durch einen Administrator (Architektur, „Freigabe“) folgt
+  mit dem Backend.
+- Ein speichergestützter `ContentReader` folgt mit P0-11.
 
 ### ☐ P0-11 Keep: PostgreSQL
 

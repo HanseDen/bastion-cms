@@ -7,12 +7,14 @@ pub(crate) const EPOCH_TICK: Duration = Duration::from_millis(5);
 
 /// Longest accepted reject reason in bytes.
 pub const MAX_REASON_BYTES: usize = 1024;
-/// Most patches one `enrich` result may contain.
+/// Most patches one hook call may propose.
 pub const MAX_PATCHES: usize = 64;
 /// Longest accepted field name of a patch in bytes.
 pub const MAX_FIELD_NAME_BYTES: usize = 64;
 /// Longest accepted patch value in bytes.
 pub const MAX_PATCH_VALUE_BYTES: usize = 64 * 1024;
+/// Most `content.get` calls per hook call.
+pub const MAX_READS: usize = 16;
 
 /// Limits for loading and running extensions.
 ///

@@ -5,16 +5,23 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
-use bastioncms_portcullis::Untrusted;
+use std::time::Instant;
+
+use bastioncms_domain::{PageId, PageTree, PrincipalId, ResourceRef, SiteId};
+use bastioncms_portcullis::{PageInput, Untrusted};
+use bastioncms_warden::{Authorized, PolicyEngine, ReadDraft, with_brand};
 use wasmtime::component::{Component, ComponentExportIndex, InstancePre, Linker, WasmStr};
 use wasmtime::{Config, Engine, ResourceLimiter, Store, StoreContextMut, Trap};
 
+use crate::capabilities::{Capabilities, ContentKind, PatchField};
 use crate::limits::{
-    EPOCH_TICK, HostLimits, MAX_FIELD_NAME_BYTES, MAX_PATCH_VALUE_BYTES, MAX_PATCHES,
+    EPOCH_TICK, HostLimits, MAX_FIELD_NAME_BYTES, MAX_PATCH_VALUE_BYTES, MAX_PATCHES, MAX_READS,
     MAX_REASON_BYTES,
 };
 use crate::manifest::{ExtensionId, ExtensionManifest, KeyId, PublisherKey, component_sha256};
-use crate::world::{self, ADD_PATCH, BEFORE_SAVE, OUTCOME_INTERFACE, WorldMismatch};
+use crate::world::{
+    self, ADD_PATCH, BEFORE_SAVE, CONTENT_INTERFACE, GET, OUTCOME_INTERFACE, WorldMismatch,
+};
 
 /// Why the host could not be started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +95,8 @@ pub enum CallError {
     Trap,
     /// The result does not match the world or exceeds a size limit.
     BadResult,
+    /// The extension proposed a patch outside its capabilities.
+    NotPermitted,
 }
 
 impl core::fmt::Display for CallError {
@@ -158,10 +167,153 @@ impl ExtensionText {
 /// A change an extension proposes for one field.
 #[derive(Debug, PartialEq, Eq)]
 pub struct FieldPatch {
-    /// Name of the field (untrusted, checked against the extension's capabilities in P0-10).
-    pub field: ExtensionText,
+    /// The field; the extension holds `content.write` for it (checked by the host).
+    pub field: PatchField,
     /// New value (untrusted, checked by the firewall).
     pub value: ExtensionText,
+}
+
+impl FieldPatch {
+    /// Writes the patch into raw page input. The result is still untrusted and must pass
+    /// the firewall as a whole.
+    pub(crate) fn apply_to(self, input: &mut PageInput) {
+        let value = self.value.0;
+        match self.field {
+            PatchField::Title => input.title = value,
+            PatchField::Slug => input.slug = value,
+            PatchField::Teaser => input.teaser = Some(value),
+            PatchField::Link => input.link = Some(value),
+        }
+    }
+}
+
+/// A content item as a [`ContentReader`] returns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentItem {
+    /// The site of the item; must be the site of the token, checked by the host.
+    pub site: SiteId,
+    /// The page of the item; must be the page of the token, checked by the host.
+    pub page: PageId,
+    /// The content type, checked against the extension's `content.read` capability.
+    pub kind: ContentKind,
+    /// Title.
+    pub title: String,
+    /// Slug.
+    pub slug: String,
+    /// Teaser, if any.
+    pub teaser: Option<String>,
+}
+
+/// Source of the content an extension may read through `content.get`.
+///
+/// # Security
+///
+/// The host calls [`ContentReader::read`] only with a token proving that the user the hook
+/// runs for may read the page ([`ReadDraft`]). An implementation must return exactly the
+/// page of `auth.resource()` and nothing else; the host refuses an item whose site or page
+/// differs (review P0-10, L1). A store-backed reader must re-check the token's policy and tree
+/// versions *and* its decision basis against its own state (see `Authorized::basis`). The
+/// capability check on the content type happens in the host after the read, on the kind the
+/// reader reports.
+///
+/// A reader cannot be asked without a read token; a token for another permission does not
+/// compile:
+///
+/// ```compile_fail,E0308
+/// use bastioncms_casemate::ContentReader;
+/// use bastioncms_warden::{Authorized, EditContent};
+///
+/// fn peek(reader: &dyn ContentReader, auth: &Authorized<'_, EditContent>) {
+///     let _ = reader.read(auth);
+/// }
+/// ```
+pub trait ContentReader: Send + Sync {
+    /// The page the token was issued for, if it exists.
+    fn read(&self, auth: &Authorized<'_, ReadDraft>) -> Option<ContentItem>;
+}
+
+/// For whom and on which data a hook runs.
+///
+/// # Security
+///
+/// Only this crate builds a context, so no caller can run hooks for a user on a tree or
+/// policy of its choosing (review P0-10, L2):
+///
+/// ```compile_fail,E0624
+/// use std::sync::Arc;
+/// use bastioncms_casemate::{ContentReader, HookContext};
+/// use bastioncms_domain::{PageId, PageTree, PrincipalId, SiteId};
+/// use bastioncms_warden::PolicyEngine;
+///
+/// fn forge(reader: Arc<dyn ContentReader>) -> HookContext {
+///     HookContext::new(
+///         PrincipalId::new(1),
+///         Arc::new(PageTree::new(SiteId::new(1), PageId::new(1))),
+///         Arc::new(PolicyEngine::default()),
+///         reader,
+///     )
+/// }
+/// ```
+///
+/// `tree` and `policy` must be the authoritative page tree of the page's site and the
+/// current policy; reads are authorized against them. The extension never acts with more
+/// rights than `principal` has (confused deputy).
+#[derive(Clone)]
+pub struct HookContext {
+    principal: PrincipalId,
+    tree: Arc<PageTree>,
+    policy: Arc<PolicyEngine>,
+    reader: Arc<dyn ContentReader>,
+}
+
+impl core::fmt::Debug for HookContext {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HookContext")
+            .field("principal", &self.principal)
+            .field("site", &self.tree.site())
+            .finish_non_exhaustive()
+    }
+}
+
+impl HookContext {
+    /// A hook run for `principal` on a page of the site of `tree`. Crate-internal: only
+    /// [`crate::save_page_with_hooks`] builds a context, after the user's right to edit the
+    /// page was checked, from the store's own tree and policy (review P0-10, L2).
+    #[must_use]
+    pub(crate) fn new(
+        principal: PrincipalId,
+        tree: Arc<PageTree>,
+        policy: Arc<PolicyEngine>,
+        reader: Arc<dyn ContentReader>,
+    ) -> Self {
+        Self {
+            principal,
+            tree,
+            policy,
+            reader,
+        }
+    }
+
+    /// The principal the hook runs for.
+    #[must_use]
+    pub const fn principal(&self) -> PrincipalId {
+        self.principal
+    }
+
+    /// Reads a page of the context's site if the user may read it and the extension may read
+    /// its content type. Every refusal is `None`, like a missing page.
+    fn read(&self, capabilities: &Capabilities, page: PageId) -> Option<ContentItem> {
+        let resource = ResourceRef::Page(self.tree.site(), page);
+        let item = with_brand(|brand| {
+            let auth = self
+                .policy
+                .authorize::<ReadDraft>(brand, &self.tree, self.principal, resource)
+                .ok()?;
+            self.reader.read(&auth)
+        })?;
+        let requested = (item.site, item.page) == (self.tree.site(), page);
+        (requested && capabilities.may_read(&item.kind)).then_some(item)
+    }
 }
 
 /// Decision of a `before-save` hook.
@@ -179,25 +331,42 @@ pub enum HookOutcome {
 /// via `outcome.add-patch`, and remembers why a call failed, so the resulting trap can be told
 /// apart from other traps.
 struct CallState {
+    capabilities: Arc<Capabilities>,
+    context: HookContext,
+    reads: usize,
+    deadline: Instant,
     max_memory_bytes: usize,
     max_table_elements: usize,
     memory_bytes_used: usize,
     table_elements_used: usize,
     limit_hit: bool,
     patches: Vec<FieldPatch>,
-    bad_result: bool,
+    /// Why a host function stopped the call; the first reason wins. Every host function traps
+    /// right after recording it.
+    failure: Option<CallError>,
 }
 
 impl CallState {
-    const fn new(limits: &HostLimits) -> Self {
+    /// Records why a host function stops the call (the first reason wins).
+    fn fail(&mut self, reason: CallError) {
+        self.failure.get_or_insert(reason);
+    }
+
+    fn new(limits: &HostLimits, capabilities: Arc<Capabilities>, context: HookContext) -> Self {
         Self {
+            capabilities,
+            context,
+            reads: 0,
+            deadline: Instant::now()
+                .checked_add(limits.call_deadline())
+                .unwrap_or_else(Instant::now),
             max_memory_bytes: limits.max_memory_bytes(),
             max_table_elements: limits.max_table_elements(),
             memory_bytes_used: 0,
             table_elements_used: 0,
             limit_hit: false,
             patches: Vec::new(),
-            bad_result: false,
+            failure: None,
         }
     }
 }
@@ -214,27 +383,66 @@ fn read_guest_text(
     (text.len() <= max_bytes).then(|| ExtensionText(text.into_owned()))
 }
 
-/// Host side of `outcome.add-patch`. Traps the extension (and marks the call as a bad
-/// result) after [`MAX_PATCHES`] patches or for an oversized or invalid string.
+/// Host side of `outcome.add-patch`. Traps the extension and marks the call as a bad result
+/// after [`MAX_PATCHES`] patches or for an oversized or invalid string, or as not permitted
+/// for a field outside its `content.write` capability. The field is checked before the value
+/// is read.
 fn add_patch(
     mut store: StoreContextMut<'_, CallState>,
     (field, value): (WasmStr, WasmStr),
 ) -> wasmtime::Result<()> {
-    let accepted = (store.data().patches.len() < MAX_PATCHES)
-        .then(|| {
-            Some(FieldPatch {
-                field: read_guest_text(&store, &field, MAX_FIELD_NAME_BYTES)?,
-                value: read_guest_text(&store, &value, MAX_PATCH_VALUE_BYTES)?,
-            })
-        })
-        .flatten();
-    if let Some(patch) = accepted {
-        store.data_mut().patches.push(patch);
-        Ok(())
-    } else {
-        store.data_mut().bad_result = true;
-        Err(wasmtime::format_err!("patch refused"))
+    if store.data().patches.len() >= MAX_PATCHES {
+        store.data_mut().fail(CallError::BadResult);
+        return Err(wasmtime::format_err!("patch refused"));
     }
+    let Some(name) = read_guest_text(&store, &field, MAX_FIELD_NAME_BYTES) else {
+        store.data_mut().fail(CallError::BadResult);
+        return Err(wasmtime::format_err!("patch refused"));
+    };
+    let field = PatchField::parse(&name.0).filter(|&f| store.data().capabilities.may_write(f));
+    let Some(field) = field else {
+        store.data_mut().fail(CallError::NotPermitted);
+        return Err(wasmtime::format_err!("patch not permitted"));
+    };
+    let Some(value) = read_guest_text(&store, &value, MAX_PATCH_VALUE_BYTES) else {
+        store.data_mut().fail(CallError::BadResult);
+        return Err(wasmtime::format_err!("patch refused"));
+    };
+    store.data_mut().patches.push(FieldPatch { field, value });
+    Ok(())
+}
+
+/// What `content.get` returns: kind, title, slug, teaser.
+type ContentTuple = (String, String, String, Option<String>);
+
+/// Host side of `content.get`. Traps the extension after [`MAX_READS`] reads, and when the
+/// call's deadline has passed: epoch interruption only stops wasm code, so host work is
+/// checked against the wall clock before each read (review P0-10, N1). A single slow read is
+/// not interrupted; the call then fails at the next epoch check in the guest, so the overrun is
+/// bounded by one read.
+fn content_get(
+    mut store: StoreContextMut<'_, CallState>,
+    (page,): (u64,),
+) -> wasmtime::Result<(Option<ContentTuple>,)> {
+    let state = store.data_mut();
+    if Instant::now() >= state.deadline {
+        state.fail(CallError::Timeout);
+        return Err(wasmtime::format_err!("deadline passed"));
+    }
+    if state.reads >= MAX_READS {
+        state.fail(CallError::BadResult);
+        return Err(wasmtime::format_err!("too many reads"));
+    }
+    state.reads = state.reads.saturating_add(1);
+    let item = state.context.read(&state.capabilities, PageId::new(page));
+    Ok((item.map(|item| {
+        (
+            item.kind.as_str().to_owned(),
+            item.title,
+            item.slug,
+            item.teaser,
+        )
+    }),))
 }
 
 /// Instances, memories and tables one component instantiation may create. A component holds
@@ -338,6 +546,7 @@ impl Drop for EpochTicker {
 struct Loaded {
     pre: InstancePre<CallState>,
     before_save: ComponentExportIndex,
+    capabilities: Arc<Capabilities>,
 }
 
 /// Loads signed extension components at startup and runs their hooks.
@@ -346,8 +555,10 @@ struct Loaded {
 ///
 /// - A component is compiled only after its size, hash and signature have been checked;
 ///   there is no cache and no way to load precompiled code (ADR 0005, invariant I10).
-/// - The world imports nothing: no WASI, no files, no sockets, no clocks (invariant I8).
-///   Components with other imports are refused when loaded.
+/// - The world imports only `outcome` and `content`: no WASI, no files, no sockets, no clocks
+///   (invariant I8). Components with other imports are refused when loaded.
+/// - Reads and patches are limited to the signed capabilities, intersected with the rights of
+///   the user the hook runs for.
 /// - Every call gets a fresh instance in a fresh store, with a memory and table limit and a
 ///   wall-clock deadline enforced by epoch interruption. Nothing survives between calls.
 /// - Everything an extension returns is [`ExtensionText`] and must pass the firewall.
@@ -391,11 +602,15 @@ impl ExtensionHost {
         config.max_wasm_stack(512 * 1024);
         let engine = Engine::new(&config).map_err(|_| HostError::Engine)?;
 
-        // The only interface the world imports.
+        // The only interfaces the world imports.
         let mut linker = Linker::new(&engine);
         linker
             .instance(OUTCOME_INTERFACE)
             .and_then(|mut outcome| outcome.func_wrap(ADD_PATCH, add_patch))
+            .map_err(|_| HostError::Engine)?;
+        linker
+            .instance(CONTENT_INTERFACE)
+            .and_then(|mut content| content.func_wrap(GET, content_get))
             .map_err(|_| HostError::Engine)?;
 
         let ticker = EpochTicker::start(engine.clone())?;
@@ -442,7 +657,7 @@ impl ExtensionHost {
             return Err(LoadError::HashMismatch);
         }
         let key = self.keys.get(&manifest.key).ok_or(LoadError::UnknownKey)?;
-        if !key.verifies(&manifest.id, &manifest.sha256, &manifest.signature) {
+        if !key.verifies(manifest) {
             return Err(LoadError::BadSignature);
         }
 
@@ -459,27 +674,47 @@ impl ExtensionHost {
             .linker
             .instantiate_pre(&compiled)
             .map_err(|_| LoadError::UnknownImport)?;
-        self.extensions
-            .insert(manifest.id.clone(), Loaded { pre, before_save });
+        self.extensions.insert(
+            manifest.id.clone(),
+            Loaded {
+                pre,
+                before_save,
+                capabilities: Arc::new(manifest.capabilities.clone()),
+            },
+        );
         Ok(())
     }
 
-    /// Calls the `before-save` hook of an extension on a fresh instance.
+    /// Calls the `before-save` hook of an extension on a fresh instance, for the user and site
+    /// of `context`.
+    ///
+    /// # Security
+    ///
+    /// The extension may read only pages the user may read and whose content type its
+    /// capabilities name, and may patch only fields its capabilities name. Crate-internal:
+    /// only [`crate::save_page_with_hooks`] calls it, after checking the user's right to edit
+    /// the page (review P0-10, L2).
     ///
     /// # Errors
     ///
     /// See [`CallError`]; every error must be treated as a rejection.
-    pub fn before_save(
+    pub(crate) fn before_save(
         &self,
         id: &ExtensionId,
         page: &PageDraft,
+        context: &HookContext,
     ) -> Result<HookOutcome, CallError> {
         let extension = self.extensions.get(id).ok_or(CallError::UnknownExtension)?;
         if page.byte_len() > self.limits.max_input_bytes() {
             return Err(CallError::InputTooLarge);
         }
 
-        let mut store = Store::new(&self.engine, CallState::new(&self.limits));
+        let state = CallState::new(
+            &self.limits,
+            Arc::clone(&extension.capabilities),
+            context.clone(),
+        );
+        let mut store = Store::new(&self.engine, state);
         store.limiter(|state| state);
         store.set_epoch_deadline(self.limits.deadline_ticks());
         store.epoch_deadline_trap();
@@ -508,8 +743,8 @@ impl ExtensionHost {
 /// Turns the returned value and the patches of one call into the outcome. Fails closed if any
 /// host function marked the call as bad, even if the guest returned normally (review P0-09, N2).
 fn assemble(result: Result<(), String>, state: &mut CallState) -> Result<HookOutcome, CallError> {
-    if state.bad_result {
-        return Err(CallError::BadResult);
+    if let Some(failure) = state.failure {
+        return Err(failure);
     }
     match result {
         Err(reason) if reason.len() <= MAX_REASON_BYTES => {
@@ -535,8 +770,8 @@ type HookReturn = (Result<(), String>,);
 
 fn classify(store: &Store<CallState>, error: &wasmtime::Error) -> CallError {
     let state = store.data();
-    if state.bad_result {
-        CallError::BadResult
+    if let Some(failure) = state.failure {
+        failure
     } else if state.limit_hit {
         CallError::ResourceLimit
     } else if matches!(error.downcast_ref::<Trap>(), Some(Trap::Interrupt)) {

@@ -3,9 +3,12 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
+use crate::capabilities::Capabilities;
+
 /// Prefix of every signed message. Binds signatures to this purpose and format version, so a
-/// signature made for anything else never verifies here.
-pub const SIGNING_DOMAIN: &[u8] = b"bastioncms-extension-component-v0\n";
+/// signature made for anything else never verifies here. Version 1 includes the
+/// capabilities (review P0-09, N1).
+pub const SIGNING_DOMAIN: &[u8] = b"bastioncms-extension-component-v1\n";
 
 /// Longest extension or key identifier.
 pub const MAX_ID_LEN: usize = 64;
@@ -27,7 +30,7 @@ impl core::fmt::Display for IdError {
 
 impl core::error::Error for IdError {}
 
-fn check_id(raw: &str) -> Result<(), IdError> {
+pub(crate) fn check_id(raw: &str) -> Result<(), IdError> {
     let valid = !raw.is_empty()
         && raw.len() <= MAX_ID_LEN
         && raw
@@ -130,30 +133,36 @@ impl PublisherKey {
         &self.id
     }
 
-    /// Verifies `signature` over the signing message of `id` and `sha256` (strict
-    /// verification: no malleable or small-order signatures).
-    pub(crate) fn verifies(
-        &self,
-        id: &ExtensionId,
-        sha256: &[u8; 32],
-        signature: &[u8; 64],
-    ) -> bool {
-        let signature = Signature::from_bytes(signature);
-        self.key
-            .verify_strict(&signing_message(id, sha256), &signature)
-            .is_ok()
+    /// Verifies the manifest's signature over its signing message (strict verification: no
+    /// malleable or small-order signatures).
+    pub(crate) fn verifies(&self, manifest: &ExtensionManifest) -> bool {
+        let signature = Signature::from_bytes(&manifest.signature);
+        let message = signing_message(&manifest.id, &manifest.sha256, &manifest.capabilities);
+        self.key.verify_strict(&message, &signature).is_ok()
     }
 }
 
-/// What the publisher signs: [`SIGNING_DOMAIN`], the extension name, a newline and the
-/// SHA-256 of the component.
+/// What the publisher signs: [`SIGNING_DOMAIN`], the extension name, a newline, the SHA-256
+/// of the component (32 bytes), a newline and the canonical form of the capabilities.
+///
+/// # Security
+///
+/// The name cannot contain a newline and the hash has a fixed length, so no two different
+/// manifests share a message. The capabilities are signed, so a manifest cannot claim more
+/// rights than the publisher granted.
 #[must_use]
-pub fn signing_message(id: &ExtensionId, sha256: &[u8; 32]) -> Vec<u8> {
+pub fn signing_message(
+    id: &ExtensionId,
+    sha256: &[u8; 32],
+    capabilities: &Capabilities,
+) -> Vec<u8> {
     let mut message = Vec::new();
     message.extend_from_slice(SIGNING_DOMAIN);
     message.extend_from_slice(id.as_str().as_bytes());
     message.push(b'\n');
     message.extend_from_slice(sha256);
+    message.push(b'\n');
+    message.extend_from_slice(capabilities.canonical().as_bytes());
     message
 }
 
@@ -163,14 +172,16 @@ pub fn component_sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-/// Everything the host needs to accept a component: who it is, what it must hash to, and
-/// who signed that.
+/// Everything the host needs to accept a component: who it is, what it must hash to, what it
+/// may do, and who signed that.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtensionManifest {
     /// Name of the extension.
     pub id: ExtensionId,
     /// Expected SHA-256 of the component bytes.
     pub sha256: [u8; 32],
+    /// What the extension may do at most (signed).
+    pub capabilities: Capabilities,
     /// Key that made the signature.
     pub key: KeyId,
     /// Ed25519 signature over [`signing_message`].
@@ -180,6 +191,7 @@ pub struct ExtensionManifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capabilities::{ContentKind, PatchField};
     use ed25519_dalek::{Signer, SigningKey};
 
     #[test]
@@ -227,8 +239,28 @@ mod tests {
         );
     }
 
+    fn manifest(
+        id: &str,
+        component: &[u8],
+        caps: Capabilities,
+        signer: &SigningKey,
+    ) -> ExtensionManifest {
+        let id = ExtensionId::new(id).unwrap();
+        let sha256 = component_sha256(component);
+        let signature = signer
+            .sign(&signing_message(&id, &sha256, &caps))
+            .to_bytes();
+        ExtensionManifest {
+            id,
+            sha256,
+            capabilities: caps,
+            key: KeyId::new("test").unwrap(),
+            signature,
+        }
+    }
+
     #[test]
-    fn signature_binds_name_hash_and_domain() {
+    fn signature_binds_name_hash_capabilities_and_domain() {
         // test-only key material, never used outside tests
         let signer = SigningKey::from_bytes(&[0x42; 32]);
         let key = PublisherKey::from_bytes(
@@ -237,30 +269,60 @@ mod tests {
         )
         .unwrap();
         assert_eq!(key.id().as_str(), "test");
-        let id = ExtensionId::new("seo").unwrap();
-        let hash = component_sha256(b"component");
-        let good = signer.sign(&signing_message(&id, &hash)).to_bytes();
-        assert!(key.verifies(&id, &hash, &good));
+        let caps = Capabilities::none().allow_write(PatchField::Slug);
+        let good = manifest("seo", b"component", caps.clone(), &signer);
+        assert!(key.verifies(&good));
 
-        let other_id = ExtensionId::new("seo2").unwrap();
-        assert!(!key.verifies(&other_id, &hash, &good), "name is bound");
-        let other_hash = component_sha256(b"other");
-        assert!(!key.verifies(&id, &other_hash, &good), "hash is bound");
+        let mut other = good.clone();
+        other.id = ExtensionId::new("seo2").unwrap();
+        assert!(!key.verifies(&other), "name is bound");
+        let mut other = good.clone();
+        other.sha256 = component_sha256(b"other");
+        assert!(!key.verifies(&other), "hash is bound");
+        let mut other = good.clone();
+        other.capabilities = caps.clone().allow_write(PatchField::Title);
+        assert!(
+            !key.verifies(&other),
+            "capabilities are bound (more rights)"
+        );
+        let mut other = good.clone();
+        other.capabilities = Capabilities::none();
+        assert!(
+            !key.verifies(&other),
+            "capabilities are bound (fewer rights)"
+        );
+        let mut other = good.clone();
+        other.capabilities = caps.allow_read(ContentKind::new("page").unwrap());
+        assert!(!key.verifies(&other), "read capabilities are bound");
+
         // a signature over the bare hash (without domain and name) is refused
-        let bare = signer.sign(&hash).to_bytes();
-        assert!(!key.verifies(&id, &hash, &bare), "domain is bound");
+        let mut bare = good.clone();
+        bare.signature = signer.sign(&good.sha256).to_bytes();
+        assert!(!key.verifies(&bare), "domain is bound");
+        // a signature in the old format (v0, without capabilities) is refused
+        let mut v0 = b"bastioncms-extension-component-v0\n".to_vec();
+        v0.extend_from_slice(b"seo\n");
+        v0.extend_from_slice(&good.sha256);
+        let mut old = good.clone();
+        old.signature = signer.sign(&v0).to_bytes();
+        assert!(!key.verifies(&old), "old format is refused");
         let mut flipped = good;
-        flipped[0] ^= 1;
-        assert!(!key.verifies(&id, &hash, &flipped));
+        flipped.signature[0] ^= 1;
+        assert!(!key.verifies(&flipped));
     }
 
     #[test]
     fn signing_message_separates_name_and_hash() {
         // "ab" + hash and "a" + "b..." must not collide: the newline separates them
         let id = ExtensionId::new("ab").unwrap();
-        let message = signing_message(&id, &[7; 32]);
+        let caps = Capabilities::none();
+        let message = signing_message(&id, &[7; 32], &caps);
         assert!(message.starts_with(SIGNING_DOMAIN));
-        assert_eq!(message.len(), SIGNING_DOMAIN.len() + 2 + 1 + 32);
+        assert!(message.ends_with(caps.canonical().as_bytes()));
+        assert_eq!(
+            message.len(),
+            SIGNING_DOMAIN.len() + 2 + 1 + 32 + 1 + caps.canonical().len()
+        );
         assert_eq!(component_sha256(b"").len(), 32);
     }
 }

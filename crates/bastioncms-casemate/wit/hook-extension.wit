@@ -1,8 +1,11 @@
-// WIT world v0 of BastionCMS extensions (P0-09).
+// WIT world v0 of BastionCMS extensions (P0-09, P0-10).
 //
 // Security:
-// - The only import is `outcome`, implemented by the host. There is no WASI, no files, no
-//   sockets and no clocks; an extension only receives the data of the hook call.
+// - The only imports are `outcome` and `content`, implemented by the host. There is no WASI,
+//   no files, no sockets and no clocks; an extension only receives the data of the hook call
+//   and what `content.get` allows.
+// - Every proposed patch and every read is checked against the signed capabilities of the
+//   extension and the rights of the user the hook runs for (P0-10).
 // - Proposed changes go through `outcome.add-patch`, one call per patch. The host reads both
 //   strings during that call, checks their length before copying, and traps the extension after
 //   too many patches. A returned list would be copied into host memory as a whole before any
@@ -13,14 +16,26 @@
 package bastioncms:extension@0.1.0;
 
 interface outcome {
-  /// Proposes a change of one field. Only takes effect if `before-save` returns `ok`. The
+  /// Proposes a change of one field (`title`, `slug`, `teaser` or `link`). The extension
+  /// needs `content.write` for the field; any other field fails the whole call. Only takes
+  /// effect if `before-save` returns `ok`, and only after the firewall checked it. The
   /// patches of a call are all those proposed during that call, including any proposed while
   /// the instance is created (e.g. from a `start` function).
   add-patch: func(field: string, value: string);
 }
 
+interface content {
+  /// Reads a page of the current site: `(kind, title, slug, teaser)`.
+  ///
+  /// `none` if the page does not exist, the extension lacks `content.read:<kind>` for the
+  /// page's content type, or the user the hook runs for may not read the page. These cases
+  /// are deliberately indistinguishable. The number of reads per call is limited.
+  get: func(page: u64) -> option<tuple<string, string, string, option<string>>>;
+}
+
 world hook-extension {
   import outcome;
+  import content;
 
   /// Called before a page is saved. Must decide without side effects.
   ///

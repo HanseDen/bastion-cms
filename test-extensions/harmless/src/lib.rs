@@ -9,6 +9,9 @@
 //! - `"long-value"` -> one patch with a 100 000 byte value (host must stop the extension)
 //! - `"patch-then-reject"` -> one patch, then err (the patch must be discarded)
 //! - `"panic"` -> panics, which traps (host must report a trap)
+//! - `"set-title"`, `"set-teaser"`, `"set-link"` -> one patch of that field
+//! - `"evil-link"` -> a patch with a `javascript:` link (the firewall must refuse it)
+//! - `"layout"` -> a patch of `layout`, which is not a patch field (host must refuse it)
 //! - empty slug -> one patch with a slug derived from the title
 //! - otherwise -> ok, save unchanged
 #![no_std]
@@ -67,6 +70,26 @@ impl Guest for Extension {
             }
             "long-value" => {
                 add_patch("teaser", &"x".repeat(100_000));
+                Ok(())
+            }
+            "set-title" => {
+                add_patch("title", "Neuer Titel");
+                Ok(())
+            }
+            "set-teaser" => {
+                add_patch("teaser", "Kurzfassung");
+                Ok(())
+            }
+            "set-link" => {
+                add_patch("link", "https://example.org/");
+                Ok(())
+            }
+            "evil-link" => {
+                add_patch("link", "javascript:alert(1)");
+                Ok(())
+            }
+            "layout" => {
+                add_patch("layout", "wide");
                 Ok(())
             }
             "patch-then-reject" => {

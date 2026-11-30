@@ -1,5 +1,6 @@
-//! Measures compile time per component and the cost of instantiation plus call (P0-09,
-//! target < 1 ms without the extension's own work, ADR 0002).
+//! Measures compile time per component and the cost of saving a page through the hooks
+//! (P0-09/P0-10, ADR 0002): with no hook and with one hook on a fresh instance; the difference
+//! is the cost of instantiation plus call (target < 1 ms without the extension's own work).
 //!
 //! ```text
 //! scripts/build-test-extensions.sh
@@ -9,13 +10,32 @@
 use std::error::Error;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bastioncms_casemate::{
-    ExtensionHost, ExtensionId, ExtensionManifest, HostLimits, KeyId, PageDraft, PublisherKey,
-    component_sha256, signing_message,
+    Capabilities, ContentItem, ContentReader, ExtensionHost, ExtensionId, ExtensionManifest,
+    HookChain, HostLimits, KeyId, PublisherKey, SaveRequest, component_sha256,
+    save_page_with_hooks, signing_message,
+};
+use bastioncms_domain::{PageId, PageTree, PrincipalId, SiteId};
+use bastioncms_keep::InMemoryContentStore;
+use bastioncms_portcullis::{
+    DeploymentBase, PageInput, PageSchema, PageSchemaSpec, SchemaVersion, TextLimits,
+};
+use bastioncms_warden::{
+    Authorized, EditContent, Grant, PolicyEngine, PolicyVersion, ReadDraft, Scope,
 };
 use ed25519_dalek::{Signer, SigningKey};
+
+/// The measured hook reads nothing.
+struct NoContent;
+
+impl ContentReader for NoContent {
+    fn read(&self, _auth: &Authorized<'_, ReadDraft>) -> Option<ContentItem> {
+        None
+    }
+}
 
 /// Test-only key material for the measurement; not a secret.
 const TEST_ONLY_SEED: [u8; 32] = [0x5a; 32];
@@ -35,10 +55,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         let bytes = std::fs::read(dir.join(format!("{name}.wasm")))?;
         let id = ExtensionId::new(name)?;
         let sha256 = component_sha256(&bytes);
+        let capabilities = Capabilities::none();
         let manifest = ExtensionManifest {
-            signature: signer.sign(&signing_message(&id, &sha256)).to_bytes(),
+            signature: signer
+                .sign(&signing_message(&id, &sha256, &capabilities))
+                .to_bytes(),
             id,
             sha256,
+            capabilities,
             key: KeyId::new("test")?,
         };
         let start = Instant::now();
@@ -51,37 +75,92 @@ fn main() -> Result<(), Box<dyn Error>> {
         )?;
     }
 
+    let site = SiteId::new(1);
+    let editor = PrincipalId::new(1);
+    let (mut store, schema) = site_with_pages(site, editor)?;
+
     let harmless = ExtensionId::new("harmless")?;
-    let page = PageDraft {
-        title: "Hallo Welt".to_owned(),
-        slug: "hallo-welt".to_owned(),
-        teaser: Some("Ein kurzer Teaser".to_owned()),
-    };
-    // warm-up
-    for _ in 0..100 {
-        host.before_save(&harmless, &page)?;
+    for (label, hooks) in [
+        ("save without hooks           ", vec![]),
+        ("save with one hook (harmless)", vec![harmless.clone()]),
+    ] {
+        let chain = HookChain::new(&host, hooks, Arc::new(NoContent));
+        let mut save = || {
+            store.transaction(|tx| {
+                save_page_with_hooks(
+                    tx,
+                    &chain,
+                    &schema,
+                    SaveRequest {
+                        principal: editor,
+                        site,
+                        page: PageId::new(2),
+                        input: PageInput {
+                            title: "Hallo Welt".to_owned(),
+                            slug: "hallo-welt".to_owned(),
+                            teaser: Some("Ein kurzer Teaser".to_owned()),
+                            link: None,
+                            layout: "standard".to_owned(),
+                        },
+                    },
+                )
+            })
+        };
+        // warm-up
+        for _ in 0..100 {
+            save()?;
+        }
+        let mut samples = Vec::new();
+        for _ in 0..CALLS {
+            let start = Instant::now();
+            save()?;
+            samples.push(start.elapsed());
+        }
+        samples.sort();
+        let pick = |per_mille: usize| {
+            let index = samples.len().saturating_mul(per_mille) / 1000;
+            samples
+                .get(index.min(samples.len().saturating_sub(1)))
+                .copied()
+                .unwrap_or(Duration::ZERO)
+        };
+        let micros = |d: Duration| d.as_secs_f64() * 1_000_000.0;
+        writeln!(
+            out,
+            "{label}, 1000 pages, {CALLS} saves: p50 {:.1} µs, p99 {:.1} µs, max {:.1} µs",
+            micros(pick(500)),
+            micros(pick(990)),
+            micros(pick(999))
+        )?;
     }
-    let mut samples = Vec::new();
-    for _ in 0..CALLS {
-        let start = Instant::now();
-        host.before_save(&harmless, &page)?;
-        samples.push(start.elapsed());
-    }
-    samples.sort();
-    let pick = |per_mille: usize| {
-        let index = samples.len().saturating_mul(per_mille) / 1000;
-        samples
-            .get(index.min(samples.len().saturating_sub(1)))
-            .copied()
-            .unwrap_or(Duration::ZERO)
-    };
-    let micros = |d: Duration| d.as_secs_f64() * 1_000_000.0;
-    writeln!(
-        out,
-        "instantiate + before-save (fresh instance), {CALLS} calls: p50 {:.1} µs, p99 {:.1} µs, max {:.1} µs",
-        micros(pick(500)),
-        micros(pick(990)),
-        micros(pick(999))
-    )?;
     Ok(())
+}
+
+/// A site with 1000 pages; `editor` may edit all of them.
+fn site_with_pages(
+    site: SiteId,
+    editor: PrincipalId,
+) -> Result<(InMemoryContentStore, PageSchema), Box<dyn Error>> {
+    let mut tree = PageTree::new(site, PageId::new(1));
+    for raw in 2..=1000 {
+        tree.insert(PageId::new(raw), PageId::new(1))?;
+    }
+    let policy = PolicyEngine::new(
+        PolicyVersion::new(1),
+        vec![Grant::new::<EditContent>(editor, Scope::Site(site))],
+    );
+    let schema = PageSchema::new(
+        &DeploymentBase::new(TextLimits::hard_maximum(), 2048, 64),
+        SchemaVersion::new(1),
+        PageSchemaSpec {
+            title: TextLimits::default(),
+            teaser: TextLimits::default(),
+            max_slug_len: 64,
+            max_link_bytes: 2048,
+            layouts: vec!["standard".to_owned()],
+        },
+    );
+    let mut store = InMemoryContentStore::new(policy, schema.clone());
+    store.add_site(PrincipalId::new(1000), tree)?;
+    Ok((store, schema))
 }
