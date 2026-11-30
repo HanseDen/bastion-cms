@@ -1,7 +1,7 @@
 //! Template sandbox and context-aware output encoding of BastionCMS.
 //!
-//! This crate currently contains the [`Html`] type, the encoders and the renderer for the
-//! rich text AST (task P0-06). The template sandbox follows in task P0-12.
+//! This crate contains the [`Html`] type, the encoders, the renderer for the rich text AST
+//! (task P0-06) and the template sandbox [`Theme`] (task P0-12).
 //!
 //! # Security
 //!
@@ -28,6 +28,13 @@
 //! use bastioncms_render::Html;
 //! let forged: Html = String::from("<script>alert(1)</script>").into();
 //! ```
+
+mod template;
+
+pub use template::{
+    MAX_TEMPLATE_NAME, TemplateContext, TemplateError, TemplateRenderError, Theme, ThemeLimits,
+    check_source,
+};
 
 use bastioncms_domain::{PageId, SiteId};
 use bastioncms_portcullis::{LinkTarget, PlainText, SafeLink};

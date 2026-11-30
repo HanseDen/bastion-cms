@@ -445,7 +445,7 @@ Offen:
 - Die Rollen werden in der Migration angelegt (braucht `CREATEROLE` bzw. Superuser bei der
   Einrichtung); Login-Rechte und Passwörter vergibt der Betrieb.
 
-### ☐ P0-12 Render: Template-Sandbox
+### ☑ P0-12 Render: Template-Sandbox
 
 **Ziel:** Templates für Seite und Inhaltselemente mit automatischem Escaping; kein `raw`-Filter,
 kein Dateizugriff außerhalb des Theme-Verzeichnisses; Limits für Laufzeit, Rekursion, Ausgabegröße.
@@ -460,6 +460,53 @@ und `onclick=`.
 `serde`). Achtung: `|safe` funktioniert auch ohne `builtins` (Probe: `{{ x|safe }}` gibt `<b>`
 roh aus). Der Linter bzw. die Template-Prüfung beim Laden muss `safe` und `|escape(false)`-artige
 Konstrukte daher selbst ablehnen; ein Test belegt das.
+
+**Ergebnis:** `Theme` (`crates/bastioncms-render/src/template.rs`) auf `Environment::empty()`:
+keine Filter, Tests oder Globals, Ausgabe immer HTML-escaped, undefinierte Werte sind Fehler,
+nur Text, Zahlen und Flags werden ausgegeben (eigener Formatter; Listen und Maps sind ein
+Fehler). Jede Vorlage wird vor dem Kompilieren geprüft (`check_source`):
+- Ausdrücke dürfen nur Werte lesen (Namen, `.attr`, Index direkt nach einem Namen), Literale
+  verwenden, vergleichen und Bedingungen verknüpfen. Damit sind `|safe` und jeder Filter schon
+  syntaktisch ausgeschlossen, ebenso Aufrufe, Listenliterale und Operatoren, die Strings bauen.
+  Fuel zählt Anweisungen, nicht Bytes; wenige verdoppelnde Anweisungen hätten den Speicher
+  gesprengt.
+- Erlaubte Tags: `if`/`elif`/`else`, `for`, `include`, `extends`, `block`. `include` und
+  `extends` nur mit einem festen Namen einer Vorlage desselben Themes; es gibt keinen Loader.
+  Whitespace-Kontrolle (`{%-`, `-}}` …) ist verboten.
+- Template-Tags und -Kommentare stehen nur im Text, nie direkt nach `<` oder `<!`; jede Vorlage
+  endet im Text. Damit beginnt und endet jeder Zweig von `if`/`for` im Text, und die Prüfung
+  sieht dieselbe HTML-Struktur wie der Browser, egal welcher Zweig gerendert wird.
+- Linter mit HTML-Zustandsautomat: abgelehnt werden `script`, `style`, eingebettete Dokumente,
+  Rohtext-Elemente (`xmp`, `noembed`, `noframes`, `plaintext`), `svg`, `math`, HTML-Kommentare,
+  `<!…>` außer Doctype, `<?…>`, `on*`, `srcdoc`, `http-equiv` und Script-URLs; Zeichenreferenzen
+  in URL-Attributen. `title` und `textarea` sind als RCDATA modelliert. Ausdrücke stehen nur im
+  Text, in RCDATA und in gequoteten Werten einer Allowlist von Attributen (`class`, `title`,
+  `alt`, `lang`, `width`, `height`, `placeholder`, `aria-label`, `data-*`).
+- Unescapte Werte gibt es nur über `TemplateContext::html` (Schlüssel `html_*`) mit einem `Html`
+  aus diesem Crate, und nur im Text.
+Limits: Fuel, Rekursionstiefe, Ausgabegröße, Größe und Anzahl der Vorlagen. `Theme::load_dir`
+folgt keinen Links, liest jede Datei über ein Handle, das dieselbe geprüfte Datei sein muss,
+und höchstens bis zum Größenlimit.
+
+Review (security-reviewer): Der erste Entwurf prüfte die Quelle linear, als stünde jedes Zeichen
+in der Ausgabe. Kommentare, Whitespace-Kontrolle und nicht genommene Zweige ließen daraus
+ausführbares `<script>` entstehen (K1, K2), dazu Abweichungen vom Tokenizer des Browsers (K3:
+`--!>`, RCDATA, CDATA), SVG-Animationen und Entities (H1), Speicherbomben über Listenliterale
+(H2), `Html` in Attributen (M1) und ein TOCTOU in `load_dir` (M2). Alle als Regressionstests
+aufgenommen und durch die Regeln oben behoben. Zusätzlich prüft ein Round-Trip-Test, dass die
+gerenderte Ausgabe jeder akzeptierten Vorlage für alle Kombinationen von Flags selbst die
+Prüfung besteht.
+
+Offen:
+- Bedingte Attribute (`class="{% if %}…"`) sind nicht mehr möglich; Themes duplizieren das
+  Element im Zweig. Ein kontextzusammenführender Linter (wie Go `html/template`) könnte das
+  später wieder erlauben.
+- Ein ConfigMap-Mount besteht aus Symlinks; `load_dir` lehnt ihn ab. Für Kubernetes das Theme
+  ins Image legen oder bewusst entscheiden.
+- Property-Tests mit erzeugten Vorlagen (statt fester Liste) folgen mit dem Fuzzing (P0-14).
+- Der Kontext wird je Rendern geklont (Performance).
+Offen: Links in Templates (`href` mit Werten) brauchen einen eigenen Werttyp aus `SafeLink`;
+bis dahin rendert der Rich-Text-Renderer Links, Templates setzen nur feste URLs.
 
 ### ☐ P0-13 Minimale Auslieferung (Gatehouse) und CLI (Mason)
 

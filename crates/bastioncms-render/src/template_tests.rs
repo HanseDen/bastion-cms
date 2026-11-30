@@ -1,0 +1,789 @@
+//! Tests of the template sandbox (P0-12). Negative tests first: what a template must not do.
+
+use super::*;
+
+fn theme(templates: &[(&str, &str)]) -> Result<Theme, TemplateError> {
+    Theme::new(
+        templates
+            .iter()
+            .map(|(name, source)| ((*name).to_owned(), (*source).to_owned()))
+            .collect(),
+        ThemeLimits::default(),
+    )
+}
+
+fn one(source: &str) -> Result<Theme, TemplateError> {
+    theme(&[("page.html", source)])
+}
+
+fn render(theme: &Theme, context: &TemplateContext) -> Result<String, TemplateRenderError> {
+    theme
+        .render("page.html", context)
+        .map(|html| html.as_str().to_owned())
+}
+
+// --- escaping cannot be switched off ------------------------------------------------------
+
+#[test]
+fn safe_filter_and_relatives_do_not_load() {
+    for source in [
+        "{{ value|safe }}",
+        "{{ value | safe }}",
+        "{{- value|safe -}}",
+        "{{ value|e }}",
+        "{{ value|escape }}",
+        "{{ value|tojson }}",
+        "{{ value|upper }}",
+        "{% if value|safe %}x{% endif %}",
+        "{% for x in items|reverse %}{% endfor %}",
+        "{% filter safe %}{{ value }}{% endfilter %}",
+        "{% autoescape false %}{{ value }}{% endautoescape %}",
+        "{% raw %}<b>{% endraw %}",
+        "{% set x = value %}{{ x }}",
+        "{% set x %}{{ value }}{% endset %}",
+        "{% macro m() %}{% endmacro %}",
+        "{% import 'other.html' as o %}",
+        "{% from 'other.html' import m %}",
+        "{% with x = value %}{% endwith %}",
+        "{% do value %}",
+    ] {
+        let refused = one(source).err();
+        assert!(
+            matches!(
+                refused,
+                Some(TemplateError::ForbiddenExpression | TemplateError::ForbiddenTag)
+            ),
+            "{source:?} -> {refused:?}"
+        );
+    }
+}
+
+#[test]
+fn values_are_escaped_and_only_crate_html_is_inserted_as_is() {
+    let theme = one("<p title=\"{{ value }}\">{{ value }}</p>{{ html_body }}").unwrap();
+    let body = crate::render_text(
+        &bastioncms_portcullis::validate_plain_text(
+            bastioncms_portcullis::Untrusted::new("<i>kursiv</i>".to_owned()),
+            &bastioncms_portcullis::TextLimits::default(),
+        )
+        .unwrap()
+        .into_inner(),
+    );
+    let context = TemplateContext::new()
+        .text("value", "<script>alert(\"x\")</script>")
+        .html("body", &body);
+    let output = render(&theme, &context).unwrap();
+    assert!(!output.contains("<script>"), "{output}");
+    assert!(output.contains("&lt;script&gt;"), "{output}");
+    assert!(!output.contains("title=\"<"), "{output}");
+    assert!(
+        !output.contains("<i>"),
+        "the Html value was escaped when it was made: {output}"
+    );
+}
+
+#[test]
+fn string_building_operators_are_refused() {
+    for source in [
+        "{{ a ~ b }}",
+        "{{ a + b }}",
+        "{{ 'x' * 100000000 }}",
+        "{{ a - 1 }}",
+        "{{ a / 2 }}",
+        "{{ a % 2 }}",
+        "{{ a ** 2 }}",
+        "{{ range(10) }}",
+        "{{ loop.cycle('a', 'b') }}",
+        "{{ {'a': 1} }}",
+        "{{ a[1:] }}",
+        "{% if (a) %}{% endif %}",
+    ] {
+        assert_eq!(
+            one(source).err(),
+            Some(TemplateError::ForbiddenExpression),
+            "{source:?}"
+        );
+    }
+}
+
+#[test]
+fn allowed_expressions_work() {
+    let theme = one(
+        "{% for item in items %}<li class=\"{{ item.kind }}\">{{ item.title }}</li>{% else %}leer{% endfor %}\
+         {% if flag and not other %}ja{% elif other %}nein{% endif %}\
+         {% if items[0].title == 'A' %}erstes{% endif %}{# Kommentar mit |safe #}",
+    )
+    .unwrap();
+    let context = TemplateContext::new()
+        .list(
+            "items",
+            vec![
+                TemplateContext::new().text("kind", "a").text("title", "A"),
+                TemplateContext::new()
+                    .text("kind", "b")
+                    .text("title", "<B>"),
+            ],
+        )
+        .flag("flag", true)
+        .flag("other", false);
+    assert_eq!(
+        render(&theme, &context).unwrap(),
+        "<li class=\"a\">A</li><li class=\"b\">&lt;B&gt;</li>jaerstes"
+    );
+}
+
+#[test]
+fn undefined_values_are_errors() {
+    let theme = one("{{ missing }}").unwrap();
+    assert_eq!(
+        render(&theme, &TemplateContext::new()),
+        Err(TemplateRenderError::Failed)
+    );
+}
+
+// --- no files outside the theme ---------------------------------------------------------
+
+#[test]
+fn include_outside_the_theme_is_refused() {
+    for source in [
+        "{% include \"../../etc/passwd\" %}",
+        "{% include '/etc/passwd' %}",
+        "{% include \"partials/../../x.html\" %}",
+        "{% include name %}",
+        "{% include \"a.html\" ignore missing %}",
+        "{% include [\"a.html\", \"b.html\"] %}",
+        "{% extends \"../base.html\" %}",
+        "{% include \"Head.html\" %}",
+    ] {
+        assert_eq!(
+            one(source).err(),
+            Some(TemplateError::ForbiddenTag),
+            "{source:?}"
+        );
+    }
+}
+
+#[test]
+fn include_of_a_template_of_the_theme_works() {
+    let theme = theme(&[
+        (
+            "page.html",
+            "<main>{% include \"partials/head.html\" %}</main>",
+        ),
+        ("partials/head.html", "<h1>{{ title }}</h1>"),
+    ])
+    .unwrap();
+    assert_eq!(
+        render(&theme, &TemplateContext::new().text("title", "Hallo")).unwrap(),
+        "<main><h1>Hallo</h1></main>"
+    );
+    // a well-formed name of a template that does not exist fails when rendering
+    let missing = one("{% include \"nope.html\" %}").unwrap();
+    assert_eq!(
+        render(&missing, &TemplateContext::new()),
+        Err(TemplateRenderError::UnknownTemplate)
+    );
+    assert_eq!(
+        theme.render("other.html", &TemplateContext::new()),
+        Err(TemplateRenderError::UnknownTemplate)
+    );
+}
+
+#[test]
+fn extends_and_blocks_work() {
+    let theme = theme(&[
+        (
+            "base.html",
+            "<body>{% block content %}{% endblock %}</body>",
+        ),
+        (
+            "page.html",
+            "{% extends \"base.html\" %}{% block content %}{{ title }}{% endblock %}",
+        ),
+    ])
+    .unwrap();
+    assert_eq!(
+        render(&theme, &TemplateContext::new().text("title", "T")).unwrap(),
+        "<body>T</body>"
+    );
+}
+
+#[test]
+fn template_names_follow_the_rules() {
+    for good in ["page.html", "partials/head.html", "a-b_c/d1.html"] {
+        assert_eq!(check_name(good), Ok(()), "{good}");
+    }
+    for bad in [
+        "",
+        "page",
+        ".html",
+        "../page.html",
+        "/page.html",
+        "a//b.html",
+        "A.html",
+        "a b.html",
+        "a\\b.html",
+        "page.html.txt",
+        "ä.html",
+        &format!("{}.html", "a".repeat(MAX_TEMPLATE_NAME)),
+    ] {
+        assert_eq!(check_name(bad), Err(TemplateError::InvalidName), "{bad:?}");
+    }
+    assert_eq!(
+        theme(&[("../x.html", "x")]).err(),
+        Some(TemplateError::InvalidName)
+    );
+    assert_eq!(
+        theme(&[("a.html", "x"), ("a.html", "y")]).err(),
+        Some(TemplateError::Duplicate)
+    );
+}
+
+// --- limits -------------------------------------------------------------------------------
+
+#[test]
+fn endless_recursion_is_stopped() {
+    let theme = theme(&[
+        ("page.html", "{% include \"loop.html\" %}"),
+        ("loop.html", "x{% include \"loop.html\" %}"),
+    ])
+    .unwrap();
+    assert_eq!(
+        render(&theme, &TemplateContext::new()),
+        Err(TemplateRenderError::Limit)
+    );
+}
+
+#[test]
+fn fuel_and_output_are_limited() {
+    let items: Vec<TemplateContext> = (0..2000)
+        .map(|_| TemplateContext::new().text("t", "abcdefghij"))
+        .collect();
+    let source = "{% for a in items %}{% for b in items %}{{ b.t }}{% endfor %}{% endfor %}";
+    let theme = one(source).unwrap();
+    assert_eq!(
+        render(&theme, &TemplateContext::new().list("items", items.clone())),
+        Err(TemplateRenderError::Limit)
+    );
+
+    let small_output = Theme::new(
+        vec![(
+            "page.html".to_owned(),
+            "{% for b in items %}{{ b.t }}{% endfor %}".to_owned(),
+        )],
+        ThemeLimits::default().tighten_output_bytes(1000),
+    )
+    .unwrap();
+    assert_eq!(
+        render(&small_output, &TemplateContext::new().list("items", items)),
+        Err(TemplateRenderError::OutputTooLarge)
+    );
+}
+
+#[test]
+fn theme_size_is_limited_and_limits_only_tighten() {
+    let limits = ThemeLimits::default()
+        .tighten_template_bytes(10)
+        .tighten_templates(1)
+        .tighten_fuel(10);
+    assert_eq!(
+        Theme::new(vec![("a.html".to_owned(), "x".repeat(11))], limits).err(),
+        Some(TemplateError::TooLarge)
+    );
+    assert_eq!(
+        Theme::new(
+            vec![
+                ("a.html".to_owned(), "x".to_owned()),
+                ("b.html".to_owned(), "y".to_owned())
+            ],
+            limits
+        )
+        .err(),
+        Some(TemplateError::TooMany)
+    );
+    // loosening is ignored
+    let looser = limits
+        .tighten_template_bytes(1_000_000)
+        .tighten_templates(1000)
+        .tighten_fuel(u64::MAX)
+        .tighten_output_bytes(usize::MAX);
+    assert_eq!(looser.max_template_bytes, 10);
+    assert_eq!(looser.max_templates, 1);
+    assert_eq!(looser.fuel, 10);
+    assert_eq!(
+        looser.max_output_bytes,
+        ThemeLimits::default().max_output_bytes
+    );
+}
+
+// --- the linter ---------------------------------------------------------------------------
+
+#[test]
+fn linter_finds_scripts_and_event_handlers() {
+    let cases: &[(&str, TemplateError)] = &[
+        ("<script>alert(1)</script>", TemplateError::ForbiddenElement),
+        ("<SCRIPT src=x></SCRIPT>", TemplateError::ForbiddenElement),
+        (
+            "<svg><script>1</script></svg>",
+            TemplateError::ForbiddenElement,
+        ),
+        ("<style>body{}</style>", TemplateError::ForbiddenElement),
+        (
+            "<iframe srcdoc=\"x\"></iframe>",
+            TemplateError::ForbiddenElement,
+        ),
+        ("<object data=x></object>", TemplateError::ForbiddenElement),
+        ("<base href=\"/\">", TemplateError::ForbiddenElement),
+        (
+            "<button onclick=\"go()\">",
+            TemplateError::ForbiddenAttribute,
+        ),
+        (
+            "<img src=\"a.png\" ONERROR=\"x\">",
+            TemplateError::ForbiddenAttribute,
+        ),
+        ("<body onload>", TemplateError::ForbiddenAttribute),
+        ("<a\nonmouseover='x'>", TemplateError::ForbiddenAttribute),
+        ("<div srcdoc=\"x\">", TemplateError::ForbiddenAttribute),
+        ("<a href=\"javascript:alert(1)\">", TemplateError::ScriptUrl),
+        (
+            "<a href=\"  JaVa\tScRiPt:alert(1)\">",
+            TemplateError::ScriptUrl,
+        ),
+        (
+            "<a href=\"javascript&#58;alert(1)\">",
+            TemplateError::ScriptUrl,
+        ),
+        ("<a href=javascript:alert(1)>", TemplateError::ScriptUrl),
+        ("<img src=\"data:text/html,x\">", TemplateError::ScriptUrl),
+        ("<form action=\"vbscript:x\">", TemplateError::ScriptUrl),
+        ("<div title=\"javascript:x\">", TemplateError::ScriptUrl),
+        (
+            "<meta http-equiv=\"refresh\" content=\"0;url=https://example.org/\">",
+            TemplateError::ForbiddenAttribute,
+        ),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(one(source).err(), Some(*expected), "{source:?}");
+    }
+}
+
+#[test]
+fn linter_refuses_expressions_where_escaping_does_not_help() {
+    for source in [
+        "<a {{ attr }}>",
+        "<a {{ attr }}=\"x\">",
+        "<img src={{ url }}>",
+        "<a href=\"{{ url }}\">",
+        "<img src=\"/img/{{ name }}.png\">",
+        "<div style=\"color: {{ color }}\">",
+        "<{{ tag }}>",
+        "<{% if x %}script{% endif %}>",
+        "</{{ tag }}>",
+        "<scr{{ part }}ipt>",
+        "<scr{% if x %}{% endif %}ipt>",
+        "<a on{% if x %}{% endif %}click=\"x\">",
+        "<a hre{% if x %}{% endif %}f=\"javascript:x\">",
+        "<a cla{% if x %}{% endif %}ss=\"a\">",
+        "<a title={% if x %}a{% endif %}>",
+        "<a {% include \"attrs.html\" %}>",
+        "<a href=\"x\" title=\"y\"",
+        "<div {% block attrs %}{% endblock %}>",
+    ] {
+        assert_eq!(
+            one(source).err(),
+            Some(TemplateError::UnsafePosition),
+            "{source:?}"
+        );
+    }
+}
+
+/// Templates the check accepts; also the corpus of the round-trip test.
+const HARMLESS: [&str; 10] = [
+    "<!doctype html><html lang=\"de\"><head><meta charset=\"utf-8\"><title>{{ t }}</title></head></html>",
+    "{% if active %}<a href=\"/impressum\" class=\"nav active\">I</a>{% else %}<a href=\"/impressum\" class=\"nav\">I</a>{% endif %}",
+    "<img src=\"/logo.png\" alt=\"{{ alt }}\">",
+    "<p data-kind='{{ kind }}' class=\"{{ kind }}\">{{ text }}</p>",
+    "{# Hinweis für Theme-Autoren #}<p>a < b</p>",
+    "<input type=checkbox checked>",
+    "<button type=\"submit\" disabled>OK</button>",
+    "<p>Ein Link zu https://example.org/ steht im Text</p>",
+    "<a href=\"https://example.org/?a=b\">extern</a><textarea>{{ text }} <b></textarea>",
+    "<ul>{% for item in items %}<li>{{ item.title }}</li>{% endfor %}</ul>{{ html_body }}",
+];
+
+#[test]
+fn harmless_markup_passes_the_linter() {
+    for source in HARMLESS {
+        assert_eq!(check_source(source), Ok(()), "{source:?}");
+    }
+}
+
+#[test]
+fn rendered_output_passes_the_check_again() {
+    // Review P0-12: what the browser gets must be what the check saw. For every accepted
+    // template and every combination of flags, the output itself must pass the check.
+    let body = crate::render_text(
+        &bastioncms_portcullis::validate_plain_text(
+            bastioncms_portcullis::Untrusted::new("Text".to_owned()),
+            &bastioncms_portcullis::TextLimits::default(),
+        )
+        .unwrap()
+        .into_inner(),
+    );
+    for source in HARMLESS {
+        let theme = one(source).unwrap();
+        for (active, other) in [(false, false), (false, true), (true, false), (true, true)] {
+            let context = TemplateContext::new()
+                .flag("active", active)
+                .flag("other", other)
+                .text("t", "<script>")
+                .text("alt", "\" onerror=\"x")
+                .text("kind", "' onclick='x")
+                .text("text", "</textarea><script>")
+                .list(
+                    "items",
+                    vec![TemplateContext::new().text("title", "<img src=x onerror=y>")],
+                )
+                .html("body", &body);
+            let output = render(&theme, &context).unwrap();
+            assert_eq!(check_source(&output), Ok(()), "{source:?} -> {output:?}");
+        }
+    }
+}
+
+#[test]
+fn linter_sees_what_minijinja_outputs() {
+    // Review P0-12, K1: comments, whitespace control and constructs after `<` or `<!`
+    for source in [
+        "<{# #}script>alert(1)<{# #}/script>",
+        "<{# #}img src=x onerror=alert(1)>",
+        "< {%- if true %}{% endif %}script>alert(1)",
+        "<img src=x o{# -#} nerror=alert(1)>",
+        "<a o {#- -#} nclick=\"alert(1)\">x</a>",
+        "<!-- -{# #}-><script>alert(1)</script> -->",
+        "<!{# #}-- <a title=\"--><script>\">",
+        "{{- x }}",
+        "{{ x -}}",
+        "{%- if x %}{% endif %}",
+        "{% if x +%}{% endif %}",
+        "{#- c #}",
+    ] {
+        assert!(one(source).is_err(), "{source:?}");
+    }
+}
+
+#[test]
+fn branches_must_start_and_end_in_text() {
+    // Review P0-12, K2
+    for source in [
+        "{% if false %}<!--{% endif %}<script>alert(1)</script>{% if false %}-->{% endif %}",
+        "<b {% if false %}title='{% endif %}><script>alert(1)</script><b x='>",
+        "<a {% if false %}title='{% else %}onclick=\"alert(1)\"{% endif %}{% if false %}'{% endif %}>x</a>",
+        "<a href=\"javascript{% if false %}x{% endif %}:alert(1)\">x</a>",
+        "<a href {% if false %}x{% endif %}=\"{{ url }}\">x</a>",
+        "<a class=\"nav {% if active %}active{% endif %}\">x</a>",
+        "<input {% if x %}disabled{% endif %}>",
+        "{% if x %}<b title='{% endif %}",
+        "{% for x in items %}<a {% endfor %}>",
+    ] {
+        assert!(one(source).is_err(), "{source:?}");
+    }
+}
+
+#[test]
+fn includes_and_blocks_must_end_in_text() {
+    assert!(
+        theme(&[
+            ("open.html", "<!--"),
+            ("page.html", "{% include \"open.html\" %}")
+        ])
+        .is_err()
+    );
+    assert!(theme(&[("open.html", "<b title=\""), ("page.html", "x")]).is_err());
+    assert!(
+        theme(&[
+            (
+                "base.html",
+                "{% block a %}{% endblock %}' onclick=alert(1)>hi"
+            ),
+            (
+                "page.html",
+                "{% extends \"base.html\" %}{% block a %}<b x='{% endblock %}"
+            ),
+        ])
+        .is_err()
+    );
+}
+
+#[test]
+fn linter_follows_the_browser_tokenizer() {
+    // Review P0-12, K3
+    for source in [
+        "<!-- x --!><img src=x onerror=alert(1)> -->",
+        "<!-- harmless comment -->",
+        "<title><a title=\"</title><img src=x onerror=alert(1)>\"></title>",
+        "<textarea><a title=\"</textarea><img src=x onerror=alert(1)>\">",
+        "<TITLE>x</title ><img onerror=y>",
+        "<xmp><a title=\"</xmp><img src=x onerror=alert(1)>\">",
+        "<noembed>x</noembed>",
+        "<noframes>x</noframes>",
+        "<plaintext>",
+        "<svg><![CDATA[<a title=\"]]><img src=x onerror=alert(1)>\"></svg>",
+        "<![CDATA[x]]>",
+        "<?xml version=\"1.0\"?>",
+        "<math><mi>x</mi></math>",
+        "<a<b>",
+        "<a\"x>",
+    ] {
+        assert!(one(source).is_err(), "{source:?}");
+    }
+    // the title ends at its end tag, whatever the case
+    assert_eq!(check_source("<title>a <b> {{ t }}</TITLE><p>x</p>"), Ok(()));
+    assert_eq!(
+        check_source("<title>{% if x %}a{% endif %}</title>"),
+        Err(TemplateError::UnsafePosition)
+    );
+}
+
+#[test]
+fn svg_animation_and_entities_are_refused() {
+    // Review P0-12, H1
+    for source in [
+        "<svg><a><animate attributeName=\"href\" values=\"{{ link }}\"/></a></svg>",
+        "<a href=\"&#x6A;avascript:alert(1)\">x</a>",
+        "<a href=\"javascript&colon;alert(1)\">x</a>",
+        "<div id=\"{{ x }}\">",
+        "<form name=\"{{ x }}\">",
+        "<meta charset=\"{{ x }}\">",
+        "<div tabindex=\"{{ x }}\">",
+    ] {
+        assert!(one(source).is_err(), "{source:?}");
+    }
+}
+
+#[test]
+fn nested_list_literals_are_refused_and_lists_are_not_printed() {
+    // Review P0-12, H2
+    for source in [
+        "{{ [a, a] }}",
+        "{% for c in [[a, a]] %}{% endfor %}",
+        "{% if [a] == [a] %}{% endif %}",
+        "{{ x, y }}",
+    ] {
+        assert!(one(source).is_err(), "{source:?}");
+    }
+    let theme = one("{% for a, b in pairs %}{{ a }}{% endfor %}{{ items }}").unwrap();
+    let context = TemplateContext::new()
+        .list("pairs", vec![])
+        .list("items", vec![TemplateContext::new().text("t", "x")]);
+    assert_eq!(render(&theme, &context), Err(TemplateRenderError::Failed));
+    let index = one("{{ items[0].t }}").unwrap();
+    assert_eq!(render(&index, &context).unwrap(), "x");
+}
+
+#[test]
+fn html_values_only_in_text() {
+    // Review P0-12, M1
+    for source in [
+        "<div title=\"{{ html_body }}\">",
+        "<textarea>{{ html_body }}</textarea>",
+        "<p class=\"{{ x.html_y }}\">",
+    ] {
+        assert_eq!(
+            one(source).err(),
+            Some(TemplateError::UnsafePosition),
+            "{source:?}"
+        );
+    }
+}
+
+#[test]
+fn unclosed_constructs_are_refused() {
+    for source in [
+        "{{ a",
+        "{% if a",
+        "{# comment",
+        "{{ 'a }}",
+        "{% include \"a.html %}",
+    ] {
+        assert_eq!(
+            check_source(source),
+            Err(TemplateError::Unclosed),
+            "{source:?}"
+        );
+    }
+    // a well-formed check but broken template syntax is refused by the engine
+    assert_eq!(one("{% if a %}").err(), Some(TemplateError::Syntax));
+}
+
+// --- loading from a directory -------------------------------------------------------------
+
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("bastion-theme-{name}-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn theme_is_loaded_from_its_directory_only() {
+    let dir = temp_dir("ok");
+    std::fs::create_dir_all(dir.join("partials")).unwrap();
+    std::fs::write(
+        dir.join("page.html"),
+        "<main>{% include \"partials/head.html\" %}</main>",
+    )
+    .unwrap();
+    std::fs::write(dir.join("partials/head.html"), "<h1>{{ title }}</h1>").unwrap();
+    let theme = Theme::load_dir(&dir, ThemeLimits::default()).unwrap();
+    assert_eq!(
+        render(&theme, &TemplateContext::new().text("title", "T")).unwrap(),
+        "<main><h1>T</h1></main>"
+    );
+    assert!(format!("{theme:?}").contains("Theme"));
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn links_and_foreign_files_in_the_theme_are_refused() {
+    let dir = temp_dir("link");
+    std::fs::write(dir.join("page.html"), "x").unwrap();
+    std::os::unix::fs::symlink("/etc/hostname", dir.join("leak.html")).unwrap();
+    assert_eq!(
+        Theme::load_dir(&dir, ThemeLimits::default()).err(),
+        Some(TemplateError::Io)
+    );
+    drop(std::fs::remove_dir_all(&dir));
+
+    let dir = temp_dir("dirlink");
+    std::os::unix::fs::symlink("/etc", dir.join("etc")).unwrap();
+    assert_eq!(
+        Theme::load_dir(&dir, ThemeLimits::default()).err(),
+        Some(TemplateError::Io)
+    );
+    drop(std::fs::remove_dir_all(&dir));
+
+    let dir = temp_dir("names");
+    std::fs::write(dir.join("README.md"), "x").unwrap();
+    assert_eq!(
+        Theme::load_dir(&dir, ThemeLimits::default()).err(),
+        Some(TemplateError::InvalidName)
+    );
+    drop(std::fs::remove_dir_all(&dir));
+
+    let dir = temp_dir("deep");
+    std::fs::create_dir_all(dir.join("a/b/c/d/e")).unwrap();
+    std::fs::write(dir.join("a/b/c/d/e/x.html"), "x").unwrap();
+    assert_eq!(
+        Theme::load_dir(&dir, ThemeLimits::default()).err(),
+        Some(TemplateError::Io)
+    );
+    drop(std::fs::remove_dir_all(&dir));
+
+    let dir = temp_dir("big");
+    std::fs::write(dir.join("big.html"), "x".repeat(100)).unwrap();
+    assert_eq!(
+        Theme::load_dir(&dir, ThemeLimits::default().tighten_template_bytes(10)).err(),
+        Some(TemplateError::TooLarge)
+    );
+    drop(std::fs::remove_dir_all(&dir));
+
+    assert_eq!(
+        Theme::load_dir(
+            Path::new("/nonexistent-bastion-theme"),
+            ThemeLimits::default()
+        )
+        .err(),
+        Some(TemplateError::Io)
+    );
+}
+
+#[test]
+fn errors_show_only_generic_messages() {
+    assert_eq!(TemplateError::Syntax.to_string(), "template refused");
+    assert_eq!(
+        TemplateRenderError::Failed.to_string(),
+        "page could not be rendered"
+    );
+}
+
+#[test]
+fn string_literals_with_escapes_are_read_correctly() {
+    let theme = one("{% if kind == 'it\\'s' %}a{% endif %}{{ \"q\\\"}}\" }}").unwrap();
+    assert_eq!(
+        render(&theme, &TemplateContext::new().text("kind", "it's")).unwrap(),
+        "aq&quot;}}"
+    );
+    // a quote that never closes is refused by the expression check itself
+    assert_eq!(
+        check_expression("'abc", false),
+        Err(TemplateError::Unclosed)
+    );
+    assert_eq!(
+        check_expression("a | b", false),
+        Err(TemplateError::ForbiddenExpression)
+    );
+}
+
+#[test]
+fn block_names_are_identifiers() {
+    assert_eq!(
+        one("{% block a-b %}{% endblock %}").err(),
+        Some(TemplateError::ForbiddenTag)
+    );
+    assert_eq!(
+        one("{% block %}{% endblock %}").err(),
+        Some(TemplateError::ForbiddenTag)
+    );
+}
+
+#[test]
+fn attribute_syntax_variants_are_followed() {
+    for source in [
+        "<a title =\"y\">",
+        "<a title  disabled>",
+        "<a title= \"y\">",
+        "<a title=>",
+        "<a title>",
+        "<br/>",
+    ] {
+        assert_eq!(check_source(source), Ok(()), "{source:?}");
+    }
+    // the value after `name =` is still checked
+    assert_eq!(
+        check_source("<a href = \"javascript:x\">"),
+        Err(TemplateError::ScriptUrl)
+    );
+    assert_eq!(
+        check_source("<a href= {{ x }}>"),
+        Err(TemplateError::UnsafePosition)
+    );
+}
+
+#[test]
+fn theme_directory_with_too_many_templates_is_refused() {
+    let dir = temp_dir("many");
+    std::fs::write(dir.join("a.html"), "a").unwrap();
+    std::fs::write(dir.join("b.html"), "b").unwrap();
+    assert_eq!(
+        Theme::load_dir(&dir, ThemeLimits::default().tighten_templates(1)).err(),
+        Some(TemplateError::TooMany)
+    );
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn capped_output_refuses_growth_beyond_the_limit() {
+    use std::io::Write;
+    let mut output = CappedOutput {
+        bytes: Vec::new(),
+        max: 3,
+        exceeded: false,
+    };
+    assert_eq!(output.write(b"abc").unwrap(), 3);
+    assert!(output.flush().is_ok());
+    assert!(output.write(b"d").is_err());
+    assert!(output.exceeded);
+    assert_eq!(output.bytes, b"abc");
+}
