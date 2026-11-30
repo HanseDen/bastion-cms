@@ -215,7 +215,7 @@ geladen werden.
 eigenen Nachkommen wird abgelehnt; Löschen einer Seite mit Kindern verlangt eine
 ausdrückliche Entscheidung (rekursiv oder Ablehnung).
 
-### ☐ P0-09 Casemate: wasmtime einbetten, WIT-Welt v0
+### ☑ P0-09 Casemate: wasmtime einbetten, WIT-Welt v0
 
 **Ziel:** Eine Komponente mit der Welt `hook-extension` (Hook `before-save`, Rückgabe
 `accept | reject(string) | enrich(patches)`) laden und ausführen.
@@ -244,6 +244,59 @@ WASI-Schnittstellen (gut als Extension „unerlaubter Import“); die harmlose E
 `no_std` auf `wasm32-unknown-unknown` mit `dlmalloc`, ohne eigenes `unsafe`, und wird mit
 `wasm-tools component new` zur Komponente (keine Importe). Der Signierschlüssel der Tests wird
 aus einem im Test stehenden, als „nur Test“ markierten Seed erzeugt.
+
+**Ergebnis:** WIT-Welt `hook-extension` v0 in `crates/bastioncms-casemate/wit/`:
+`before-save(title, slug, teaser) -> result<_, string>`; Änderungsvorschläge meldet die Extension
+einzeln über die Host-Funktion `outcome.add-patch(field, value)`. `ExtensionHost` prüft beim
+Laden in dieser Reihenfolge Größe, SHA-256, Ed25519-Signatur (`verify_strict`, mit
+Domänen-Präfix und Extension-Name im signierten Text) und kompiliert erst danach; dann prüft es
+die Welt strukturell: einziger erlaubter Import ist `outcome` mit genau `add-patch`, Exporte
+müssen exakt passen. Pro Aufruf frischer Store und frische Instanz; Speicher und
+Tabellenelemente werden über alle Speicher und Tabellen summiert begrenzt (eigener
+`ResourceLimiter`), die Frist läuft über Epoch-Unterbrechung (Ticker-Thread, 5 ms). Ergebnisse
+sind `ExtensionText` (nur über `into_untrusted` lesbar) und größenbegrenzt. Grenzwerte lassen
+sich nur verschärfen. Test-Extensions: harmlos, Endlosschleife, Speicherbombe, Patch-Flut,
+WASI-Import, falsche Welt, zusätzliche Funktion im erlaubten Interface, falsche Version,
+zusätzlicher Export, falscher Ergebnistyp; nur die harmlose läuft,
+der Host bleibt danach verfügbar.
+
+Review (security-reviewer): **H1** behoben. Ein dynamisch (`Val`) gelesenes Ergebnis wurde
+vollständig in Host-Speicher kopiert, bevor eine Größenprüfung griff, und Strings durften
+denselben Gastspeicher mehrfach referenzieren (Verstärkung bis in den TiB-Bereich, OOM des
+Backends). Listen in Rückgabewerten sind deshalb abgeschafft: Patches kommen einzeln über
+`add-patch`, der Host liest beide Strings während dieses Aufrufs (`WasmStr`, Länge vor dem
+Kopieren geprüft) und bricht nach `MAX_PATCHES` ab. Hinweis: wasmtime 51 führt `post_return`
+automatisch am Ende von `call` aus, `WasmStr`/`WasmList` aus Rückgabewerten zeigen danach auf
+freigegebenen Gastspeicher und dürfen nicht verwendet werden. **L1** behoben (Limits als Summe).
+
+Nachprüfung: H1 und L1 bestätigt, kein Fehlerpfad führt zu `Accept`. Umgesetzt: Das Ergebnis
+wird in `assemble` gebildet, das bei markiertem Fehlversuch immer ablehnt (N2, Unit-Test);
+weitere Negativtests der Weltprüfung (`outcome@0.1.1`, zusätzlicher Export, `result<string,
+string>`) (N3). Dokumentiert: Host-Speicher je Aufruf außerhalb des Limiters (Patches,
+Ablehnungsgrund, UTF-8-Prüfung bzw. Umkodierung vor der Längenprüfung; einmal je Aufruf,
+begrenzt durch das Speicherlimit des Gasts) und dass Patches aus der Instanziierung zum Aufruf
+gehören (N1).
+
+Messung (`cargo run --release -p bastioncms-casemate --example measure`, lokaler Rechner):
+Laden inkl. Kompilieren 8–14 ms je Komponente (9–16 KB); Instanziierung plus Aufruf mit frischer
+Instanz p50 10,3 µs, p99 20,7 µs (Ziel < 1 ms erreicht). Der Pooling-Allocator ist damit vorerst
+nicht nötig (Feature nicht aktiviert).
+
+Offen (niedrig, aus der Review):
+- **L2:** Komponenten-interne Ressourcentypen (`resource.new` in einer Schleife) belegen
+  Host-Speicher in der Handle-Tabelle außerhalb des `ResourceLimiter`, begrenzt nur durch die
+  Frist. Klären, ob wasmtime eine Obergrenze hat; sonst Komponenten mit Ressourcentypen ablehnen.
+- **L3:** Kompilierzeit und -speicher signierter Komponenten sind unbegrenzt (Start-DoS nur mit
+  gültiger Signatur).
+- **N1 → P0-10:** Die Signatur deckt nur Domäne, Name und Hash. Capabilities müssen in den
+  signierten Text; Version/Widerruf und Bindung von Schlüsseln an Namensräume für Phase 1.
+- `cargo deny` prüft den Workspace `test-extensions/` nicht (nur Testcode in der Sandbox).
+- Ein Flag „im Hook“, das `add-patch` außerhalb von `before-save` ablehnt, wäre eine
+  Härtung (N1); ein Test braucht eine Komponente mit `start`-Funktion (WAT-Werkzeug).
+- Weitere Varianten der Weltprüfung ohne eigenen Test: Typ-/Ressourcenexport in `outcome`,
+  `add-patch` mit Ergebnis, vertauschten Parametern oder `async` (Code lehnt sie ab).
+- Ein Timeout während der Instanziierung (Endlosschleife in einer `start`-Funktion) ist nicht
+  eigens getestet; die Frist gilt ab Instanziierung.
 
 ### ☐ P0-10 Casemate: Capabilities und Schnittmenge mit Benutzerrechten
 

@@ -4,3 +4,4 @@
 /secrets
 .claude/settings.local.json
 /.idea
+/test-extensions/target

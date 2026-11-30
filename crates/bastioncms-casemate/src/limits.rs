@@ -1,0 +1,170 @@
+//! Resource limits of the extension host.
+
+use core::time::Duration;
+
+/// Interval of the epoch ticker. The call deadline is rounded up to whole ticks.
+pub(crate) const EPOCH_TICK: Duration = Duration::from_millis(5);
+
+/// Longest accepted reject reason in bytes.
+pub const MAX_REASON_BYTES: usize = 1024;
+/// Most patches one `enrich` result may contain.
+pub const MAX_PATCHES: usize = 64;
+/// Longest accepted field name of a patch in bytes.
+pub const MAX_FIELD_NAME_BYTES: usize = 64;
+/// Longest accepted patch value in bytes.
+pub const MAX_PATCH_VALUE_BYTES: usize = 64 * 1024;
+
+/// Limits for loading and running extensions.
+///
+/// # Security
+///
+/// The defaults are conservative and at the same time the upper bounds: the setters only
+/// tighten (invariant I9). Configuration can make the host stricter, never looser.
+///
+/// Host memory per call is bounded too, though not by the `ResourceLimiter`: up to
+/// [`MAX_PATCHES`] copied patches, and the reject reason, which is copied before its length
+/// is checked. Strings are validated (and transcoded, if the guest declared UTF-16) in host
+/// code before the length check, so one oversized string costs one pass over at most
+/// `max_memory_bytes` (about 1.5 times that when transcoded) and then ends the call
+/// (review P0-09, L1). Tighten `max_memory_bytes` to lower this bound per concurrent call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostLimits {
+    max_component_bytes: usize,
+    max_memory_bytes: usize,
+    max_table_elements: usize,
+    max_input_bytes: usize,
+    call_deadline: Duration,
+}
+
+impl Default for HostLimits {
+    fn default() -> Self {
+        Self {
+            max_component_bytes: 4 * 1024 * 1024,
+            max_memory_bytes: 16 * 1024 * 1024,
+            max_table_elements: 10_000,
+            max_input_bytes: 256 * 1024,
+            call_deadline: Duration::from_millis(100),
+        }
+    }
+}
+
+impl HostLimits {
+    /// Lowers the largest accepted component size (bytes of the `.wasm` file).
+    #[must_use]
+    pub fn tighten_component_bytes(mut self, bytes: usize) -> Self {
+        self.max_component_bytes = self.max_component_bytes.min(bytes);
+        self
+    }
+
+    /// Lowers the linear memory one call may use in total.
+    #[must_use]
+    pub fn tighten_memory_bytes(mut self, bytes: usize) -> Self {
+        self.max_memory_bytes = self.max_memory_bytes.min(bytes);
+        self
+    }
+
+    /// Lowers the number of table elements one call may use.
+    #[must_use]
+    pub fn tighten_table_elements(mut self, elements: usize) -> Self {
+        self.max_table_elements = self.max_table_elements.min(elements);
+        self
+    }
+
+    /// Lowers the size of the data handed to one call.
+    #[must_use]
+    pub fn tighten_input_bytes(mut self, bytes: usize) -> Self {
+        self.max_input_bytes = self.max_input_bytes.min(bytes);
+        self
+    }
+
+    /// Shortens the wall-clock deadline of one call (instantiation included).
+    #[must_use]
+    pub fn tighten_call_deadline(mut self, deadline: Duration) -> Self {
+        self.call_deadline = self.call_deadline.min(deadline);
+        self
+    }
+
+    /// Largest accepted component size in bytes.
+    #[must_use]
+    pub const fn max_component_bytes(&self) -> usize {
+        self.max_component_bytes
+    }
+
+    /// Linear memory one call may use in total, in bytes.
+    #[must_use]
+    pub const fn max_memory_bytes(&self) -> usize {
+        self.max_memory_bytes
+    }
+
+    /// Table elements one call may use.
+    #[must_use]
+    pub const fn max_table_elements(&self) -> usize {
+        self.max_table_elements
+    }
+
+    /// Size of the data handed to one call, in bytes.
+    #[must_use]
+    pub const fn max_input_bytes(&self) -> usize {
+        self.max_input_bytes
+    }
+
+    /// Wall-clock deadline of one call.
+    #[must_use]
+    pub const fn call_deadline(&self) -> Duration {
+        self.call_deadline
+    }
+
+    /// The deadline in epoch ticks, rounded up, at least one tick.
+    pub(crate) fn deadline_ticks(&self) -> u64 {
+        let tick = EPOCH_TICK.as_nanos().max(1);
+        let ticks = self.call_deadline.as_nanos().div_ceil(tick).max(1);
+        u64::try_from(ticks).unwrap_or(u64::MAX)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setters_only_tighten() {
+        let base = HostLimits::default();
+        let looser = base
+            .tighten_component_bytes(usize::MAX)
+            .tighten_memory_bytes(usize::MAX)
+            .tighten_table_elements(usize::MAX)
+            .tighten_input_bytes(usize::MAX)
+            .tighten_call_deadline(Duration::from_hours(1));
+        assert_eq!(looser, base, "loosening must have no effect");
+
+        let stricter = base
+            .tighten_component_bytes(1)
+            .tighten_memory_bytes(2)
+            .tighten_table_elements(3)
+            .tighten_input_bytes(4)
+            .tighten_call_deadline(Duration::from_millis(5));
+        assert_eq!(stricter.max_component_bytes(), 1);
+        assert_eq!(stricter.max_memory_bytes(), 2);
+        assert_eq!(stricter.max_table_elements(), 3);
+        assert_eq!(stricter.max_input_bytes(), 4);
+        assert_eq!(stricter.call_deadline(), Duration::from_millis(5));
+        // tightening twice keeps the stricter value
+        assert_eq!(stricter.tighten_memory_bytes(100).max_memory_bytes(), 2);
+    }
+
+    #[test]
+    fn deadline_is_rounded_up_to_whole_ticks() {
+        let limits = HostLimits::default();
+        assert_eq!(limits.deadline_ticks(), 20);
+        let tiny = limits.tighten_call_deadline(Duration::from_nanos(1));
+        assert_eq!(tiny.deadline_ticks(), 1);
+        let zero = limits.tighten_call_deadline(Duration::ZERO);
+        assert_eq!(
+            zero.deadline_ticks(),
+            1,
+            "a zero deadline still gets one tick"
+        );
+        let odd = limits.tighten_call_deadline(Duration::from_millis(11));
+        assert_eq!(odd.deadline_ticks(), 3);
+    }
+}

@@ -43,6 +43,8 @@ for dir in test-extensions/*/; do
   built=test-extensions/target/$target/release/$crate_file
   if [[ "$target" == wasm32-unknown-unknown ]]; then
     wasm-tools component new "$built" -o "$out/$name.wasm"
+    # Das Core-Modul selbst (keine Komponente) fuer den Negativtest "Modul statt Komponente".
+    cp "$built" "$out/$name.core.wasm"
   else
     cp "$built" "$out/$name.wasm"
   fi

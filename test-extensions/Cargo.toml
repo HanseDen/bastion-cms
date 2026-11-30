@@ -1,0 +1,22 @@
+# Test-Extensions fuer Casemate (P0-09). Eigener Workspace, nicht Teil des Haupt-Workspaces:
+# Die Gaeste laufen nur in der Sandbox. Eigener unsafe-Code ist auch hier verboten (Edit-Hook);
+# unsafe steckt nur im von wit-bindgen generierten Code und in dlmalloc.
+[workspace]
+resolver = "3"
+members = ["harmless", "endless-loop", "memory-bomb", "wasi-import", "wrong-world", "sneaky-import", "list-bomb", "wrong-version", "extra-export", "wrong-result"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+publish = false
+
+[workspace.dependencies]
+wit-bindgen = { version = "0.63.0", default-features = false, features = ["macros", "realloc"] }
+dlmalloc = { version = "0.2.14", default-features = false, features = ["global"] }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+strip = true
+codegen-units = 1

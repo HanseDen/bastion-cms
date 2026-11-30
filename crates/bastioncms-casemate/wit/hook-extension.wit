@@ -1,0 +1,31 @@
+// WIT world v0 of BastionCMS extensions (P0-09).
+//
+// Security:
+// - The only import is `outcome`, implemented by the host. There is no WASI, no files, no
+//   sockets and no clocks; an extension only receives the data of the hook call.
+// - Proposed changes go through `outcome.add-patch`, one call per patch. The host reads both
+//   strings during that call, checks their length before copying, and traps the extension after
+//   too many patches. A returned list would be copied into host memory as a whole before any
+//   check, and its strings may alias the same guest memory (review P0-09, H1).
+// - The return value is a single optional string, so copying it is bounded by the guest's
+//   memory limit.
+// - Everything an extension hands over is untrusted and passes the content firewall (P0-10).
+package bastioncms:extension@0.1.0;
+
+interface outcome {
+  /// Proposes a change of one field. Only takes effect if `before-save` returns `ok`. The
+  /// patches of a call are all those proposed during that call, including any proposed while
+  /// the instance is created (e.g. from a `start` function).
+  add-patch: func(field: string, value: string);
+}
+
+world hook-extension {
+  import outcome;
+
+  /// Called before a page is saved. Must decide without side effects.
+  ///
+  /// `ok`: save, with the patches proposed via `outcome.add-patch` (none: unchanged).
+  /// `err(reason)`: refuse the save, with a reason for the editor; patches are discarded.
+  export before-save: func(title: string, slug: string, teaser: option<string>)
+    -> result<_, string>;
+}
