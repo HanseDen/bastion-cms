@@ -1,10 +1,272 @@
-//! Keep, read side: read-only repositories for delivery (ADR 0006).
+//! Keep, read side: read-only repositories for delivery (ADR 0006, P0-11).
 //!
-//! Planned in task P0-11 (`docs/plan/phase-0.md`). Gatehouse depends only on this crate,
-//! never on `bastioncms-keep`; a CI check verifies that with `cargo tree`.
+//! Gatehouse depends only on this crate, never on `bastioncms-keep`; a CI check verifies that
+//! with `cargo tree`.
 //!
 //! # Security
 //!
-//! This crate must not contain any write path. The database role `bastion_delivery` is
-//! read-only and remains the actual guarantee; the crate boundary keeps write code out of
-//! the delivery binary.
+//! - This crate contains no write path. The database role `bastion_delivery` is read-only and
+//!   remains the actual guarantee; the crate boundary keeps write code out of the delivery
+//!   binary.
+//! - Every query runs in a transaction whose site context is set with
+//!   `set_config('bastion.site', …, true)`, the function form of `SET LOCAL`: it ends with the
+//!   transaction, so a pooled connection never carries it into the next one. Row-level
+//!   security returns nothing without it (fail closed).
+//! - Until TLS is built in (P0-16), only connections to the local machine are accepted
+//!   ([`check_local`]).
+//! - SQL only through the `sqlx` macros, always parameterized (invariant I7).
+
+use bastioncms_domain::{PageId, SiteId};
+use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
+use sqlx::{Postgres, Transaction};
+
+/// Why a read failed. Details go to the log only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReadError {
+    /// The database refused or failed the query.
+    Database,
+    /// An identifier does not fit the database's integer type.
+    OutOfRange,
+}
+
+impl core::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("content could not be read")
+    }
+}
+
+impl core::error::Error for ReadError {}
+
+/// Why connection settings were refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ConfigError {
+    /// The database host is not the local machine; without TLS (until P0-16) the connection
+    /// would cross the network unencrypted.
+    RemoteHost,
+    /// No connection could be made, or a new connection already carries a site context (a
+    /// default from the role, the database or the connection options would make queries
+    /// without context see that site instead of nothing).
+    Connect,
+}
+
+impl core::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("database connection settings refused")
+    }
+}
+
+impl core::error::Error for ConfigError {}
+
+/// Accepts only connections to the local machine: a Unix socket, `127.0.0.1`, `::1` or
+/// `localhost`.
+///
+/// # Errors
+///
+/// [`ConfigError::RemoteHost`] for any other host.
+pub fn check_local(options: &PgConnectOptions) -> Result<(), ConfigError> {
+    let local = options.get_socket().is_some()
+        || matches!(
+            options.get_host(),
+            "127.0.0.1" | "::1" | "[::1]" | "localhost"
+        );
+    if local {
+        Ok(())
+    } else {
+        Err(ConfigError::RemoteHost)
+    }
+}
+
+/// How long [`LocalPool::connect`] waits for a usable connection.
+const CONNECT_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(5);
+
+/// A connection pool to a database on the local machine whose connections start without a
+/// site context. The only way to give Keep a database (review P0-11, L1 and L2).
+#[derive(Debug, Clone)]
+pub struct LocalPool(PgPool);
+
+impl LocalPool {
+    /// Connects with at most `max_connections` connections.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::RemoteHost`] before anything is sent over the network;
+    /// [`ConfigError::Connect`] if the database is unreachable or a fresh connection has a
+    /// site context.
+    pub async fn connect(
+        options: PgConnectOptions,
+        max_connections: u32,
+    ) -> Result<Self, ConfigError> {
+        check_local(&options)?;
+        let pool = PgPoolOptions::new()
+            .max_connections(max_connections)
+            .acquire_timeout(CONNECT_TIMEOUT)
+            .after_connect(|connection, _| {
+                Box::pin(async move {
+                    let preset = sqlx::query_scalar!(
+                        r#"SELECT coalesce(current_setting('bastion.site', true), '') AS "site!""#
+                    )
+                    .fetch_one(&mut *connection)
+                    .await?;
+                    if preset.is_empty() {
+                        Ok(())
+                    } else {
+                        Err(sqlx::Error::Protocol("site context preset".to_owned()))
+                    }
+                })
+            })
+            .connect_with(options)
+            .await
+            .map_err(|_| ConfigError::Connect)?;
+        Ok(Self(pool))
+    }
+
+    /// The pool, for Keep's own queries.
+    #[must_use]
+    pub const fn pool(&self) -> &PgPool {
+        &self.0
+    }
+}
+
+/// A database integer from an identifier; identifiers above `i64::MAX` do not exist there.
+///
+/// # Errors
+///
+/// [`ReadError::OutOfRange`].
+pub fn db_id(raw: u64) -> Result<i64, ReadError> {
+    i64::try_from(raw).map_err(|_| ReadError::OutOfRange)
+}
+
+/// Begins a transaction on `pool` with the site context set to `site` for this transaction
+/// only. Shared by the read and the write side.
+///
+/// # Errors
+///
+/// [`ReadError::Database`] or [`ReadError::OutOfRange`].
+pub async fn begin_for_site(
+    pool: &PgPool,
+    site: SiteId,
+) -> Result<Transaction<'static, Postgres>, ReadError> {
+    let site = db_id(site.get())?.to_string();
+    let mut tx = pool.begin().await.map_err(|_| ReadError::Database)?;
+    sqlx::query!("SELECT set_config('bastion.site', $1, true)", site)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| ReadError::Database)?;
+    Ok(tx)
+}
+
+/// A saved page as delivery reads it. The values passed the firewall when they were saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredPage {
+    /// Title.
+    pub title: String,
+    /// Slug.
+    pub slug: String,
+    /// Teaser, if any.
+    pub teaser: Option<String>,
+    /// Link (external URL or `page:<id>`), if any.
+    pub link: Option<String>,
+    /// Layout.
+    pub layout: String,
+    /// Revision of the saved state.
+    pub revision: u64,
+}
+
+/// Read-only access to saved pages.
+#[derive(Debug, Clone)]
+pub struct PageReader {
+    pool: LocalPool,
+}
+
+impl PageReader {
+    /// Reads through `pool`, which should connect as `bastion_delivery`.
+    #[must_use]
+    pub const fn new(pool: LocalPool) -> Self {
+        Self { pool }
+    }
+
+    /// The saved page, or `None` if it does not exist, was never saved, or belongs to
+    /// another site.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError`].
+    pub async fn page(&self, site: SiteId, page: PageId) -> Result<Option<StoredPage>, ReadError> {
+        let mut tx = begin_for_site(self.pool.pool(), site).await?;
+        let row = sqlx::query!(
+            r#"SELECT title AS "title!", slug AS "slug!", teaser, link, layout AS "layout!",
+                      revision AS "revision!"
+               FROM bastion.pages
+               WHERE site_id = $1 AND page_id = $2 AND revision IS NOT NULL"#,
+            db_id(site.get())?,
+            db_id(page.get())?,
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| ReadError::Database)?;
+        tx.commit().await.map_err(|_| ReadError::Database)?;
+        row.map(|row| {
+            Ok(StoredPage {
+                title: row.title,
+                slug: row.slug,
+                teaser: row.teaser,
+                link: row.link,
+                layout: row.layout,
+                revision: u64::try_from(row.revision).map_err(|_| ReadError::OutOfRange)?,
+            })
+        })
+        .transpose()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    fn options(url: &str) -> PgConnectOptions {
+        PgConnectOptions::from_str(url).unwrap()
+    }
+
+    #[test]
+    fn only_local_hosts_are_accepted() {
+        for url in [
+            "postgres://u@127.0.0.1/db",
+            "postgres://u@localhost/db",
+            "postgres://u@[::1]/db",
+            "postgres:///db?host=/run/postgresql",
+        ] {
+            assert_eq!(check_local(&options(url)), Ok(()), "{url}");
+        }
+        for url in [
+            "postgres://u@10.0.0.5/db",
+            "postgres://u@db.example.org/db",
+            "postgres://u@127.0.0.2/db",
+            "postgres://u@localhost.example.org/db",
+        ] {
+            assert_eq!(
+                check_local(&options(url)),
+                Err(ConfigError::RemoteHost),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn identifiers_beyond_the_database_range_are_refused() {
+        assert_eq!(db_id(0), Ok(0));
+        assert_eq!(db_id(u64::try_from(i64::MAX).unwrap()), Ok(i64::MAX));
+        assert_eq!(db_id(u64::MAX), Err(ReadError::OutOfRange));
+    }
+
+    #[test]
+    fn errors_show_only_generic_messages() {
+        assert_eq!(ReadError::Database.to_string(), "content could not be read");
+        assert_eq!(
+            ConfigError::RemoteHost.to_string(),
+            "database connection settings refused"
+        );
+    }
+}

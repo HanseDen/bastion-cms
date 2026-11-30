@@ -198,6 +198,51 @@ pub fn with_brand<R>(f: impl for<'b> FnOnce(Brand<'b>) -> R) -> R {
     })
 }
 
+/// Runs the asynchronous `f` with a fresh [`Brand`], for units of work that wait on I/O (a
+/// database transaction). Same guarantees as [`with_brand`]: a token cannot leave `f`.
+///
+/// Using the token inside `f` compiles:
+///
+/// ```
+/// use bastioncms_domain::{PageTree, PageId, PrincipalId, ResourceRef, SiteId};
+/// use bastioncms_warden::{EditContent, Grant, PolicyEngine, PolicyVersion, Scope, with_brand_async};
+///
+/// async fn inside() -> bool {
+///     let site = SiteId::new(1);
+///     let tree = PageTree::new(site, PageId::new(1));
+///     let alice = PrincipalId::new(1);
+///     let engine = PolicyEngine::new(PolicyVersion::new(1), vec![Grant::new::<EditContent>(alice, Scope::Site(site))]);
+///     with_brand_async(async |brand| {
+///         engine.authorize::<EditContent>(brand, &tree, alice, ResourceRef::Site(site)).is_ok()
+///     })
+///     .await
+/// }
+/// ```
+///
+/// Returning it does not (rustc reports "lifetime may not live long enough"):
+///
+/// ```compile_fail
+/// use bastioncms_domain::{PageTree, PageId, PrincipalId, ResourceRef, SiteId};
+/// use bastioncms_warden::{EditContent, Grant, PolicyEngine, PolicyVersion, Scope, with_brand_async};
+///
+/// async fn escape() {
+///     let site = SiteId::new(1);
+///     let tree = PageTree::new(site, PageId::new(1));
+///     let alice = PrincipalId::new(1);
+///     let engine = PolicyEngine::new(PolicyVersion::new(1), vec![Grant::new::<EditContent>(alice, Scope::Site(site))]);
+///     let _escaped = with_brand_async(async |brand| {
+///         engine.authorize::<EditContent>(brand, &tree, alice, ResourceRef::Site(site))
+///     })
+///     .await;
+/// }
+/// ```
+pub async fn with_brand_async<R>(f: impl for<'b> AsyncFnOnce(Brand<'b>) -> R) -> R {
+    f(Brand {
+        _brand: PhantomData,
+    })
+    .await
+}
+
 /// Proof that the policy engine allowed permission `P` for one principal on one resource,
 /// within the unit of work identified by the brand `'b`.
 ///
@@ -689,6 +734,21 @@ mod tests {
                 Scope::Subtree(SITE_A, PRESSE),
             )],
         )
+    }
+
+    #[test]
+    fn async_brand_issues_tokens_inside_the_unit_of_work() {
+        use core::task::{Context, Poll, Waker};
+        let engine = presse_editor();
+        let tree = tree(SITE_A);
+        let future = with_brand_async(async |brand| {
+            engine
+                .authorize::<EditContent>(brand, &tree, ALICE, page(SITE_A, PRESSE_2026))
+                .is_ok()
+        });
+        let mut future = core::pin::pin!(future);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(future.as_mut().poll(&mut cx), Poll::Ready(true));
     }
 
     // --- default deny ------------------------------------------------------------------

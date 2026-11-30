@@ -347,7 +347,7 @@ Offen:
   mit dem Backend.
 - Ein speichergestützter `ContentReader` folgt mit P0-11.
 
-### ☐ P0-11 Keep: PostgreSQL
+### ☑ P0-11 Keep: PostgreSQL
 
 **Ziel:** `ContentRepository` auf PostgreSQL mit `sqlx`, Migrationen, getrennten Rollen
 (`bastion_delivery` nur lesend, `bastion_backend`, `bastion_migrate`), Row-Level-Security nach Site,
@@ -375,6 +375,75 @@ Lesender Teil als eigenes Crate `bastioncms-keep-read`. `scripts/test-db.sh` sta
 `postgres:17-alpine` (per Digest gepinnt, tmpfs, `--read-only`, `--cap-drop ALL`, Port nur auf
 127.0.0.1, Zufallspasswort); `verify.sh` und `check-coverage.sh` starten sie vor Clippy, weil
 die sqlx-Makros gegen die Datenbank prüfen (kein `.sqlx`-Offline-Cache, kein `sqlx-cli`).
+
+**Ergebnis:** Migration `crates/bastioncms-keep/migrations/0001_init.sql`: Rollen
+`bastion_migrate` (besitzt Schema `bastion`), `bastion_backend`, `bastion_delivery`, alle ohne
+Login, Superuser-, `BYPASSRLS`-, `CREATEDB`- und `CREATEROLE`-Recht. Tabellen `sites`, `pages`
+(Baumknoten mit Inhalt, `UNIQUE (site_id, parent_id, slug)`, Fremdschlüssel auf den Elternknoten),
+`audit` (mit Spalte `sources` für die Herkunft von Extension-Änderungen, Review P0-10 L3) und die
+Sequenz `revisions`. RLS mit `FORCE` auf allen Tabellen; der Site-Kontext kommt nur aus
+`bastion.site`, gesetzt per `set_config(…, true)` (transaktionslokal), ohne Kontext ist nichts
+sichtbar. Spaltenrechte: Das Backend ändert nur Inhaltsspalten, nie Site, Seite oder Elternknoten.
+Das Audit lehnt `UPDATE`, `DELETE` und `TRUNCATE` per Anweisungs-Trigger ab, auch für den
+Besitzer und auch, wenn die Anweisung (etwa wegen RLS) keine Zeile trifft – ein Zeilen-Trigger
+hätte das nicht erkannt (im Test aufgefallen).
+
+Rust: `bastioncms-keep-read` mit `check_local` (nur Unix-Socket bzw. lokale Adresse bis P0-16),
+`begin_for_site` und `PageReader`. `bastioncms-keep` mit `PgContentStore::transaction` (ein Site
+je Transaktion, Baum unter `FOR SHARE` auf der Site-Zeile gelesen, Token nur über
+`PgTransaction::authorize` mit dem Brand aus `warden::with_brand_async`) und
+`save_page`/`save_page_attributed` (gleiche Nachprüfung von Token und Datensatz wie im
+In-Memory-Store, gemeinsame Funktionen `verify_token` und `check_record`; Audit in derselben
+Transaktion). `scripts/test-db.sh start` spielt die Migrationen für die sqlx-Makros ein; die
+Integrationstests legen je Testlauf eine eigene Datenbank an, führen dort den Migrator aus und
+verbinden sich mit den echten Rollen (Zufallspasswort nur zur Laufzeit).
+
+Review (security-reviewer), umgesetzt:
+- **M1** (Datenintegrität, I13): Ein Schreibfehler nach dem ersten Datenbankzugriff vergiftet die
+  Transaktion; sie wird zurückgerollt, auch wenn der Aufrufer den Fehler verschluckt und `Ok`
+  zurückgibt. Belegt: ohne den Fix meldet sqlx bei `COMMIT` auf einer abgebrochenen Transaktion
+  Erfolg (`Ok(Revision(2))`), obwohl nichts gespeichert wurde. Alle Umrechnungen laufen vor dem
+  ersten Schreibzugriff.
+- **M2**: Optimistisches Sperren. `save_page` nennt die Revision, von der der Redakteur ausging;
+  wurde die Seite inzwischen gespeichert, folgt `StoreError::Conflict` statt stillem Überschreiben.
+- **M3**: Die Migration setzt die Attribute vorhandener Rollen zurück und bricht ab, wenn eine
+  BastionCMS-Rolle Mitglied einer Rolle ist oder Mitglieder hat; `CREATE` auf `public` entzogen.
+- **L1/L2**: Keep nimmt nur einen `LocalPool` an (lokaler Host, Verbindungen ohne voreingestellten
+  Site-Kontext).
+- **L3**: Kein `INSERT` auf `pages` für das Backend; die Baumversion kann nur steigen.
+- **L4**: Tests für Spaltenrechte, Delivery-Schreibversuche, ungültige Kontextwerte, Kontextende
+  nach Rollback, die Nachprüfung von Datensätzen (`UnknownLinkTarget`, `SiteMismatch`,
+  `StaleSchema`) und `compile_fail`-Doctests für `PgContentStore::transaction`.
+- **H5**: Längen- und Format-Constraints als zweite Verteidigungslinie.
+- Nachprüfung **N1/N2**: Die Rollenprüfung lehnt gezielt ab: BastionCMS-Rollen als Mitglied
+  anderer Rollen, fremde Mitglieder von `bastion_migrate` (der Migrierende selbst ist erlaubt,
+  PostgreSQL ≥ 16 macht den Anleger zum Mitglied), Mitglieder der Anwendungsrollen mit
+  Superuser- oder `BYPASSRLS`-Recht, und Rollen, die vor der Migration schon Login-Recht haben
+  (eine fremde oder schon vergebene Rolle). Ein Login-Benutzer als Mitglied von
+  `bastion_backend` bleibt erlaubt. Die Prüfung läuft vor jeder Rollenänderung; scheitert sie,
+  rollt die Migration samt Rollenänderungen zurück.
+
+Offen:
+- RLS schützt vor fehlerhaften Abfragen, nicht vor einer kompromittierten Anwendung (jede Rolle
+  kann `bastion.site` setzen); echte Mandantentrennung bräuchte Rollen bzw. Verbindungen je Site
+  (H1). Das Audit ist gegen Versehen geschützt, nicht gegen seinen Besitzer (H3).
+- Delivery liest alle gespeicherten Stände; ein Workflow-Zustand (Draft/Published) im Schema
+  und die Erzwingung der Übergänge in der Datenbank (P0-08) fehlen noch (H4).
+- Fehlerdetails der Datenbank werden verworfen statt geloggt (H6); Logging folgt mit `tracing`.
+- Die Rollenprüfung läuft nur bei der Migration; beim Start (CLI bzw. `LocalPool::connect`)
+  sollte sie wiederholt werden. `LocalPool::pool()` gibt den Pool heraus; Code, der darüber
+  `SET bastion.site` auf Sitzungsebene setzt, würde den Kontext in den Pool zurückbringen (N3).
+  Hat die Wurzelseite keine Zeile in `pages`, meldet Speichern `Conflict` statt `UnknownPage`
+  (fail closed, aber irreführend).
+- Rollennamen sind nicht je Installation getrennt; `REVOKE CONNECT … FROM PUBLIC` gehört in die
+  Einrichtung per CLI.
+- Policy und Schema liegen weiter im Speicher (`PgContentStore::new`); Policy-Wechsel,
+  neue Sites und Seiten anlegen sowie Verschieben (ADR 0009, Vier-Augen-Anträge) folgen mit
+  der CLI (P0-13) bzw. in Phase 1.
+- `save_page_with_hooks` (P0-10) arbeitet noch mit dem In-Memory-Store; für PostgreSQL braucht
+  es eine asynchrone Variante, die `save_page_attributed` mit den Quellen der Patches nutzt.
+- Die Rollen werden in der Migration angelegt (braucht `CREATEROLE` bzw. Superuser bei der
+  Einrichtung); Login-Rechte und Passwörter vergibt der Betrieb.
 
 ### ☐ P0-12 Render: Template-Sandbox
 

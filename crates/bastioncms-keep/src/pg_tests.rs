@@ -1,0 +1,1097 @@
+//! Integration tests of the PostgreSQL store (P0-11) against the local test database
+//! (`scripts/test-db.sh`, `$DATABASE_URL`, superuser of a throwaway container).
+//!
+//! Each test binary creates its own database, runs the migrations there and gives the
+//! application roles a random, runtime-only password, so tests connect with the real roles.
+//! The setup needs dynamic DDL (`CREATE DATABASE`, `ALTER ROLE … PASSWORD`), which cannot be
+//! parameterized; it is test-only and uses only generated hex values. Everything else uses
+//! the `sqlx` macros.
+
+use std::fmt::Write;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::{AuditSource, MAX_AUDIT_SOURCES, PgContentStore, migrator};
+use crate::StoreError;
+use bastioncms_domain::{PageId, PrincipalId, ResourceRef, SiteId};
+use bastioncms_keep_read::{LocalPool, PageReader, begin_for_site};
+use bastioncms_portcullis::{
+    DeploymentBase, PageInput, PageSchema, PageSchemaSpec, SchemaVersion, TextLimits, Untrusted,
+    validate_page,
+};
+use bastioncms_warden::{EditContent, Grant, PolicyEngine, PolicyVersion, Scope};
+use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
+use sqlx::{Connection, PgConnection};
+use tokio::sync::OnceCell;
+
+struct Setup {
+    password: String,
+    admin: PgConnectOptions,
+    backend: PgConnectOptions,
+    delivery: PgConnectOptions,
+}
+
+static SETUP: OnceCell<Setup> = OnceCell::const_new();
+static NEXT_SITE: AtomicU64 = AtomicU64::new(1);
+static ROLE_CHANGES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+const EDITOR: PrincipalId = PrincipalId::new(1);
+const STRANGER: PrincipalId = PrincipalId::new(2);
+const NEWS: PageId = PageId::new(2);
+const EVENTS: PageId = PageId::new(3);
+
+fn random_hex(bytes: usize) -> String {
+    let mut buffer = vec![0u8; bytes];
+    let mut file = std::fs::File::open("/dev/urandom").unwrap();
+    std::io::Read::read_exact(&mut file, &mut buffer).unwrap();
+    buffer.iter().fold(String::new(), |mut hex, b| {
+        let _ = write!(hex, "{b:02x}");
+        hex
+    })
+}
+
+async fn setup() -> &'static Setup {
+    SETUP
+        .get_or_init(|| async {
+            let url = std::env::var("DATABASE_URL")
+                .expect("DATABASE_URL missing; start the test database with scripts/test-db.sh");
+            let server = PgConnectOptions::from_str(&url).unwrap();
+            let mut conn = PgConnection::connect_with(&server).await.unwrap();
+            let database = format!("bastion_it_{}", random_hex(6));
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            let admin = server.clone().database(&database);
+            let pool = PgPoolOptions::new()
+                .max_connections(1)
+                .connect_with(admin.clone())
+                .await
+                .unwrap();
+            // A previous run against the same container left the roles with the login right,
+            // which the migration refuses (as it would for roles of another installation).
+            sqlx::raw_sql(
+                "ALTER ROLE bastion_backend NOLOGIN; ALTER ROLE bastion_delivery NOLOGIN",
+            )
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            migrator().run(&pool).await.unwrap();
+            let password = random_hex(16);
+            for role in ["bastion_backend", "bastion_delivery"] {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                    "ALTER ROLE {role} LOGIN PASSWORD '{password}'"
+                )))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            }
+            let as_role = |role: &str| admin.clone().username(role).password(&password);
+            Setup {
+                password: password.clone(),
+                backend: as_role("bastion_backend"),
+                delivery: as_role("bastion_delivery"),
+                admin,
+            }
+        })
+        .await
+}
+
+async fn local(options: &PgConnectOptions, connections: u32) -> LocalPool {
+    LocalPool::connect(options.clone(), connections)
+        .await
+        .unwrap()
+}
+
+async fn pool(options: &PgConnectOptions, connections: u32) -> PgPool {
+    local(options, connections).await.pool().clone()
+}
+
+/// A fresh site `root ── news, events` (inserted as superuser, which bypasses RLS).
+async fn new_site() -> SiteId {
+    let setup = setup().await;
+    let site = SiteId::new(NEXT_SITE.fetch_add(1, Ordering::Relaxed));
+    let admin = pool(&setup.admin, 1).await;
+    let id = i64::try_from(site.get()).unwrap();
+    sqlx::query!(
+        "INSERT INTO bastion.sites (site_id, root_page) VALUES ($1, 1)",
+        id
+    )
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query!(
+        "INSERT INTO bastion.pages (site_id, page_id, parent_id)
+         VALUES ($1, 1, NULL), ($1, 2, 1), ($1, 3, 1)",
+        id
+    )
+    .execute(&admin)
+    .await
+    .unwrap();
+    site
+}
+
+fn schema() -> PageSchema {
+    PageSchema::new(
+        &DeploymentBase::new(TextLimits::hard_maximum(), 2048, 64),
+        SchemaVersion::new(1),
+        PageSchemaSpec {
+            title: TextLimits::default(),
+            teaser: TextLimits::default(),
+            max_slug_len: 64,
+            max_link_bytes: 2048,
+            layouts: vec!["standard".to_owned()],
+        },
+    )
+}
+
+fn input(title: &str, slug: &str, link: Option<&str>) -> PageInput {
+    PageInput {
+        title: title.to_owned(),
+        slug: slug.to_owned(),
+        teaser: None,
+        link: link.map(str::to_owned),
+        layout: "standard".to_owned(),
+    }
+}
+
+/// The editor may edit the whole site.
+async fn store(site: SiteId) -> PgContentStore {
+    let setup = setup().await;
+    PgContentStore::new(
+        local(&setup.backend, 2).await,
+        PolicyEngine::new(
+            PolicyVersion::new(1),
+            vec![Grant::new::<EditContent>(EDITOR, Scope::Site(site))],
+        ),
+        schema(),
+    )
+}
+
+async fn save(
+    store: &PgContentStore,
+    site: SiteId,
+    principal: PrincipalId,
+    page: PageId,
+    input: PageInput,
+    expected: Option<u64>,
+    sources: &[AuditSource],
+) -> Result<u64, StoreError> {
+    let schema = schema();
+    store
+        .transaction(site, async |tx| {
+            let auth = tx
+                .authorize::<EditContent>(principal, ResourceRef::Page(site, page))
+                .map_err(|_| StoreError::NotPermitted)?;
+            let record = validate_page(Untrusted::new(input), &schema, tx.tree())
+                .map_err(|_| StoreError::StaleSchema)?;
+            let expected = expected.map(crate::Revision);
+            tx.save_page_attributed(&auth, record, expected, sources)
+                .await
+                .map(crate::Revision::get)
+        })
+        .await
+}
+
+async fn audit_count(site: SiteId) -> i64 {
+    let setup = setup().await;
+    let admin = pool(&setup.admin, 1).await;
+    sqlx::query_scalar!(
+        r#"SELECT count(*) AS "count!" FROM bastion.audit WHERE site_id = $1"#,
+        i64::try_from(site.get()).unwrap()
+    )
+    .fetch_one(&admin)
+    .await
+    .unwrap()
+}
+
+// --- the store -------------------------------------------------------------------------
+
+#[tokio::test]
+async fn saved_page_is_delivered_and_audited_in_one_transaction() {
+    let site = new_site().await;
+    let store = store(site).await;
+    let source = AuditSource::new("harmless", "teaser").unwrap();
+    let revision = save(
+        &store,
+        site,
+        EDITOR,
+        NEWS,
+        input("Nachrichten", "nachrichten", Some("page:3")),
+        None,
+        &[source],
+    )
+    .await
+    .unwrap();
+
+    let reader = PageReader::new(local(&setup().await.delivery, 1).await);
+    let page = reader.page(site, NEWS).await.unwrap().unwrap();
+    assert_eq!(page.title, "Nachrichten");
+    assert_eq!(page.slug, "nachrichten");
+    assert_eq!(page.link.as_deref(), Some("page:3"));
+    assert_eq!(page.revision, revision);
+    // never saved, unknown, or of another site: nothing
+    assert_eq!(reader.page(site, EVENTS).await.unwrap(), None);
+    assert_eq!(reader.page(site, PageId::new(99)).await.unwrap(), None);
+    assert_eq!(reader.page(SiteId::new(u64::MAX), NEWS).await.ok(), None);
+
+    let admin = pool(&setup().await.admin, 1).await;
+    let audit = sqlx::query!(
+        r#"SELECT principal, action, permission, page_id, revision, sources
+           FROM bastion.audit WHERE site_id = $1"#,
+        i64::try_from(site.get()).unwrap()
+    )
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    assert_eq!(audit.principal, 1);
+    assert_eq!(audit.action, "save_page");
+    assert_eq!(audit.permission, "content.edit");
+    assert_eq!(audit.page_id, Some(2));
+    assert_eq!(u64::try_from(audit.revision).unwrap(), revision);
+    assert_eq!(audit.sources, vec!["harmless:teaser".to_owned()]);
+
+    // revision numbers increase
+    let next = save(
+        &store,
+        site,
+        EDITOR,
+        NEWS,
+        input("Neu", "neu", None),
+        Some(revision),
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(next > revision);
+}
+
+#[tokio::test]
+async fn without_permission_nothing_is_saved() {
+    let site = new_site().await;
+    let store = store(site).await;
+    assert_eq!(
+        save(
+            &store,
+            site,
+            STRANGER,
+            NEWS,
+            input("X", "x", None),
+            None,
+            &[]
+        )
+        .await,
+        Err(StoreError::NotPermitted)
+    );
+    assert_eq!(audit_count(site).await, 0);
+}
+
+#[tokio::test]
+async fn duplicate_slug_among_siblings_rolls_back() {
+    let site = new_site().await;
+    let store = store(site).await;
+    save(
+        &store,
+        site,
+        EDITOR,
+        NEWS,
+        input("A", "gleich", None),
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        save(
+            &store,
+            site,
+            EDITOR,
+            EVENTS,
+            input("B", "gleich", None),
+            None,
+            &[]
+        )
+        .await,
+        Err(StoreError::SlugTaken)
+    );
+    assert_eq!(
+        audit_count(site).await,
+        1,
+        "the refused save left no audit entry"
+    );
+    let reader = PageReader::new(local(&setup().await.delivery, 1).await);
+    assert_eq!(reader.page(site, EVENTS).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn transaction_is_bound_to_its_site() {
+    let site = new_site().await;
+    let other = new_site().await;
+    let store = store(site).await;
+    // a token for a page of another site is not issued in this site's transaction
+    let refused = store
+        .transaction(site, async |tx| {
+            Ok(tx
+                .authorize::<EditContent>(EDITOR, ResourceRef::Page(other, NEWS))
+                .is_err())
+        })
+        .await
+        .unwrap();
+    assert!(refused);
+    // a link into a page that is not part of the site is refused
+    assert_eq!(
+        save(
+            &store,
+            site,
+            EDITOR,
+            NEWS,
+            input("A", "a", Some("page:99")),
+            None,
+            &[]
+        )
+        .await,
+        Err(StoreError::StaleSchema),
+        "the firewall refuses it against the transaction's tree"
+    );
+    // an unknown site cannot be opened
+    assert_eq!(
+        store
+            .transaction(SiteId::new(999_999), async |_| Ok(()))
+            .await,
+        Err(StoreError::UnknownSite)
+    );
+}
+
+#[tokio::test]
+async fn an_error_in_the_transaction_rolls_back_everything() {
+    let site = new_site().await;
+    let store = store(site).await;
+    let schema = schema();
+    let result: Result<(), StoreError> = store
+        .transaction(site, async |tx| {
+            let auth = tx
+                .authorize::<EditContent>(EDITOR, ResourceRef::Page(site, NEWS))
+                .map_err(|_| StoreError::NotPermitted)?;
+            let record =
+                validate_page(Untrusted::new(input("A", "a", None)), &schema, tx.tree()).unwrap();
+            tx.save_page(&auth, record, None).await?;
+            Err(StoreError::NotPermitted)
+        })
+        .await;
+    assert_eq!(result, Err(StoreError::NotPermitted));
+    assert_eq!(audit_count(site).await, 0);
+    let reader = PageReader::new(local(&setup().await.delivery, 1).await);
+    assert_eq!(reader.page(site, NEWS).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn too_many_audit_sources_are_refused() {
+    let site = new_site().await;
+    let store = store(site).await;
+    let sources: Vec<AuditSource> = (0..=MAX_AUDIT_SOURCES)
+        .map(|i| AuditSource::new(&format!("e{i}"), "teaser").unwrap())
+        .collect();
+    assert_eq!(
+        save(
+            &store,
+            site,
+            EDITOR,
+            NEWS,
+            input("A", "a", None),
+            None,
+            &sources
+        )
+        .await,
+        Err(StoreError::TooManySources)
+    );
+}
+
+// --- roles and row-level security (acceptance of P0-11) ----------------------------------
+
+#[tokio::test]
+async fn delivery_role_cannot_write() {
+    let site = new_site().await;
+    let delivery = pool(&setup().await.delivery, 1).await;
+    let id = i64::try_from(site.get()).unwrap();
+    let mut tx = begin_for_site(&delivery, site).await.unwrap();
+    let update = sqlx::query!(
+        "UPDATE bastion.pages SET title = 'x', slug = 'x', layout = 'x', revision = 1
+         WHERE site_id = $1",
+        id
+    )
+    .execute(&mut *tx)
+    .await;
+    assert!(update.is_err(), "delivery must not update pages");
+    drop(tx);
+
+    let mut tx = begin_for_site(&delivery, site).await.unwrap();
+    let insert = sqlx::query!(
+        "INSERT INTO bastion.audit (site_id, principal, action, permission, revision)
+         VALUES ($1, 1, 'x', 'x', 1)",
+        id
+    )
+    .execute(&mut *tx)
+    .await;
+    assert!(insert.is_err(), "delivery must not write the audit");
+    drop(tx);
+
+    let mut tx = begin_for_site(&delivery, site).await.unwrap();
+    let read_audit = sqlx::query!("SELECT id FROM bastion.audit")
+        .fetch_all(&mut *tx)
+        .await;
+    assert!(read_audit.is_err(), "delivery must not read the audit");
+}
+
+#[tokio::test]
+async fn row_level_security_hides_other_sites_even_for_a_wrong_query() {
+    let site = new_site().await;
+    let other = new_site().await;
+    let backend = pool(&setup().await.backend, 1).await;
+    let other_id = i64::try_from(other.get()).unwrap();
+    let mut tx = begin_for_site(&backend, site).await.unwrap();
+
+    // a query that forgets the site filter sees only its own site
+    let sites = sqlx::query_scalar!(r#"SELECT DISTINCT site_id AS "site_id!" FROM bastion.pages"#)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(sites, vec![i64::try_from(site.get()).unwrap()]);
+    // a query that asks for the other site explicitly gets nothing
+    let rows = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "count!" FROM bastion.pages WHERE site_id = $1"#,
+        other_id
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(rows, 0);
+    // and cannot change it
+    let updated = sqlx::query!(
+        "UPDATE bastion.pages SET title = 'x', slug = 'x', layout = 'x', revision = 1
+         WHERE site_id = $1",
+        other_id
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(updated.rows_affected(), 0);
+    // nor insert into it
+    let inserted = sqlx::query!(
+        "INSERT INTO bastion.audit (site_id, principal, action, permission, revision)
+         VALUES ($1, 1, 'x', 'x', 1)",
+        other_id
+    )
+    .execute(&mut *tx)
+    .await;
+    assert!(inserted.is_err(), "WITH CHECK refuses rows of another site");
+}
+
+#[tokio::test]
+async fn audit_cannot_be_changed_or_deleted() {
+    let site = new_site().await;
+    let store = store(site).await;
+    save(&store, site, EDITOR, NEWS, input("A", "a", None), None, &[])
+        .await
+        .unwrap();
+    let backend = pool(&setup().await.backend, 1).await;
+
+    let mut tx = begin_for_site(&backend, site).await.unwrap();
+    let update = sqlx::query!("UPDATE bastion.audit SET action = 'forged'")
+        .execute(&mut *tx)
+        .await;
+    assert!(update.is_err(), "backend must not update the audit");
+    drop(tx);
+    let mut tx = begin_for_site(&backend, site).await.unwrap();
+    let delete = sqlx::query!("DELETE FROM bastion.audit")
+        .execute(&mut *tx)
+        .await;
+    assert!(delete.is_err(), "backend must not delete from the audit");
+    drop(tx);
+
+    // even the owner is stopped by the trigger, with and without site context
+    let admin = pool(&setup().await.admin, 1).await;
+    let mut tx = admin.begin().await.unwrap();
+    sqlx::query!("SET LOCAL ROLE bastion_migrate")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let owner_update = sqlx::query!("UPDATE bastion.audit SET action = 'forged'")
+        .execute(&mut *tx)
+        .await;
+    assert!(
+        owner_update.is_err(),
+        "the trigger refuses updates by the owner"
+    );
+    drop(tx);
+    let mut tx = begin_for_site(&admin, site).await.unwrap();
+    sqlx::query!("SET LOCAL ROLE bastion_migrate")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let owner_delete = sqlx::query!("DELETE FROM bastion.audit")
+        .execute(&mut *tx)
+        .await;
+    assert!(
+        owner_delete.is_err(),
+        "the trigger refuses deletes by the owner"
+    );
+    drop(tx);
+    let mut tx = admin.begin().await.unwrap();
+    let truncate = sqlx::query!("TRUNCATE bastion.audit")
+        .execute(&mut *tx)
+        .await;
+    assert!(truncate.is_err(), "the trigger refuses TRUNCATE");
+    drop(tx);
+    assert_eq!(audit_count(site).await, 1);
+}
+
+#[tokio::test]
+async fn without_site_context_nothing_is_visible() {
+    let site = new_site().await;
+    let store = store(site).await;
+    save(&store, site, EDITOR, NEWS, input("A", "a", None), None, &[])
+        .await
+        .unwrap();
+    for options in [&setup().await.backend, &setup().await.delivery] {
+        let role = pool(options, 1).await;
+        let pages = sqlx::query_scalar!(r#"SELECT count(*) AS "count!" FROM bastion.pages"#)
+            .fetch_one(&role)
+            .await
+            .unwrap();
+        let sites = sqlx::query_scalar!(r#"SELECT count(*) AS "count!" FROM bastion.sites"#)
+            .fetch_one(&role)
+            .await
+            .unwrap();
+        assert_eq!((pages, sites), (0, 0));
+    }
+}
+
+#[tokio::test]
+async fn site_context_ends_with_its_transaction() {
+    let site = new_site().await;
+    // one connection, so the second transaction runs on the same session
+    let backend = pool(&setup().await.backend, 1).await;
+    let mut tx = begin_for_site(&backend, site).await.unwrap();
+    let inside = sqlx::query_scalar!(r#"SELECT count(*) AS "count!" FROM bastion.pages"#)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(inside, 3);
+    tx.commit().await.unwrap();
+
+    let mut next = backend.begin().await.unwrap();
+    let setting = sqlx::query_scalar!(
+        r#"SELECT coalesce(current_setting('bastion.site', true), '') AS "setting!""#
+    )
+    .fetch_one(&mut *next)
+    .await
+    .unwrap();
+    assert_eq!(setting, "");
+    let after = sqlx::query_scalar!(r#"SELECT count(*) AS "count!" FROM bastion.pages"#)
+        .fetch_one(&mut *next)
+        .await
+        .unwrap();
+    assert_eq!(after, 0);
+}
+
+#[tokio::test]
+async fn application_roles_own_nothing_and_cannot_bypass_rls() {
+    let admin = pool(&setup().await.admin, 1).await;
+    let roles = sqlx::query!(
+        r#"SELECT rolname AS "name!", rolsuper AS "superuser!", rolbypassrls AS "bypass!",
+                  rolcreaterole AS "createrole!", rolcreatedb AS "createdb!"
+           FROM pg_roles WHERE rolname LIKE 'bastion\_%'"#
+    )
+    .fetch_all(&admin)
+    .await
+    .unwrap();
+    assert_eq!(roles.len(), 3);
+    for role in &roles {
+        assert!(
+            !(role.superuser || role.bypass || role.createrole || role.createdb),
+            "{}",
+            role.name
+        );
+    }
+    let owned = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "count!" FROM pg_tables
+           WHERE schemaname = 'bastion' AND tableowner <> 'bastion_migrate'"#
+    )
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    assert_eq!(owned, 0);
+    let forced = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "count!" FROM pg_class c
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+           WHERE n.nspname = 'bastion' AND c.relkind = 'r'
+             AND NOT (c.relrowsecurity AND c.relforcerowsecurity)"#
+    )
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    assert_eq!(forced, 0, "every table has forced row-level security");
+}
+
+#[tokio::test]
+async fn an_inconsistent_stored_tree_is_refused() {
+    // a cycle below the root (2 -> 3 -> 2) satisfies the foreign keys but is no tree
+    let site = new_site().await;
+    let admin = pool(&setup().await.admin, 1).await;
+    let id = i64::try_from(site.get()).unwrap();
+    sqlx::query!(
+        "INSERT INTO bastion.pages (site_id, page_id, parent_id) VALUES ($1, 4, 1), ($1, 5, 4)",
+        id
+    )
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query!(
+        "UPDATE bastion.pages SET parent_id = 5 WHERE site_id = $1 AND page_id = 4",
+        id
+    )
+    .execute(&admin)
+    .await
+    .unwrap();
+    let store = store(site).await;
+    assert_eq!(
+        store.transaction(site, async |_| Ok(())).await,
+        Err(StoreError::TreeRefused)
+    );
+}
+
+#[tokio::test]
+async fn transaction_shows_its_site_tree_and_policy() {
+    let site = new_site().await;
+    let store = store(site).await;
+    let (debug, root, version, pages) = store
+        .transaction(site, async |tx| {
+            Ok((
+                format!("{tx:?}"),
+                tx.tree().root(),
+                tx.policy().version(),
+                tx.tree().contains(NEWS) && tx.tree().contains(EVENTS),
+            ))
+        })
+        .await
+        .unwrap();
+    assert!(debug.contains("PgTransaction"));
+    assert!(!debug.contains("password"));
+    assert_eq!(root, PageId::new(1));
+    assert_eq!(version, PolicyVersion::new(1));
+    assert!(pages);
+    let debug = format!("{store:?}");
+    assert!(debug.contains("PgContentStore"));
+    assert!(
+        !debug.contains(&setup().await.password),
+        "no password in debug output"
+    );
+}
+
+#[tokio::test]
+async fn reader_refuses_identifiers_beyond_the_database_range() {
+    let reader = PageReader::new(local(&setup().await.delivery, 1).await);
+    assert_eq!(
+        reader.page(SiteId::new(1), PageId::new(u64::MAX)).await,
+        Err(bastioncms_keep_read::ReadError::OutOfRange)
+    );
+    let store = store(SiteId::new(1)).await;
+    assert_eq!(
+        store
+            .transaction(SiteId::new(u64::MAX), async |_| Ok(()))
+            .await,
+        Err(StoreError::UnknownSite)
+    );
+}
+
+// --- review P0-11 ----------------------------------------------------------------------------
+
+/// Saves inside a transaction and swallows the error of a second save.
+#[tokio::test]
+async fn a_swallowed_write_error_still_rolls_back() {
+    // Review P0-11, M1: PostgreSQL turns COMMIT of a failed transaction into ROLLBACK without
+    // an error; the store must not report success.
+    let site = new_site().await;
+    let store = store(site).await;
+    save(
+        &store,
+        site,
+        EDITOR,
+        EVENTS,
+        input("A", "gleich", None),
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    let schema = schema();
+    let result = store
+        .transaction(site, async |tx| {
+            let news = tx
+                .authorize::<EditContent>(EDITOR, ResourceRef::Page(site, NEWS))
+                .map_err(|_| StoreError::NotPermitted)?;
+            let record =
+                validate_page(Untrusted::new(input("B", "frei", None)), &schema, tx.tree())
+                    .unwrap();
+            let saved = tx.save_page(&news, record, None).await?;
+            let clash = validate_page(
+                Untrusted::new(input("C", "gleich", None)),
+                &schema,
+                tx.tree(),
+            )
+            .unwrap();
+            // NEWS again, now with the slug of EVENTS; the error is swallowed
+            let again = tx
+                .authorize::<EditContent>(EDITOR, ResourceRef::Page(site, NEWS))
+                .map_err(|_| StoreError::NotPermitted)?;
+            let _ignored = tx.save_page(&again, clash, Some(saved)).await;
+            Ok(saved)
+        })
+        .await;
+    assert_eq!(result, Err(StoreError::Database));
+    let reader = PageReader::new(local(&setup().await.delivery, 1).await);
+    assert_eq!(reader.page(site, NEWS).await.unwrap(), None);
+    assert_eq!(audit_count(site).await, 1);
+}
+
+#[tokio::test]
+async fn conversion_errors_happen_before_any_write() {
+    // Review P0-11, M1: a principal beyond the database range fails before the page changes
+    let site = new_site().await;
+    let huge = PrincipalId::new(u64::MAX);
+    let store = PgContentStore::new(
+        local(&setup().await.backend, 1).await,
+        PolicyEngine::new(
+            PolicyVersion::new(1),
+            vec![Grant::new::<EditContent>(huge, Scope::Site(site))],
+        ),
+        schema(),
+    );
+    let schema = schema();
+    let result = store
+        .transaction(site, async |tx| {
+            let auth = tx
+                .authorize::<EditContent>(huge, ResourceRef::Page(site, NEWS))
+                .map_err(|_| StoreError::NotPermitted)?;
+            let record =
+                validate_page(Untrusted::new(input("A", "a", None)), &schema, tx.tree()).unwrap();
+            Ok(tx.save_page(&auth, record, None).await)
+        })
+        .await;
+    assert_eq!(result, Ok(Err(StoreError::UnknownPage)));
+    let reader = PageReader::new(local(&setup().await.delivery, 1).await);
+    assert_eq!(reader.page(site, NEWS).await.unwrap(), None);
+    assert_eq!(audit_count(site).await, 0);
+}
+
+#[tokio::test]
+async fn concurrent_saves_conflict_instead_of_overwriting() {
+    // Review P0-11, M2: optimistic locking with the revision the editor started from
+    let site = new_site().await;
+    let store = store(site).await;
+    let first = save(&store, site, EDITOR, NEWS, input("A", "a", None), None, &[])
+        .await
+        .unwrap();
+    // a second editor who also started from "never saved"
+    assert_eq!(
+        save(&store, site, EDITOR, NEWS, input("B", "b", None), None, &[]).await,
+        Err(StoreError::Conflict)
+    );
+    // and one who started from an older revision
+    let second = save(
+        &store,
+        site,
+        EDITOR,
+        NEWS,
+        input("C", "c", None),
+        Some(first),
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        save(
+            &store,
+            site,
+            EDITOR,
+            NEWS,
+            input("D", "d", None),
+            Some(first),
+            &[]
+        )
+        .await,
+        Err(StoreError::Conflict)
+    );
+    let reader = PageReader::new(local(&setup().await.delivery, 1).await);
+    let page = reader.page(site, NEWS).await.unwrap().unwrap();
+    assert_eq!((page.title.as_str(), page.revision), ("C", second));
+    assert_eq!(audit_count(site).await, 2);
+}
+
+#[tokio::test]
+async fn record_claims_are_checked_against_the_store() {
+    // Review P0-11, L4: records validated against another tree or schema
+    let site = new_site().await;
+    let other = new_site().await;
+    let store = store(site).await;
+    let mut wider = bastioncms_domain::PageTree::new(site, PageId::new(1));
+    for page in [NEWS, EVENTS, PageId::new(99)] {
+        wider.insert(page, PageId::new(1)).unwrap();
+    }
+    let foreign = bastioncms_domain::PageTree::new(other, PageId::new(1));
+    let other_schema = PageSchema::new(
+        &DeploymentBase::new(TextLimits::hard_maximum(), 2048, 64),
+        SchemaVersion::new(2),
+        PageSchemaSpec {
+            title: TextLimits::default(),
+            teaser: TextLimits::default(),
+            max_slug_len: 64,
+            max_link_bytes: 2048,
+            layouts: vec!["standard".to_owned()],
+        },
+    );
+    let schema = schema();
+    let cases = [
+        (
+            input("A", "a", Some("page:99")),
+            &wider,
+            &schema,
+            StoreError::UnknownLinkTarget,
+        ),
+        (
+            input("A", "a", None),
+            &foreign,
+            &schema,
+            StoreError::SiteMismatch,
+        ),
+        (
+            input("A", "a", None),
+            &wider,
+            &other_schema,
+            StoreError::StaleSchema,
+        ),
+    ];
+    for (raw, tree, record_schema, expected) in cases {
+        let record = validate_page(Untrusted::new(raw), record_schema, tree).unwrap();
+        let result = store
+            .transaction(site, async |tx| {
+                let auth = tx
+                    .authorize::<EditContent>(EDITOR, ResourceRef::Page(site, NEWS))
+                    .map_err(|_| StoreError::NotPermitted)?;
+                tx.save_page(&auth, record, None).await
+            })
+            .await;
+        assert_eq!(result, Err(expected));
+    }
+    assert_eq!(audit_count(site).await, 0);
+}
+
+#[tokio::test]
+async fn backend_cannot_change_the_tree_or_identities() {
+    // Review P0-11, L3 and L4: column grants, no INSERT on pages, tree version only grows
+    let site = new_site().await;
+    let backend = pool(&setup().await.backend, 1).await;
+    let id = i64::try_from(site.get()).unwrap();
+
+    let mut tx = begin_for_site(&backend, site).await.unwrap();
+    let insert = sqlx::query!(
+        "INSERT INTO bastion.pages (site_id, page_id, parent_id) VALUES ($1, 50, 1)",
+        id
+    )
+    .execute(&mut *tx)
+    .await;
+    assert!(insert.is_err(), "backend must not create pages");
+    drop(tx);
+    for column in ["parent_id", "site_id", "page_id"] {
+        let mut tx = begin_for_site(&backend, site).await.unwrap();
+        let result = match column {
+            "parent_id" => {
+                sqlx::query!(
+                    "UPDATE bastion.pages SET parent_id = 3 WHERE site_id = $1 AND page_id = 2",
+                    id
+                )
+                .execute(&mut *tx)
+                .await
+            }
+            "site_id" => {
+                sqlx::query!(
+                    "UPDATE bastion.pages SET site_id = site_id WHERE site_id = $1",
+                    id
+                )
+                .execute(&mut *tx)
+                .await
+            }
+            _ => {
+                sqlx::query!(
+                    "UPDATE bastion.pages SET page_id = page_id WHERE site_id = $1",
+                    id
+                )
+                .execute(&mut *tx)
+                .await
+            }
+        };
+        assert!(result.is_err(), "backend must not update {column}");
+    }
+    let mut tx = begin_for_site(&backend, site).await.unwrap();
+    let shrink = sqlx::query!(
+        "UPDATE bastion.sites SET tree_version = tree_version WHERE site_id = $1",
+        id
+    )
+    .execute(&mut *tx)
+    .await;
+    assert!(shrink.is_err(), "the tree version must grow");
+    drop(tx);
+    let mut tx = begin_for_site(&backend, site).await.unwrap();
+    let grow = sqlx::query!(
+        "UPDATE bastion.sites SET tree_version = tree_version + 1 WHERE site_id = $1",
+        id
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(grow.rows_affected(), 1);
+}
+
+#[tokio::test]
+async fn delivery_cannot_change_pages_or_take_revisions() {
+    let site = new_site().await;
+    let delivery = pool(&setup().await.delivery, 1).await;
+    let id = i64::try_from(site.get()).unwrap();
+    let mut tx = begin_for_site(&delivery, site).await.unwrap();
+    let insert = sqlx::query!(
+        "INSERT INTO bastion.pages (site_id, page_id, parent_id) VALUES ($1, 50, 1)",
+        id
+    )
+    .execute(&mut *tx)
+    .await;
+    assert!(insert.is_err());
+    drop(tx);
+    let mut tx = begin_for_site(&delivery, site).await.unwrap();
+    let delete = sqlx::query!("DELETE FROM bastion.pages WHERE site_id = $1", id)
+        .execute(&mut *tx)
+        .await;
+    assert!(delete.is_err());
+    drop(tx);
+    let mut tx = begin_for_site(&delivery, site).await.unwrap();
+    let revision = sqlx::query_scalar!(r#"SELECT nextval('bastion.revisions') AS "r!""#)
+        .fetch_one(&mut *tx)
+        .await;
+    assert!(revision.is_err());
+}
+
+#[tokio::test]
+async fn invalid_site_contexts_show_nothing() {
+    // a site with rows that must stay hidden
+    let _site = new_site().await;
+    let backend = pool(&setup().await.backend, 1).await;
+    for value in ["", "-1", "abc", "99999999999999999999", "1 OR true"] {
+        let mut tx = backend.begin().await.unwrap();
+        sqlx::query!("SELECT set_config('bastion.site', $1, true)", value)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        let rows = sqlx::query_scalar!(r#"SELECT count(*) AS "count!" FROM bastion.pages"#)
+            .fetch_one(&mut *tx)
+            .await;
+        // either no rows or an error, never rows
+        assert!(matches!(rows, Ok(0) | Err(_)), "{value:?}: {rows:?}");
+    }
+}
+
+#[tokio::test]
+async fn site_context_ends_with_a_rollback() {
+    let site = new_site().await;
+    let backend = pool(&setup().await.backend, 1).await;
+    let mut tx = begin_for_site(&backend, site).await.unwrap();
+    let inside = sqlx::query_scalar!(r#"SELECT count(*) AS "count!" FROM bastion.pages"#)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(inside, 3);
+    tx.rollback().await.unwrap();
+    let after = sqlx::query_scalar!(r#"SELECT count(*) AS "count!" FROM bastion.pages"#)
+        .fetch_one(&backend)
+        .await
+        .unwrap();
+    assert_eq!(after, 0);
+}
+
+#[tokio::test]
+async fn only_local_pools_without_preset_context_are_accepted() {
+    // Review P0-11, L1 and L2
+    let setup = setup().await;
+    let remote = setup.backend.clone().host("10.0.0.5");
+    assert_eq!(
+        LocalPool::connect(remote, 1).await.err(),
+        Some(bastioncms_keep_read::ConfigError::RemoteHost)
+    );
+    let preset = setup.backend.clone().options([("bastion.site", "1")]);
+    assert_eq!(
+        LocalPool::connect(preset, 1).await.err(),
+        Some(bastioncms_keep_read::ConfigError::Connect)
+    );
+}
+
+/// Runs the migrations on a fresh database after `prepare` and returns the error message, if
+/// any. A failed migration rolls back completely, including its role changes.
+async fn migrate_fresh_after(prepare: &str, cleanup: &str) -> Option<String> {
+    // Role changes are cluster-wide; these tests must not see each other's preparations.
+    let _serial = ROLE_CHANGES.lock().await;
+    let setup = setup().await;
+    let admin = pool(&setup.admin, 1).await;
+    let database = format!("bastion_it_{}", random_hex(6));
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(prepare.to_owned()))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let fresh = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(setup.admin.clone().database(&database))
+        .await
+        .unwrap();
+    let result = migrator().run(&fresh).await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(cleanup.to_owned()))
+        .execute(&admin)
+        .await
+        .unwrap();
+    result.err().map(|error| error.to_string())
+}
+
+#[tokio::test]
+async fn migration_refuses_roles_with_dangerous_memberships() {
+    // Review P0-11, M3/N1. Each case uses its own role, so parallel tests are not affected.
+    // The membership checks run before the login check, so the message names the case.
+    let role = format!("bastion_it_role_{}", random_hex(4));
+    let error = migrate_fresh_after(
+        &format!("CREATE ROLE {role}; GRANT {role} TO bastion_delivery WITH INHERIT FALSE"),
+        &format!("REVOKE {role} FROM bastion_delivery; DROP ROLE {role}"),
+    )
+    .await
+    .unwrap();
+    assert!(error.contains("members of other roles"), "{error}");
+    let error = migrate_fresh_after(
+        &format!("CREATE ROLE {role} LOGIN BYPASSRLS; GRANT bastion_backend TO {role}"),
+        &format!("REVOKE bastion_backend FROM {role}; DROP ROLE {role}"),
+    )
+    .await
+    .unwrap();
+    assert!(error.contains("bypass row-level security"), "{error}");
+}
+
+#[tokio::test]
+async fn migration_refuses_roles_that_can_already_log_in() {
+    // Review P0-11, N2: after the setup migration this binary gave the roles the login right,
+    // as an operator would; a migration of a further database must not take them over.
+    let error = migrate_fresh_after("SELECT 1", "SELECT 1").await.unwrap();
+    assert!(error.contains("login right"), "{error}");
+    // the failed migration changed nothing: the roles still work
+    let site = new_site().await;
+    let store = store(site).await;
+    save(&store, site, EDITOR, NEWS, input("A", "a", None), None, &[])
+        .await
+        .unwrap();
+}

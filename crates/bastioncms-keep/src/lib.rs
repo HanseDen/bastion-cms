@@ -127,6 +127,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+mod pg;
+
+pub use pg::{AuditSource, MAX_AUDIT_SOURCES, PgContentStore, PgTransaction, migrator};
+
 use bastioncms_domain::{PageId, PageTree, PrincipalId, ResourceRef, SiteId, TreeVersion};
 use bastioncms_portcullis::{LinkTarget, PageRecord, PageSchema, Validated};
 use bastioncms_warden::{
@@ -330,6 +334,12 @@ pub enum StoreError {
     MoveAlreadyRequested,
     /// Too many move requests are pending.
     TooManyRequests,
+    /// The page was saved by someone else since the revision the editor started from.
+    Conflict,
+    /// An audit entry would record more than [`MAX_AUDIT_SOURCES`] sources.
+    TooManySources,
+    /// The database refused or failed the operation (details in the log only).
+    Database,
 }
 
 impl core::fmt::Display for StoreError {
@@ -552,29 +562,11 @@ impl InMemoryContentStore {
         &self,
         auth: &Authorized<'_, P>,
     ) -> Result<(SiteId, PageId), StoreError> {
-        let ResourceRef::Page(site, page) = auth.resource() else {
+        let ResourceRef::Page(site, _) = auth.resource() else {
             return Err(StoreError::WrongResourceKind);
         };
-        if auth.policy_version() != self.policy.version() {
-            return Err(StoreError::StalePolicy);
-        }
         let tree = self.trees.get(&site).ok_or(StoreError::UnknownSite)?;
-        if auth.tree_version() != tree.version() {
-            return Err(StoreError::StaleTree);
-        }
-        if !tree.contains(page) {
-            return Err(StoreError::UnknownPage);
-        }
-        if let DecisionBasis::Subtree(chain) = auth.basis() {
-            let links_hold = chain.first() == Some(&page)
-                && chain.windows(2).all(
-                    |pair| matches!(pair, [child, parent] if tree.parent(*child) == Some(*parent)),
-                );
-            if !links_hold {
-                return Err(StoreError::BasisMismatch);
-            }
-        }
-        Ok((site, page))
+        verify_token(auth, &self.policy, tree)
     }
 
     /// Re-checks both tokens of a move. Returns site, page and new parent.
@@ -753,6 +745,66 @@ fn next_revision(counter: &mut u64) -> Result<Revision, StoreError> {
     Ok(Revision(next))
 }
 
+/// Re-checks a record's claims against the store: its site, its effective schema (compared
+/// for equality) and every internal link (must point into the site's tree).
+fn check_record(
+    record: &PageRecord,
+    schema: &PageSchema,
+    tree: &PageTree,
+) -> Result<(), StoreError> {
+    let site = tree.site();
+    if record.site() != site {
+        return Err(StoreError::SiteMismatch);
+    }
+    if record.schema() != schema {
+        return Err(StoreError::StaleSchema);
+    }
+    if let Some(link) = record.link()
+        && let LinkTarget::Internal {
+            site: link_site,
+            page: target,
+        } = link.target()
+        && (link_site != site || !tree.contains(target))
+    {
+        return Err(StoreError::UnknownLinkTarget);
+    }
+    Ok(())
+}
+
+/// Re-checks everything a token's decision rested on against the store's own policy and
+/// the authoritative tree of the token's site. Returns the token's site and page.
+fn verify_token<P: Permission>(
+    auth: &Authorized<'_, P>,
+    policy: &PolicyEngine,
+    tree: &PageTree,
+) -> Result<(SiteId, PageId), StoreError> {
+    let ResourceRef::Page(site, page) = auth.resource() else {
+        return Err(StoreError::WrongResourceKind);
+    };
+    if tree.site() != site {
+        return Err(StoreError::SiteMismatch);
+    }
+    if auth.policy_version() != policy.version() {
+        return Err(StoreError::StalePolicy);
+    }
+    if auth.tree_version() != tree.version() {
+        return Err(StoreError::StaleTree);
+    }
+    if !tree.contains(page) {
+        return Err(StoreError::UnknownPage);
+    }
+    if let DecisionBasis::Subtree(chain) = auth.basis() {
+        let links_hold = chain.first() == Some(&page)
+            && chain.windows(2).all(
+                |pair| matches!(pair, [child, parent] if tree.parent(*child) == Some(*parent)),
+            );
+        if !links_hold {
+            return Err(StoreError::BasisMismatch);
+        }
+    }
+    Ok((site, page))
+}
+
 /// A transaction of the in-memory store. Tokens carry the transaction's brand `'b`.
 #[derive(Debug)]
 pub struct Transaction<'b, 's> {
@@ -814,22 +866,8 @@ impl<'b> Transaction<'b, '_> {
     ) -> Result<Revision, StoreError> {
         let (site, page) = self.store.verify(auth)?;
         let record = record.into_inner();
-        if record.site() != site {
-            return Err(StoreError::SiteMismatch);
-        }
-        if record.schema() != &self.store.schema {
-            return Err(StoreError::StaleSchema);
-        }
         let tree = self.store.trees.get(&site).ok_or(StoreError::UnknownSite)?;
-        if let Some(link) = record.link()
-            && let LinkTarget::Internal {
-                site: link_site,
-                page: target,
-            } = link.target()
-            && (link_site != site || !tree.contains(target))
-        {
-            return Err(StoreError::UnknownLinkTarget);
-        }
+        check_record(&record, &self.store.schema, tree)?;
         let parent = tree.parent(page);
         if self
             .store
