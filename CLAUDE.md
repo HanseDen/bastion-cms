@@ -187,6 +187,29 @@ Konflikt mit einer Sicherheits-Invariante gewinnt die Invariante (ADR 0002).
 
 Abweichungen werden im Code mit einem kurzen Kommentar begründet.
 
+## Rust-Idiome
+
+Ebenfalls verbindlich; Clippy erzwingt einen Teil davon, der Rest gilt im Review.
+
+- **Ungültige Zustände nicht darstellbar machen:** Newtypes statt nackter Zahlen und Strings
+  (`PageId`, `SiteId`), Enums statt Bool-Flags, Typestate für Abläufe.
+- **Parse, don't validate:** Eingaben an der Grenze einmal in einen geprüften Typ umwandeln
+  (`Untrusted<T>` → `Validated<T>`); danach beweist der Typ die Prüfung, kein erneutes Prüfen.
+- **Ownership bewusst:** Parameter borgen (`&str`, `&[T]`, `impl AsRef<…>`), wo kein Besitz
+  nötig ist; `clone()` nur gezielt, nie um den Borrow-Checker zu beruhigen; kein
+  `Rc<RefCell<…>>`/`Arc<Mutex<…>>` als Ersatz für klare Besitzverhältnisse.
+- **Komposition statt Vererbung:** Daten in Structs, Verhalten in kleinen Traits; Generics
+  (`impl Trait`) vor `dyn Trait`, außer wo dynamische Auswahl gebraucht wird.
+- **Iteratoren statt Indexschleifen:** `iter()`, `map`, `filter`, `zip` statt `for i in 0..len`
+  (passt zum Lint `indexing_slicing`).
+- **RAII:** Ressourcen räumen sich über `Drop` selbst auf (Transaktion ohne Commit = Rollback);
+  kein manuelles „Aufräumen am Ende“, das ein früher Rücksprung überspringen kann.
+- **Rust API Guidelines:** Namen nach Konvention (`as_` billig/borgend, `to_` kopierend,
+  `into_` besitzübernehmend, `try_` fehlbar); passende Standard-Traits ableiten (`Debug`,
+  `Clone`, `PartialEq` …, aber `Debug` ohne Geheimnisse); `#[must_use]` für Ergebnisse, die
+  man nicht ignorieren darf; `#[non_exhaustive]` für öffentliche Enums, die wachsen können.
+- Fehler als Werte, minimale Sichtbarkeit und Clippy-Strenge gelten wie unter „Harte Regeln“.
+
 ## Definition of Done
 
 - [ ] `scripts/verify.sh` grün
@@ -195,7 +218,7 @@ Abweichungen werden im Code mit einem kurzen Kommentar begründet.
 - [ ] Negativtests für jede neue Fähigkeit vorhanden
 - [ ] Keine neuen Abhängigkeiten ohne Freigabe
 - [ ] Keine abgeschwächten Lints, keine ignorierten Tests
-- [ ] SOLID-Regeln aus „Code-Struktur“ eingehalten oder Abweichung begründet
+- [ ] SOLID-Regeln aus „Code-Struktur“ und „Rust-Idiome“ eingehalten oder Abweichung begründet
 - [ ] Öffentliche Items dokumentiert, inkl. Sicherheitsannahmen (`# Security`-Abschnitt)
 - [ ] Bei Vertrauensgrenzen: Review durch `security-reviewer` erledigt
 - [ ] Bei Änderungen im heißen Pfad (Delivery, Render, Cache, Casemate): Benchmark gegen die Ziele aus ADR 0002
