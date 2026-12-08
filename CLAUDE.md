@@ -158,7 +158,34 @@ laufen nur in der Sandbox; eigener `unsafe`-Code ist auch dort verboten (Edit-Ho
 4. `scripts/verify.sh` muss grün sein.
 5. Bei Vertrauensgrenzen: `security-reviewer` aufrufen.
 6. Kurzer Abschluss: was geändert wurde, welche Vertrauensgrenzen betroffen sind,
-   welche Entscheidungen offen sind (ggf. als ADR-Entwurf).
+   welche Entscheidungen offen sind (ggf. als ADR-Entwurf), und wo bewusst von den
+   SOLID-Regeln abgewichen wurde.
+
+## Code-Struktur (SOLID)
+
+Die SOLID-Prinzipien sind verbindlich, übersetzt auf Rust (Module, Traits, Crates). Bei einem
+Konflikt mit einer Sicherheits-Invariante gewinnt die Invariante (ADR 0002).
+
+- **S – eine Verantwortung je Modul und Funktion.** Kein Sammelmodul, das Konfiguration,
+  Parsing, Routing und Server-Lebenszyklus mischt. Richtwert: Ein Modul über ~400 Zeilen
+  Nicht-Test-Code oder eine Funktion, die mehrere Abstraktionsebenen mischt, wird aufgeteilt.
+  Clippy-Lints wie `too_many_lines` werden durch Zerlegen nach Verantwortung behoben, nicht durch
+  mechanisches Abschneiden.
+- **O – erweitern durch neue Typen, nicht durch Ändern bestehender Prüflogik** (z. B. neue
+  `Permission`-Typen). **Ausnahme:** Allowlists (HTML-Elemente, Attribute, Capabilities, Felder)
+  bleiben bewusst geschlossen und nur im Code erweiterbar (I5, I9).
+- **L – jede Implementierung erfüllt denselben Vertrag.** Gibt es mehrere Implementierungen
+  eines Vertrags (Trait oder parallele Typen, z. B. `InMemoryContentStore` und
+  `PgContentStore`), prüft ein gemeinsamer Vertragstest alle gleich.
+- **I – kleine, zweckgebundene Schnittstellen.** Ein Aufrufer bekommt nur, was er braucht
+  (z. B. `ContentReader` statt Store, `keep-read` statt `keep`). Das ist zugleich
+  Angriffsflächen-Reduktion.
+- **D – Fachlogik und Handler hängen von Abstraktionen ab, wo das Testbarkeit oder Austausch
+  bringt** (z. B. Seitenquelle in Gatehouse). **Ausnahme:** Sicherheitstypen (`Authorized<P>`,
+  `Validated<T>`, `Html`) bleiben konkret und versiegelt; keine Traits, über die man eigene
+  Implementierungen unterschieben könnte.
+
+Abweichungen werden im Code mit einem kurzen Kommentar begründet.
 
 ## Definition of Done
 
@@ -168,6 +195,7 @@ laufen nur in der Sandbox; eigener `unsafe`-Code ist auch dort verboten (Edit-Ho
 - [ ] Negativtests für jede neue Fähigkeit vorhanden
 - [ ] Keine neuen Abhängigkeiten ohne Freigabe
 - [ ] Keine abgeschwächten Lints, keine ignorierten Tests
+- [ ] SOLID-Regeln aus „Code-Struktur“ eingehalten oder Abweichung begründet
 - [ ] Öffentliche Items dokumentiert, inkl. Sicherheitsannahmen (`# Security`-Abschnitt)
 - [ ] Bei Vertrauensgrenzen: Review durch `security-reviewer` erledigt
 - [ ] Bei Änderungen im heißen Pfad (Delivery, Render, Cache, Casemate): Benchmark gegen die Ziele aus ADR 0002
