@@ -1114,6 +1114,10 @@ impl<'b> Transaction<'b, '_> {
 }
 
 #[cfg(test)]
+#[path = "contract_tests.rs"]
+mod contract;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use bastioncms_portcullis::{

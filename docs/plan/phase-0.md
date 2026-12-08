@@ -625,6 +625,16 @@ Offen nach der Nachprüfung:
   Crates außer Keep an der Abhängigkeits-Allowlist (Gatehouse hat kein `sqlx`).
 - `/_health/*` antwortet auf jeden Host (ohne Inhalt).
 
+Vertragstest der Stores (2026-12-08, CLAUDE.md „Code-Struktur“, L): `contract_tests.rs` prüft
+`InMemoryContentStore` und `PgContentStore` mit denselben Szenarien (Speichern mit Audit,
+wachsende Revisionen, abgelehnte Speicherung ändert nichts, eindeutige Slugs unter Geschwistern).
+Gefundene Abweichungen, offen:
+- Nur `PgContentStore` kennt optimistisches Sperren (`expected`); der Speicher-Store überschreibt
+  still. Er ist die Referenzimplementierung und sollte denselben Vertrag erfüllen.
+- Die Hook-Pipeline von Casemate (`save_page_with_hooks`) ist an die Transaktion des
+  Speicher-Stores gebunden; mit PostgreSQL laufen Hooks noch nicht. Lösung: ein gemeinsamer
+  Transaktions-Trait in Keep, den beide Stores implementieren (Entscheidung, ggf. ADR).
+
 ### ☐ P0-14 Fuzzing
 
 **Ziel:** `cargo-fuzz`-Targets für `validate_plain_text`, Link-Parsing, Rich-Text-Renderer,

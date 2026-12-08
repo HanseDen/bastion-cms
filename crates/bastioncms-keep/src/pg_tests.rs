@@ -1115,6 +1115,74 @@ async fn migration_refuses_roles_that_can_already_log_in() {
         .unwrap();
 }
 
+// --- the store contract (CLAUDE.md, Code-Struktur, L) ---------------------------------------
+
+/// `PgContentStore` as a [`crate::contract::Contract`] on a fresh site.
+struct PgContract {
+    store: PgContentStore,
+    site: SiteId,
+}
+
+impl crate::contract::Contract for PgContract {
+    const OPTIMISTIC_LOCKING: bool = true;
+
+    async fn save(
+        &mut self,
+        principal: PrincipalId,
+        page: PageId,
+        input: PageInput,
+        expected: Option<crate::Revision>,
+    ) -> Result<crate::Revision, StoreError> {
+        save(
+            &self.store,
+            self.site,
+            principal,
+            page,
+            input,
+            expected.map(crate::Revision::get),
+            &[],
+        )
+        .await
+        .map(crate::Revision)
+    }
+
+    async fn title(&self, page: PageId) -> Option<String> {
+        let reader = PageReader::new(local(&setup().await.delivery, 1).await);
+        reader
+            .page(self.site, page)
+            .await
+            .unwrap()
+            .map(|stored| stored.title)
+    }
+
+    async fn revision(&self, page: PageId) -> Option<crate::Revision> {
+        let reader = PageReader::new(local(&setup().await.delivery, 1).await);
+        reader
+            .page(self.site, page)
+            .await
+            .unwrap()
+            .map(|stored| crate::Revision(stored.revision))
+    }
+
+    async fn audit_entries(&self) -> usize {
+        usize::try_from(audit_count(self.site).await).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn the_postgres_store_fulfils_the_contract() {
+    use crate::contract::{EDITOR as C_EDITOR, EVENTS as C_EVENTS, NEWS as C_NEWS};
+    // the contract site has the same shape as `new_site`
+    assert_eq!((C_EDITOR, C_NEWS, C_EVENTS), (EDITOR, NEWS, EVENTS));
+    let site = new_site().await;
+    let store = PgContentStore::new(
+        local(&setup().await.backend, 2).await,
+        crate::contract::policy(site),
+        crate::contract::schema(),
+    );
+    crate::contract::check(&mut PgContract { store, site }).await;
+}
+
 // --- setup operations (P0-13) -------------------------------------------------------------
 
 #[tokio::test]
