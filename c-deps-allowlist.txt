@@ -14,4 +14,5 @@ linux-raw-sys
 # wasmtime baut auf Linux immer src/runtime/vm/helpers.c (67 Zeilen): nur schwache
 # Symbol-Referenzen auf libunwind, keine Logik. Nicht abschaltbar ohne den Runtime-Teil.
 # Gelesen und freigegeben 2026-11-29 (Maintainer).
-wasmtime version=51.0.0 src/runtime/vm/helpers.c=sha256:9ca188454fa36ff71884c5a6fae4eaf2e339e78b0d035da2853bf76347ee91a2
+# 51.0.1 (2026-12-08, RUSTSEC-2026-0633 ff.): helpers.c und build.rs byte-identisch zu 51.0.0.
+wasmtime version=51.0.1 src/runtime/vm/helpers.c=sha256:9ca188454fa36ff71884c5a6fae4eaf2e339e78b0d035da2853bf76347ee91a2
