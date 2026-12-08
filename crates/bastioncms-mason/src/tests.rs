@@ -2,6 +2,7 @@
 //! fresh database, create a site and pages, save content, and read it as delivery would.
 //! Test-only setup (database, role logins) uses dynamic SQL with generated hex values.
 
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::str::FromStr;
 
 use bastioncms_keep_read::PageReader;
@@ -47,9 +48,15 @@ fn write_url(dir: &Path, name: &str, options: &PgConnectOptions, password: &str)
         options.get_database().unwrap()
     );
     let path = dir.join(name);
-    std::fs::write(&path, url).unwrap();
-    // the file holds a password (review P0-13, H7)
-    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    // the file holds a password: created with 0600, never readable by others for a moment
+    // (review P0-13, H7 and second re-review)
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .unwrap();
+    std::io::Write::write_all(&mut file, url.as_bytes()).unwrap();
     path.to_str().unwrap().to_owned()
 }
 
@@ -73,7 +80,7 @@ async fn env() -> Env {
     .await
     .unwrap();
     let dir = std::env::temp_dir().join(format!("bastion-mason-{}", random_hex(4)));
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
     let admin_options = server.clone().database(&database);
     let admin_password = url
         .split_once("://")
@@ -162,14 +169,19 @@ async fn site_pages_and_content_are_created_through_the_cli() {
     // the audit marks CLI changes (review P0-13, M1)
     let admin_url = std::fs::read_to_string(&env.admin).unwrap();
     let mut admin = sqlx::PgConnection::connect(&admin_url).await.unwrap();
-    let sources = sqlx::query_scalar!(
-        r#"SELECT sources AS "sources!" FROM bastion.audit WHERE action = 'save_page'"#
+    // all of them, also creating the site and pages (second re-review P0-13)
+    let rows = sqlx::query!(
+        r#"SELECT action AS "action!", sources AS "sources!" FROM bastion.audit ORDER BY revision"#
     )
     .fetch_all(&mut admin)
     .await
     .unwrap();
-    assert_eq!(sources.len(), 2);
-    assert!(sources.iter().all(|s| s == &vec!["mason:cli".to_owned()]));
+    let actions: Vec<&str> = rows.iter().map(|row| row.action.as_str()).collect();
+    assert_eq!(
+        actions,
+        ["add_site", "create_page", "save_page", "save_page"]
+    );
+    assert!(rows.iter().all(|row| row.sources == ["mason:cli"]));
     let rev = revision.to_string();
     execute(&["save-page", &env.backend, SERVICE, "1", "2", &rev, &news])
         .await

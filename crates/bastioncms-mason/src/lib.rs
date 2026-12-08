@@ -13,6 +13,7 @@
 //!   as a service principal (reserved range, `PrincipalId::is_service`) with a token from
 //!   the store's transaction, the page input passes
 //!   the firewall, and Keep re-checks and audits. The CLI has no SQL of its own.
+//! - Every audit entry of the CLI carries the source `mason:cli`.
 //! - Database URLs (with passwords) are only read from files, never from arguments, which
 //!   other users of the machine could see in the process list. Only local hosts (until P0-16).
 //! - `migrate` and `create-site` need the role `bastion_migrate`; the others
@@ -170,6 +171,7 @@ pub async fn execute(args: &[&str]) -> Result<String, MasonError> {
                     service(operator)?,
                     SiteId::new(id(site)?),
                     PageId::new(id(root)?),
+                    &[AuditSource::cli()],
                 )
                 .await?;
             Ok(format!("site created (revision {})", revision.get()))
@@ -183,7 +185,8 @@ pub async fn execute(args: &[&str]) -> Result<String, MasonError> {
                     let auth = tx
                         .authorize::<CreatePage>(service, ResourceRef::Page(site, parent))
                         .map_err(|_| StoreError::NotPermitted)?;
-                    tx.create_page(&auth, page).await
+                    tx.create_page_attributed(&auth, page, &[AuditSource::cli()])
+                        .await
                 })
                 .await?;
             Ok(format!("page created (revision {})", revision.get()))

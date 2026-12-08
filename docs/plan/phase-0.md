@@ -503,13 +503,26 @@ zum Bogus-Kommentar, und ein Doctype endet am ersten `>` auch in Anführungszeic
 stehen jetzt in einer Allowlist statt in einer Denylist, Elementnamen sind `[a-z0-9-]`, als
 Doctype gilt nur genau `<!doctype html>`.
 
+Zweite Nachprüfung (2026-12-08): zwei weitere Umgehungen behoben. `title/="…"` liest der Browser
+als neues Attribut `=`, der Wert stand dann ohne Anführungszeichen (H1): `/` im Tag ist nur noch
+direkt vor `>` erlaubt. minijinja entfernt am Dateiende nach `\n` auch ein einzelnes `\r`, so
+dass ein Partial doch auf `<` enden konnte (H2): ein einzelnes `\r` ist überall verboten. Dazu
+kein Index (`it[k]`) in Ausdrücken in Attributen und RCDATA, weil der Schlüssel erst zur Laufzeit
+feststeht und ein `Html`-Wert sein könnte (M1), und kein `<` in RCDATA außer dem eigenen End-Tag,
+weil ältere Parser `<title>` in `<select>` ignorieren (M2). Alle als Regressionstests.
+
 Offen:
 - Einelementige Listenliterale nach Schlüsselwörtern (`in[x]`) sind syntaktisch möglich, aber
   harmlos (keine Kommas, Listen werden nicht ausgegeben).
 - `data-*` nimmt Ausdrücke auf; ein späteres JavaScript-Framework, das `data-*` auswertet, würde
   das gefährlich machen.
 - Ein Tausch einer Theme-Datei gegen einen FIFO zwischen Prüfung und Öffnen blockiert den Start
-  (braucht Schreibzugriff auf das Theme).
+  (braucht Schreibzugriff auf das Theme). Ebenso kann ein Unterverzeichnis zwischen Prüfung und
+  Lesen gegen einen Symlink getauscht werden; dann würden `*.html` außerhalb des Themes gelesen
+  (und weiterhin geprüft). Beheben ließe sich das nur mit `openat`/Verzeichnis-Handles, die std
+  nicht bietet; Voraussetzung ist ohnehin Schreibzugriff auf das Theme (zweite Nachprüfung, N1).
+- Die Prüfung des Ausgabe-Kontexts von `Html` hängt am Präfix `html_` und am Verbot von Indizes
+  außerhalb von Text; eine Typ-Lösung (eigenes Objekt statt safe-String) wäre robuster.
 - Bedingte Attribute (`class="{% if %}…"`) sind nicht mehr möglich; Themes duplizieren das
   Element im Zweig. Ein kontextzusammenführender Linter (wie Go `html/template`) könnte das
   später wieder erlauben.
@@ -594,6 +607,23 @@ Offen:
   oder mit `hyper`-Timern nachrüsten. Kein Drain-Fenster zwischen „not ready“ und Beenden.
 - Delivery liefert jeden gespeicherten Stand; einen Veröffentlichungsstatus gibt es noch nicht.
 - Das Audit von `create_page` nennt die Elternseite nicht.
+
+Nachprüfung (2026-12-08), umgesetzt:
+- Das Probe-Rendering prüft `page.html` auch für Seiten mit Teaser.
+- Das Zeitlimit gilt nur für das Lesen; die Doku sagt das jetzt. Das Rendern begrenzen Fuel und
+  Ausgabegröße.
+- Alle Audit-Einträge der CLI tragen `mason:cli`, auch die von `create-site` und `create-page`
+  (`create_page_attributed`).
+- Testdateien mit Passwort werden mit 0600 angelegt statt nachträglich umgestellt.
+- Migration `0003_single_root.sql`: Eine Seite ohne Elternseite muss die Wurzel ihrer Site sein.
+- `create_site` meldet Datenbankfehler als solche, nicht als unbekannte Site.
+- Mason lehnt Argumente ab, die kein UTF-8 sind, statt abzustürzen. Gatehouse fährt nicht
+  sofort herunter, wenn Ctrl-C nicht beobachtet werden kann.
+
+Offen nach der Nachprüfung:
+- `LocalPool::pool()` und `begin_for_site` geben rohen Datenbankzugriff heraus; I7 hängt für
+  Crates außer Keep an der Abhängigkeits-Allowlist (Gatehouse hat kein `sqlx`).
+- `/_health/*` antwortet auf jeden Host (ohne Inhalt).
 
 ### ☐ P0-14 Fuzzing
 

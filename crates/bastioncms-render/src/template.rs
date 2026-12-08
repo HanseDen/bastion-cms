@@ -647,6 +647,10 @@ enum Html5 {
     },
     /// Inside an unquoted value.
     Unquoted { attr: String, value: String },
+    /// After `/` in a tag: only `>` may follow. The browser would otherwise start a new
+    /// attribute with what follows, `=` included, and the linter and the browser would see
+    /// different attributes (second re-review P0-12, H1).
+    SelfClosing,
 }
 
 /// What follows the element name once the tag is complete.
@@ -663,6 +667,11 @@ fn after_tag(element: &str) -> Html5 {
 ///
 /// The first [`TemplateError`] found.
 pub fn check_source(source: &str) -> Result<(), TemplateError> {
+    // minijinja drops a trailing `\n` and then a lone `\r`, browsers read a lone `\r` as a line
+    // break: neither may differ from what this check sees (second re-review P0-12, H2).
+    if source.split("\r\n").any(|part| part.contains('\r')) {
+        return Err(TemplateError::UnsafePosition);
+    }
     let mut html = Html5::Text;
     // The literal text right before the current position, to refuse constructs that would
     // join `<` or `<!` with what follows them in the output.
@@ -704,10 +713,10 @@ pub fn check_source(source: &str) -> Result<(), TemplateError> {
                         Html5::Text => in_clean_text,
                         // `</ti{{ 'tle' }}` would complete the end tag (review P0-12)
                         Html5::Rcdata(_) => {
-                            !mentions_html(expression) && !rcdata_word.contains('<')
+                            !names_html_or_indexes(expression) && !rcdata_word.contains('<')
                         }
                         Html5::Quoted { attr, .. } => {
-                            expression_attribute(attr) && !mentions_html(expression)
+                            expression_attribute(attr) && !names_html_or_indexes(expression)
                         }
                         _ => false,
                     };
@@ -770,9 +779,11 @@ fn check_no_whitespace_control(inner: &str) -> Result<(), TemplateError> {
     }
 }
 
-/// Whether an expression names an [`Html`] value (fail closed: also inside string literals).
-fn mentions_html(expression: &str) -> bool {
-    expression.contains(HTML_PREFIX)
+/// Whether an expression could yield an [`Html`] value: it names one (fail closed: also
+/// inside string literals), or it indexes, where the key is only known at run time
+/// (`it[k]` with `k = "html_body"`, second re-review P0-12, M1).
+fn names_html_or_indexes(expression: &str) -> bool {
+    expression.contains(HTML_PREFIX) || expression.contains('[')
 }
 
 fn expression_attribute(attr: &str) -> bool {
@@ -941,6 +952,10 @@ fn step(state: Html5, c: char, rest: &str, element: &mut String) -> Result<Html5
                 .is_some_and(|tail| rest.starts_with("</") && starts_with_ignore_case(tail, name));
             if end {
                 Html5::TagName(String::new())
+            } else if c == '<' {
+                // Inside `select`, older parsers ignore `<title>` and read its content as
+                // markup; without `<` it is text in every reading (second re-review P0-12, M2).
+                return Err(TemplateError::ForbiddenElement);
             } else {
                 Html5::Rcdata(name)
             }
@@ -958,10 +973,10 @@ fn step(state: Html5, c: char, rest: &str, element: &mut String) -> Result<Html5
                     return Err(TemplateError::ForbiddenElement);
                 }
                 *element = if closing { String::new() } else { bare };
-                if c == '>' {
-                    after_tag(element)
-                } else {
-                    Html5::InTag
+                match c {
+                    '>' => after_tag(element),
+                    '/' => Html5::SelfClosing,
+                    _ => Html5::InTag,
                 }
             } else if !(c.is_ascii_alphanumeric() || c == '-' || (c == '/' && name.is_empty())) {
                 // Element names are `[a-z0-9-]`; anything else is not a tag the browser and
@@ -1022,7 +1037,9 @@ fn step_attribute(state: Html5, c: char, element: &str) -> Result<Html5, Templat
         Html5::InTag => {
             if c == '>' {
                 end_of_tag()
-            } else if c.is_ascii_whitespace() || c == '/' {
+            } else if c == '/' {
+                Html5::SelfClosing
+            } else if c.is_ascii_whitespace() {
                 Html5::InTag
             } else {
                 Html5::AttrName(c.to_ascii_lowercase().to_string())
@@ -1034,10 +1051,10 @@ fn step_attribute(state: Html5, c: char, element: &str) -> Result<Html5, Templat
                 Html5::BeforeValue(name)
             } else if is_attr_end(c) {
                 check_attribute_name(&name)?;
-                if c == '>' {
-                    end_of_tag()
-                } else {
-                    Html5::AfterAttrName(name)
+                match c {
+                    '>' => end_of_tag(),
+                    '/' => Html5::SelfClosing,
+                    _ => Html5::AfterAttrName(name),
                 }
             } else {
                 name.push(c.to_ascii_lowercase());
@@ -1049,7 +1066,9 @@ fn step_attribute(state: Html5, c: char, element: &str) -> Result<Html5, Templat
                 Html5::BeforeValue(name)
             } else if c == '>' {
                 end_of_tag()
-            } else if c.is_ascii_whitespace() || c == '/' {
+            } else if c == '/' {
+                Html5::SelfClosing
+            } else if c.is_ascii_whitespace() {
                 Html5::AfterAttrName(name)
             } else {
                 Html5::AttrName(c.to_ascii_lowercase().to_string())
@@ -1093,6 +1112,13 @@ fn step_attribute(state: Html5, c: char, element: &str) -> Result<Html5, Templat
             } else {
                 value.push(c);
                 Html5::Unquoted { attr, value }
+            }
+        }
+        Html5::SelfClosing => {
+            if c == '>' {
+                end_of_tag()
+            } else {
+                return Err(TemplateError::ForbiddenElement);
             }
         }
         other @ (Html5::Text | Html5::Rcdata(_) | Html5::Doctype(_) | Html5::TagName(_)) => other,

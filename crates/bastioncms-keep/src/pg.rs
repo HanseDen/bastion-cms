@@ -329,9 +329,7 @@ impl<'b> PgTransaction<'b, '_> {
         expected: Option<Revision>,
         sources: &[AuditSource],
     ) -> Result<Revision, StoreError> {
-        if sources.len() > MAX_AUDIT_SOURCES {
-            return Err(StoreError::TooManySources);
-        }
+        let sources = source_names(sources)?;
         let (site, page) = verify_token(auth, &self.store.policy, &self.tree)?;
         let record = record.into_inner();
         check_record(&record, &self.store.schema, &self.tree)?;
@@ -347,7 +345,7 @@ impl<'b> PgTransaction<'b, '_> {
             teaser: record.teaser().map(|teaser| teaser.as_str().to_owned()),
             link: record.link().map(link_text),
             layout: record.layout().to_owned(),
-            sources: sources.iter().map(|s| s.as_str().to_owned()).collect(),
+            sources,
         };
         let result = self.write_page(write).await;
         if result.is_err() {
@@ -361,14 +359,31 @@ impl<'b> PgTransaction<'b, '_> {
     ///
     /// # Errors
     ///
-    /// Any [`StoreError`] from the re-check of the token; [`StoreError::TreeRefused`] if the
-    /// page exists or the tree would grow too deep or too large; [`StoreError::Database`].
-    /// An error after the first database write poisons the transaction.
+    /// As [`Self::create_page_attributed`].
     pub async fn create_page(
         &mut self,
         auth: &Authorized<'b, CreatePage>,
         page: PageId,
     ) -> Result<Revision, StoreError> {
+        self.create_page_attributed(auth, page, &[]).await
+    }
+
+    /// [`Self::create_page`], with the sources of the change recorded in the audit entry
+    /// (e.g. [`AuditSource::cli`]).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::TooManySources`]; any [`StoreError`] from the re-check of the token;
+    /// [`StoreError::TreeRefused`] if the page exists or the tree would grow too deep or too
+    /// large; [`StoreError::Database`]. An error after the first database write poisons the
+    /// transaction.
+    pub async fn create_page_attributed(
+        &mut self,
+        auth: &Authorized<'b, CreatePage>,
+        page: PageId,
+        sources: &[AuditSource],
+    ) -> Result<Revision, StoreError> {
+        let sources = source_names(sources)?;
         let (site, parent) = verify_token(auth, &self.store.policy, &self.tree)?;
         let mut tree = self.tree.clone();
         tree.insert(page, parent)
@@ -379,7 +394,9 @@ impl<'b> PgTransaction<'b, '_> {
             to_db(parent.get())?,
             to_db(auth.principal().get())?,
         );
-        let result = self.insert_page(ids, auth.permission_name()).await;
+        let result = self
+            .insert_page(ids, auth.permission_name(), &sources)
+            .await;
         match result {
             Ok(revision) => {
                 // The database trigger raised the tree version by one, like `insert`.
@@ -397,6 +414,7 @@ impl<'b> PgTransaction<'b, '_> {
         &mut self,
         (site, page, parent, principal): (i64, i64, i64, i64),
         permission: &'static str,
+        sources: &[String],
     ) -> Result<Revision, StoreError> {
         sqlx::query!(
             "INSERT INTO bastion.pages (site_id, page_id, parent_id) VALUES ($1, $2, $3)",
@@ -414,6 +432,7 @@ impl<'b> PgTransaction<'b, '_> {
             "create_page",
             permission,
             page,
+            sources,
         )
         .await
     }
@@ -466,7 +485,15 @@ impl<'b> PgTransaction<'b, '_> {
     }
 }
 
-/// Takes a revision number and writes an audit entry without sources.
+/// The audit form of `sources`, at most [`MAX_AUDIT_SOURCES`].
+fn source_names(sources: &[AuditSource]) -> Result<Vec<String>, StoreError> {
+    if sources.len() > MAX_AUDIT_SOURCES {
+        return Err(StoreError::TooManySources);
+    }
+    Ok(sources.iter().map(|s| s.as_str().to_owned()).collect())
+}
+
+/// Takes a revision number and writes an audit entry.
 async fn audit(
     tx: &mut Transaction<'static, Postgres>,
     site: i64,
@@ -474,20 +501,23 @@ async fn audit(
     action: &'static str,
     permission: &'static str,
     page: i64,
+    sources: &[String],
 ) -> Result<Revision, StoreError> {
     let revision = sqlx::query_scalar!(r#"SELECT nextval('bastion.revisions') AS "revision!""#)
         .fetch_one(&mut **tx)
         .await
         .map_err(database)?;
     sqlx::query!(
-        "INSERT INTO bastion.audit (site_id, principal, action, permission, page_id, revision)
-         VALUES ($1, $2, $3, $4, $5, $6)",
+        "INSERT INTO bastion.audit
+           (site_id, principal, action, permission, page_id, revision, sources)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
         site,
         principal,
         action,
         permission,
         page,
         revision,
+        sources,
     )
     .execute(&mut **tx)
     .await
@@ -513,21 +543,27 @@ impl PgAdmin {
         Self { pool }
     }
 
-    /// Creates a site with its root page.
+    /// Creates a site with its root page; `sources` go into the audit entry.
     ///
     /// # Errors
     ///
     /// [`StoreError::SiteExists`] if the site exists; [`StoreError::UnknownSite`] for an
-    /// identifier beyond the database range; [`StoreError::Database`].
+    /// identifier beyond the database range; [`StoreError::TooManySources`];
+    /// [`StoreError::Database`].
     pub async fn create_site(
         &self,
         by: PrincipalId,
         site: SiteId,
         root: PageId,
+        sources: &[AuditSource],
     ) -> Result<Revision, StoreError> {
+        let sources = source_names(sources)?;
         let mut tx = begin_for_site(self.pool.pool(), site)
             .await
-            .map_err(|_| StoreError::UnknownSite)?;
+            .map_err(|error| match error {
+                bastioncms_keep_read::ReadError::OutOfRange => StoreError::UnknownSite,
+                _ => StoreError::Database,
+            })?;
         let (site, root, by) = (
             to_db(site.get()).map_err(|_| StoreError::UnknownSite)?,
             to_db(root.get())?,
@@ -552,7 +588,16 @@ impl PgAdmin {
         .execute(&mut *tx)
         .await
         .map_err(database)?;
-        let revision = audit(&mut tx, site, by, "add_site", "system.add_site", root).await?;
+        let revision = audit(
+            &mut tx,
+            site,
+            by,
+            "add_site",
+            "system.add_site",
+            root,
+            &sources,
+        )
+        .await?;
         tx.commit().await.map_err(database)?;
         Ok(revision)
     }

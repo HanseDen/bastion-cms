@@ -20,6 +20,22 @@ mod binary {
     }
 
     #[test]
+    fn arguments_that_are_not_utf8_are_refused_without_a_panic() {
+        // second re-review P0-13: `std::env::args` would panic here
+        use std::os::unix::ffi::OsStrExt;
+        let output = Command::new(BINARY)
+            .arg("migrate")
+            .arg(std::ffi::OsStr::from_bytes(b"/tmp/\xff"))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("arguments must be UTF-8"), "{stderr}");
+        assert!(!stderr.contains("panicked"), "{stderr}");
+    }
+
+    #[test]
     fn an_unreachable_database_fails_without_output() {
         let dir = std::env::temp_dir().join(format!("bastion-mason-bin-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -40,6 +56,20 @@ mod success {
     use std::process::Command;
 
     const BINARY: &str = env!("CARGO_BIN_EXE_bastioncms-mason");
+
+    /// Writes a file that holds a password: created with 0600, never readable by others for a
+    /// moment (review P0-13, H7 and second re-review).
+    fn write_secret(path: &std::path::Path, text: &str) {
+        use std::os::unix::fs::OpenOptionsExt;
+        drop(std::fs::remove_file(path));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap();
+        std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
+    }
 
     #[test]
     fn a_successful_command_prints_one_line() {
@@ -70,9 +100,7 @@ mod success {
         let dir = std::env::temp_dir().join(format!("bastion-mason-ok-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("url");
-        std::fs::write(&file, format!("{base}/{database}")).unwrap();
-        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600))
-            .unwrap();
+        write_secret(&file, &format!("{base}/{database}"));
         let output = Command::new(BINARY)
             .args(["migrate", file.to_str().unwrap()])
             .output()

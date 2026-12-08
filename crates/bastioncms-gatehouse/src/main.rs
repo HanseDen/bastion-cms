@@ -47,8 +47,14 @@ async fn shutdown_signal() {
             Err(_) => std::future::pending::<()>().await,
         }
     };
+    let interrupt = async {
+        // If Ctrl-C cannot be watched, wait for SIGTERM only instead of stopping at once.
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
     tokio::select! {
         () = terminate => {}
-        _ = tokio::signal::ctrl_c() => {}
+        () = interrupt => {}
     }
 }

@@ -8,6 +8,20 @@ mod binary {
 
     const BINARY: &str = env!("CARGO_BIN_EXE_bastioncms-gatehouse");
 
+    /// Writes a file that holds a password: created with 0600, never readable by others for a
+    /// moment (review P0-13, H7 and second re-review).
+    fn write_secret(path: &std::path::Path, text: &str) {
+        use std::os::unix::fs::OpenOptionsExt;
+        drop(std::fs::remove_file(path));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap();
+        std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
+    }
+
     #[test]
     fn refuses_to_start_without_valid_configuration() {
         let status = Command::new(BINARY)
@@ -49,7 +63,7 @@ mod binary {
         let dir = std::env::temp_dir().join(format!("bastion-bin-term-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("theme")).unwrap();
         std::fs::write(dir.join("theme/page.html"), "<p>{{ title }}</p>").unwrap();
-        std::fs::write(dir.join("db"), &url).unwrap();
+        write_secret(&dir.join("db"), &url);
         let config = dir.join("config.json");
         std::fs::write(
             &config,

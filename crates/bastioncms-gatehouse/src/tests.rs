@@ -7,6 +7,20 @@ use axum::http::Request;
 use bastioncms_render::ThemeLimits;
 use tower::ServiceExt;
 
+/// Writes a file that holds a password: created with 0600, never readable by others for a
+/// moment (review P0-13, H7 and second re-review).
+fn write_secret(path: &std::path::Path, text: &str) {
+    use std::os::unix::fs::OpenOptionsExt;
+    drop(std::fs::remove_file(path));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap();
+    std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
+}
+
 /// Serves the root, `/news` and `/news/artikel` of site 1; fails for site 9.
 struct Fixed;
 
@@ -382,7 +396,7 @@ async fn starts_with_a_local_database_and_stops_cleanly() {
     drop(std::fs::remove_dir_all(&dir));
     std::fs::create_dir_all(dir.join("theme")).unwrap();
     std::fs::write(dir.join("theme/page.html"), "<p>{{ title }}</p>").unwrap();
-    std::fs::write(dir.join("db"), format!("{url}\n")).unwrap();
+    write_secret(&dir.join("db"), &format!("{url}\n"));
     let mut config = Config {
         listen: "127.0.0.1:0".to_owned(),
         database_url_file: dir.join("db"),
@@ -498,17 +512,24 @@ async fn startup_refuses_a_page_template_that_cannot_render() {
     let dir = std::env::temp_dir().join(format!("bastion-gatehouse-probe-{}", std::process::id()));
     drop(std::fs::remove_dir_all(&dir));
     std::fs::create_dir_all(dir.join("theme")).unwrap();
-    std::fs::write(dir.join("theme/page.html"), "<p>{{ author }}</p>").unwrap();
     let config = Config {
         listen: "127.0.0.1:0".to_owned(),
         database_url_file: dir.join("db"),
         theme_dir: dir.join("theme"),
         hosts: HostTable([("example.local".to_owned(), 1)].into()),
     };
-    assert_eq!(
-        run(&config, std::future::pending::<()>()).await,
-        Err(RunError::Theme)
-    );
+    // second re-review P0-13: also a template that only fails for pages with a teaser
+    for source in [
+        "<p>{{ author }}</p>",
+        "{% if has_teaser %}<p>{{ teaser_text }}</p>{% endif %}",
+    ] {
+        std::fs::write(dir.join("theme/page.html"), source).unwrap();
+        assert_eq!(
+            run(&config, std::future::pending::<()>()).await,
+            Err(RunError::Theme),
+            "{source}"
+        );
+    }
     drop(std::fs::remove_dir_all(&dir));
 }
 

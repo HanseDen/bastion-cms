@@ -223,7 +223,8 @@ pub struct Gatehouse<S> {
     permits: tokio::sync::Semaphore,
 }
 
-/// Longest time a page may take, from lookup to rendering.
+/// Longest time the page lookup may take. Rendering is not covered: it runs synchronously and
+/// is bounded by the theme's fuel and output limits instead.
 pub const REQUEST_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(5);
 /// Most pages delivered at the same time; more requests get a 503 at once.
 pub const MAX_CONCURRENT_PAGES: usize = 256;
@@ -320,14 +321,21 @@ pub async fn run(
 ) -> Result<(), RunError> {
     let theme = Theme::load_dir(&config.theme_dir, bastioncms_render::ThemeLimits::default())
         .map_err(|_| RunError::Theme)?;
-    // The page template must render with exactly the values delivery provides; otherwise the
-    // service would be ready and answer every page with 500 (review P0-13, H1).
-    let probe = TemplateContext::new()
+    // The page template must render with exactly the values delivery provides, for pages with
+    // and without teaser; otherwise the service would be ready and answer pages with 500
+    // (review P0-13, H1 and second re-review).
+    let without_teaser = TemplateContext::new()
         .text("title", "")
         .flag("has_teaser", false);
-    theme
-        .render("page.html", &probe)
-        .map_err(|_| RunError::Theme)?;
+    let with_teaser = TemplateContext::new()
+        .text("title", "")
+        .text("teaser", "")
+        .flag("has_teaser", true);
+    for probe in [without_teaser, with_teaser] {
+        theme
+            .render("page.html", &probe)
+            .map_err(|_| RunError::Theme)?;
+    }
     let url =
         read_limited(&config.database_url_file, MAX_SECRET_BYTES).ok_or(RunError::Database)?;
     let options = sqlx_options(url.trim())?;

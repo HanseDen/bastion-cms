@@ -407,7 +407,7 @@ const HARMLESS: [&str; 10] = [
     "<input type=checkbox checked>",
     "<button type=\"submit\" disabled>OK</button>",
     "<p>Ein Link zu https://example.org/ steht im Text</p>",
-    "<a href=\"https://example.org/?a=b\">extern</a><textarea>{{ text }} <b></textarea>",
+    "<a href=\"https://example.org/?a=b\">extern</a><br/><textarea>{{ text }} b</textarea>",
     "<ul>{% for item in items %}<li>{{ item.title }}</li>{% endfor %}</ul>{{ html_body }}",
 ];
 
@@ -537,8 +537,9 @@ fn linter_follows_the_browser_tokenizer() {
     ] {
         assert!(one(source).is_err(), "{source:?}");
     }
-    // the title ends at its end tag, whatever the case
-    assert_eq!(check_source("<title>a <b> {{ t }}</TITLE><p>x</p>"), Ok(()));
+    // the title ends at its end tag, whatever the case (no `<` inside since the second
+    // re-review, see `second_re_review_bypasses_are_refused`)
+    assert_eq!(check_source("<title>a {{ t }}</TITLE><p>x</p>"), Ok(()));
     assert_eq!(
         check_source("<title>{% if x %}a{% endif %}</title>"),
         Err(TemplateError::UnsafePosition)
@@ -829,6 +830,64 @@ fn re_review_bypasses_are_refused() {
         "<title>{{ t }} &amp; mehr</title>",
         "<p>x < y</p>\n",
         "<p>a</p><h2>b</h2>",
+    ] {
+        assert_eq!(check_source(source), Ok(()), "{source:?}");
+    }
+}
+
+#[test]
+fn second_re_review_bypasses_are_refused() {
+    // Second re-review P0-12, H1: after `title/` the browser starts a new attribute named `=`,
+    // so the value is no longer quoted and a title could add attributes. `/` inside a tag is
+    // only allowed right before `>`.
+    for source in [
+        "<a title/=\"{{ t }}\">x</a>",
+        "<p title /=\"{{ t }}\">x</p>",
+        "<meta title/=\"{{ t }}\">",
+        "<p / class=\"a\">x</p>",
+        "<p class=\"a\"/ title=\"b\">x</p>",
+    ] {
+        assert!(one(source).is_err(), "{source:?}");
+    }
+    // H2: minijinja drops a trailing `\n` and then a lone `\r`; a lone `\r` is refused anywhere.
+    for source in ["x<\r", "a\rb", "<p>a</p>\r"] {
+        assert!(one(source).is_err(), "{source:?}");
+    }
+    let lt = theme(&[
+        ("lt.html", "x<\r"),
+        ("page.html", "{% include \"lt.html\" %}{{ t }} x>"),
+    ]);
+    assert!(lt.is_err());
+    // M1: an index computed at run time could name an `Html` value without saying `html_`;
+    // outside text, expressions may not index.
+    for source in [
+        "{% for it in items %}{% for k in it %}<p title=\"{{ it[k] }}\">x</p>{% endfor %}{% endfor %}",
+        "{% for it in items %}{% for k in it %}<title>{{ it[k] }}</title>{% endfor %}{% endfor %}",
+        "<p class=\"{{ a['x'] }}\">x</p>",
+    ] {
+        assert_eq!(
+            check_source(source),
+            Err(TemplateError::UnsafePosition),
+            "{source:?}"
+        );
+    }
+    // M2: in `select`, older parsers ignore `<title>` and read its content as markup; RCDATA
+    // may therefore hold no `<` but its own end tag.
+    for source in [
+        "<select><title><textarea></textarea><meta http-equiv=\"refresh\" content=\"0;url=https://evil.example/\"></title></select>",
+        "<title>a <b> x</title>",
+        "<textarea>a<p>b</textarea>",
+    ] {
+        assert!(one(source).is_err(), "{source:?}");
+    }
+    // what stays allowed
+    for source in [
+        "<br/>",
+        "<br />",
+        "<p class=\"a\" />",
+        "<title>a {{ t }}</TITLE><p>x</p>",
+        "<p>a</p>\r\n",
+        "{% for it in items %}{% for k in it %}<p>{{ it[k] }}</p>{% endfor %}{% endfor %}",
     ] {
         assert_eq!(check_source(source), Ok(()), "{source:?}");
     }

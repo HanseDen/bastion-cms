@@ -208,6 +208,18 @@ async fn audit_count(site: SiteId) -> i64 {
     .unwrap()
 }
 
+async fn audit_sources(site: SiteId) -> Vec<Vec<String>> {
+    let setup = setup().await;
+    let admin = pool(&setup.admin, 1).await;
+    sqlx::query_scalar!(
+        r#"SELECT sources AS "sources!" FROM bastion.audit WHERE site_id = $1 ORDER BY revision"#,
+        i64::try_from(site.get()).unwrap()
+    )
+    .fetch_all(&admin)
+    .await
+    .unwrap()
+}
+
 // --- the store -------------------------------------------------------------------------
 
 #[tokio::test]
@@ -1111,21 +1123,23 @@ async fn operator_creates_sites_once_and_audited() {
     let admin = PgAdmin::new(local(&setup.migrate, 1).await);
     let site = SiteId::new(NEXT_SITE.fetch_add(1, Ordering::Relaxed));
     let operator = PrincipalId::new(1000);
+    let cli = [AuditSource::cli()];
     admin
-        .create_site(operator, site, PageId::new(1))
+        .create_site(operator, site, PageId::new(1), &cli)
         .await
         .unwrap();
     assert_eq!(
-        admin.create_site(operator, site, PageId::new(1)).await,
+        admin.create_site(operator, site, PageId::new(1), &[]).await,
         Err(StoreError::SiteExists)
     );
     assert_eq!(
         admin
-            .create_site(operator, SiteId::new(u64::MAX), PageId::new(1))
+            .create_site(operator, SiteId::new(u64::MAX), PageId::new(1), &[])
             .await,
         Err(StoreError::UnknownSite)
     );
     assert_eq!(audit_count(site).await, 1);
+    assert_eq!(audit_sources(site).await, [vec!["mason:cli".to_owned()]]);
     // the application roles cannot create sites
     let backend = pool(&setup.backend, 1).await;
     let other = SiteId::new(NEXT_SITE.fetch_add(1, Ordering::Relaxed));
@@ -1154,6 +1168,54 @@ async fn create(
             tx.create_page(&auth, page).await.map(|_| ())
         })
         .await
+}
+
+#[tokio::test]
+async fn created_pages_carry_audit_sources_and_no_extra_roots_exist() {
+    // Second re-review P0-13: the audit of `create_page` names its source like `save_page`
+    let site = new_site().await;
+    let store = PgContentStore::new(
+        local(&setup().await.backend, 2).await,
+        PolicyEngine::new(
+            PolicyVersion::new(1),
+            vec![Grant::new::<CreatePage>(EDITOR, Scope::Site(site))],
+        ),
+        schema(),
+    );
+    store
+        .transaction(site, async |tx| {
+            let auth = tx
+                .authorize::<CreatePage>(EDITOR, ResourceRef::Page(site, NEWS))
+                .map_err(|_| StoreError::NotPermitted)?;
+            tx.create_page_attributed(&auth, PageId::new(40), &[AuditSource::cli()])
+                .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(audit_sources(site).await, [vec!["mason:cli".to_owned()]]);
+    let too_many: Vec<AuditSource> = (0..=MAX_AUDIT_SOURCES)
+        .map(|n| AuditSource::new("ext", &format!("f{n}")).unwrap())
+        .collect();
+    let refused = store
+        .transaction(site, async |tx| {
+            let auth = tx
+                .authorize::<CreatePage>(EDITOR, ResourceRef::Page(site, NEWS))
+                .map_err(|_| StoreError::NotPermitted)?;
+            tx.create_page_attributed(&auth, PageId::new(41), &too_many)
+                .await
+        })
+        .await;
+    assert_eq!(refused, Err(StoreError::TooManySources));
+    // Hint: the backend may insert tree nodes, but no second root or orphan without a parent
+    let backend = pool(&setup().await.backend, 1).await;
+    let mut tx = begin_for_site(&backend, site).await.unwrap();
+    let orphan = sqlx::query!(
+        "INSERT INTO bastion.pages (site_id, page_id, parent_id) VALUES ($1, 42, NULL)",
+        i64::try_from(site.get()).unwrap()
+    )
+    .execute(&mut *tx)
+    .await;
+    assert!(orphan.is_err());
 }
 
 #[tokio::test]
