@@ -574,7 +574,7 @@ im Graphen von Gatehouse ab.
   `create-page` und `save-page` (Rolle `bastion_backend`).
   - Akteure nur aus dem reservierten Bereich der Service-Principals
     (`PrincipalId::is_service`).
-  - Seiteninhalte als strenges DTO durch die Firewall; Audit mit Quelle `mason:cli`.
+  - Seiteninhalte als strenges DTO durch die Firewall; Audit mit Quelle `mason-cli`.
   - URLs nur aus Dateien.
 - **Keep:**
   - `PgTransaction::create_page` (Recht `page.create` auf der Elternseite) und
@@ -612,7 +612,7 @@ Nachprüfung (2026-12-08), umgesetzt:
 - Das Probe-Rendering prüft `page.html` auch für Seiten mit Teaser.
 - Das Zeitlimit gilt nur für das Lesen; die Doku sagt das jetzt. Das Rendern begrenzen Fuel und
   Ausgabegröße.
-- Alle Audit-Einträge der CLI tragen `mason:cli`, auch die von `create-site` und `create-page`
+- Alle Audit-Einträge der CLI tragen `mason-cli`, auch die von `create-site` und `create-page`
   (`create_page_attributed`).
 - Testdateien mit Passwort werden mit 0600 angelegt statt nachträglich umgestellt.
 - Migration `0003_single_root.sql`: Eine Seite ohne Elternseite muss die Wurzel ihrer Site sein.
@@ -624,6 +624,11 @@ Offen nach der Nachprüfung:
 - `LocalPool::pool()` und `begin_for_site` geben rohen Datenbankzugriff heraus; I7 hängt für
   Crates außer Keep an der Abhängigkeits-Allowlist (Gatehouse hat kein `sqlx`).
 - `/_health/*` antwortet auf jeden Host (ohne Inhalt).
+
+Kurzprüfung der Fixes (2026-12-08): alle halten. Umgesetzt: Die Audit-Quelle der CLI heißt
+`mason-cli` (ohne `:`), so dass keine Extension sie über `AuditSource::new` nachbilden kann;
+Migration 0003 bricht ab, wenn schon Seiten ohne Elternseite außer der Wurzel existieren;
+weitere Regressionstests für `/` in Tags, `<title/>` und Werte aus Schleifen.
 
 Vertragstest der Stores (2026-12-08, CLAUDE.md „Code-Struktur“, L): `contract_tests.rs` prüft
 `InMemoryContentStore` und `PgContentStore` mit denselben Szenarien (Speichern mit Audit,

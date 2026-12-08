@@ -73,10 +73,11 @@ impl AuditSource {
         (part_ok(extension) && part_ok(field)).then(|| Self(format!("{extension}:{field}")))
     }
 
-    /// The source of changes made through the setup CLI (Mason).
+    /// The source of changes made through the setup CLI (Mason): `mason-cli`. It has no `:`,
+    /// so [`AuditSource::new`] can never produce it and no extension can pose as the CLI.
     #[must_use]
     pub fn cli() -> Self {
-        Self("mason:cli".to_owned())
+        Self("mason-cli".to_owned())
     }
 
     /// The source as stored.
@@ -625,6 +626,20 @@ mod integration;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_extension_can_pose_as_the_cli() {
+        // Re-review P0-13: `new` always yields `<extension>:<field>`; the CLI source has no
+        // `:`, so no extension name and field can produce it.
+        let cli = AuditSource::cli();
+        assert!(!cli.as_str().contains(':'));
+        assert_ne!(AuditSource::new("mason", "cli"), Some(cli.clone()));
+        for (extension, field) in [("mason", "cli"), ("mason-cli", "x"), ("m", "ason-cli")] {
+            let source = AuditSource::new(extension, field).unwrap();
+            assert_ne!(source.as_str(), cli.as_str());
+            assert!(source.as_str().contains(':'));
+        }
+    }
 
     #[test]
     fn audit_sources_are_restricted() {

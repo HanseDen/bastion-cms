@@ -13,7 +13,7 @@
 //!   as a service principal (reserved range, `PrincipalId::is_service`) with a token from
 //!   the store's transaction, the page input passes
 //!   the firewall, and Keep re-checks and audits. The CLI has no SQL of its own.
-//! - Every audit entry of the CLI carries the source `mason:cli`.
+//! - Every audit entry of the CLI carries the source `mason-cli`.
 //! - Database URLs (with passwords) are only read from files, never from arguments, which
 //!   other users of the machine could see in the process list. Only local hosts (until P0-16).
 //! - `migrate` and `create-site` need the role `bastion_migrate`; the others
@@ -134,7 +134,7 @@ pub fn page_schema() -> PageSchema {
 /// This policy is built by the CLI itself, so Warden's check here only binds the actions to
 /// the site and the reserved service principal; the actual boundary is the database
 /// credential (`bastion_backend`). Audit entries name the service principal and carry the
-/// source `mason:cli`. An authoritative, stored policy follows in phase 1.
+/// source `mason-cli`. An authoritative, stored policy follows in phase 1.
 fn service_store(pool: LocalPool, service: PrincipalId, site: SiteId) -> PgContentStore {
     PgContentStore::new(
         pool,

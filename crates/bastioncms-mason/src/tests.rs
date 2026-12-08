@@ -181,7 +181,7 @@ async fn site_pages_and_content_are_created_through_the_cli() {
         actions,
         ["add_site", "create_page", "save_page", "save_page"]
     );
-    assert!(rows.iter().all(|row| row.sources == ["mason:cli"]));
+    assert!(rows.iter().all(|row| row.sources == ["mason-cli"]));
     let rev = revision.to_string();
     execute(&["save-page", &env.backend, SERVICE, "1", "2", &rev, &news])
         .await

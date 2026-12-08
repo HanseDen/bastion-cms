@@ -836,6 +836,36 @@ fn re_review_bypasses_are_refused() {
 }
 
 #[test]
+fn values_reached_through_loops_are_never_inserted_as_is() {
+    // Re-review of the fixes: a loop over the characters of an `Html` value yields plain
+    // strings (escaped), and loop helpers holding a map are not printable.
+    let body = crate::render_text(
+        &bastioncms_portcullis::validate_plain_text(
+            bastioncms_portcullis::Untrusted::new("a\"b".to_owned()),
+            &bastioncms_portcullis::TextLimits::default(),
+        )
+        .unwrap()
+        .into_inner(),
+    );
+    let chars =
+        one("{% for c in html_body %}<i title=\"{{ c }}\">{{ c }}</i>{% endfor %}").unwrap();
+    let output = render(&chars, &TemplateContext::new().html("body", &body)).unwrap();
+    assert!(!output.contains("<p"), "{output}");
+    assert!(output.contains("&lt;"), "{output}");
+    assert_eq!(check_source(&output), Ok(()), "{output}");
+    let previous =
+        one("{% for item in items %}<p title=\"{{ loop.previtem }}\">x</p>{% endfor %}").unwrap();
+    let items = TemplateContext::new().list(
+        "items",
+        vec![
+            TemplateContext::new().text("a", "1"),
+            TemplateContext::new().text("a", "2"),
+        ],
+    );
+    assert!(render(&previous, &items).is_err());
+}
+
+#[test]
 fn second_re_review_bypasses_are_refused() {
     // Second re-review P0-12, H1: after `title/` the browser starts a new attribute named `=`,
     // so the value is no longer quoted and a title could add attributes. `/` inside a tag is
@@ -880,8 +910,18 @@ fn second_re_review_bypasses_are_refused() {
     ] {
         assert!(one(source).is_err(), "{source:?}");
     }
+    // re-review of the fixes: `/` and RCDATA
+    for source in [
+        "<title/><img src=x onerror=alert(1)></title>",
+        "<p/{{ t }}>x</p>",
+        "<p/{% if a %}>x</p>{% endif %}",
+    ] {
+        assert!(one(source).is_err(), "{source:?}");
+    }
     // what stays allowed
     for source in [
+        "</p/>",
+        "<p class=a/>x</p>",
         "<br/>",
         "<br />",
         "<p class=\"a\" />",

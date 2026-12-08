@@ -8,6 +8,20 @@
 
 SET LOCAL ROLE bastion_migrate;
 
+-- Bestehende Seiten erfüllen die Regel schon (sonst bricht die Migration ab).
+DO $check$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM bastion.pages p
+    WHERE p.parent_id IS NULL AND NOT EXISTS (
+      SELECT 1 FROM bastion.sites s WHERE s.site_id = p.site_id AND s.root_page = p.page_id
+    )
+  ) THEN
+    RAISE EXCEPTION 'pages without parent that are not the root of their site exist';
+  END IF;
+END
+$check$;
+
 CREATE FUNCTION bastion.page_root_check() RETURNS trigger
   LANGUAGE plpgsql
   SET search_path = pg_catalog

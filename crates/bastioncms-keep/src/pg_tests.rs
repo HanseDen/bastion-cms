@@ -1207,7 +1207,7 @@ async fn operator_creates_sites_once_and_audited() {
         Err(StoreError::UnknownSite)
     );
     assert_eq!(audit_count(site).await, 1);
-    assert_eq!(audit_sources(site).await, [vec!["mason:cli".to_owned()]]);
+    assert_eq!(audit_sources(site).await, [vec!["mason-cli".to_owned()]]);
     // the application roles cannot create sites
     let backend = pool(&setup.backend, 1).await;
     let other = SiteId::new(NEXT_SITE.fetch_add(1, Ordering::Relaxed));
@@ -1260,7 +1260,7 @@ async fn created_pages_carry_audit_sources_and_no_extra_roots_exist() {
         })
         .await
         .unwrap();
-    assert_eq!(audit_sources(site).await, [vec!["mason:cli".to_owned()]]);
+    assert_eq!(audit_sources(site).await, [vec!["mason-cli".to_owned()]]);
     let too_many: Vec<AuditSource> = (0..=MAX_AUDIT_SOURCES)
         .map(|n| AuditSource::new("ext", &format!("f{n}")).unwrap())
         .collect();
