@@ -640,6 +640,41 @@ Gefundene Abweichungen, offen:
   Speicher-Stores gebunden; mit PostgreSQL laufen Hooks noch nicht. Lösung: ein gemeinsamer
   Transaktions-Trait in Keep, den beide Stores implementieren (Entscheidung, ggf. ADR).
 
+## Entscheidungen und Freigaben vor Nacht 3 (2026-12-10)
+
+Reihenfolge: P0-18 → P0-19 → P0-14 → P0-16 → P0-17 → P0-15.
+
+| Punkt | Entscheidung |
+|---|---|
+| Gemeinsamer Store-Vertrag | ja, ADR 0010 (vorgeschlagen) → P0-18 |
+| Sites anlegen | System-Permission `site.create`, Rolle `bastion_setup`, ADR 0011 (vorgeschlagen) → P0-19 |
+| Mason-Policy | bleibt bis Phase 1 selbst gebaut; im Ergebnis-ADR (P0-15) festhalten |
+| Theme in Kubernetes | Theme liegt im Image; `load_dir` lehnt Symlinks weiter ab (P0-16) |
+| Bedingte Attribute | vorerst nicht; kontextzusammenführender Linter ist ein Phase-1-Thema |
+| Freigaben | `cargo-fuzz`/`libfuzzer-sys` in eigenem Fuzz-Workspace, `scripts/fuzz.sh` (P0-14); sqlx-Feature `tls-rustls` (P0-16, C-Code der TLS-Kette vor dem Eintrag prüfen); Compose, Helm-Chart, CloudNativePG, Valkey, NetworkPolicies, Skripte unter `scripts/` (P0-16); externes Lasttest-Werkzeug ohne Crate-Abhängigkeit (P0-17) |
+
+### ☐ P0-18 Keep: gemeinsamer Vertrag der Stores (ADR 0010)
+
+**Ziel:** Ein schmaler Trait in Keep (`authorize`, `tree`, `policy`, `save_page` mit
+`expected`, `create_page`), den beide Stores erfüllen. Der Speicher-Store bekommt
+optimistisches Sperren; die Hook-Pipeline von Casemate wird asynchron und läuft mit beiden
+Stores (Hooks in `block_in_place`, Ablehnung auf Single-Thread-Laufzeit).
+
+**Abnahme:** Vertragstest ohne `OPTIMISTIC_LOCKING`-Ausnahme grün für beide Stores; Pipeline-Tests
+(Accept, Reject, Enrich, Hook-Fehler, Firewall) laufen gegen PostgreSQL; Regressionstest, dass
+der Speicher-Store nicht mehr still überschreibt; Benchmark der Pipeline gegen ADR 0002.
+
+### ☐ P0-19 Keep, Warden, Mason: Sites anlegen mit Token (ADR 0011)
+
+**Ziel:** `ResourceRef::Installation`, `Scope::Installation`, Permission `CreateSite`;
+`create_site` verlangt `Authorized<CreateSite>`; Migration für die Rolle `bastion_setup`. Mason:
+`create-site` über die neue Rolle; `execute` nach Verantwortung zerlegen (Argumente parsen,
+Policy, Ablauf; CLAUDE.md, Code-Struktur, S).
+
+**Abnahme:** `compile_fail` für `create_site` ohne Token; `Scope::Installation` deckt keine Site
+und keine Seite (Property-Test); `bastion_setup` kann keine Tabellen ändern, kein Audit ändern,
+keine fremde Site lesen; `bastion_backend` kann keine Site anlegen.
+
 ### ☐ P0-14 Fuzzing
 
 **Ziel:** `cargo-fuzz`-Targets für `validate_plain_text`, Link-Parsing, Rich-Text-Renderer,
