@@ -646,8 +646,8 @@ Reihenfolge: P0-18 → P0-19 → P0-14 → P0-16 → P0-17 → P0-15.
 
 | Punkt | Entscheidung |
 |---|---|
-| Gemeinsamer Store-Vertrag | ja, ADR 0010 (vorgeschlagen) → P0-18 |
-| Sites anlegen | System-Permission `site.create`, Rolle `bastion_setup`, ADR 0011 (vorgeschlagen) → P0-19 |
+| Gemeinsamer Store-Vertrag | ja, ADR 0010 (angenommen) → P0-18 |
+| Sites anlegen | System-Permission `site.create`, Rolle `bastion_setup`, ADR 0011 (angenommen) → P0-19 |
 | Mason-Policy | bleibt bis Phase 1 selbst gebaut; im Ergebnis-ADR (P0-15) festhalten |
 | Theme in Kubernetes | Theme liegt im Image; `load_dir` lehnt Symlinks weiter ab (P0-16) |
 | Bedingte Attribute | vorerst nicht; kontextzusammenführender Linter ist ein Phase-1-Thema |

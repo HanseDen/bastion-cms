@@ -1,6 +1,6 @@
 # ADR 0011: Sites anlegen nur mit Autorisierung
 
-- **Status:** vorgeschlagen
+- **Status:** angenommen
 - **Datum:** 2026-12-10
 
 ## Kontext
