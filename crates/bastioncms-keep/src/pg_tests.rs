@@ -11,7 +11,8 @@ use std::fmt::Write;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{AuditSource, MAX_AUDIT_SOURCES, PgAdmin, PgContentStore, migrator};
+use super::{PgAdmin, PgContentStore, migrator};
+use crate::{AuditSource, MAX_AUDIT_SOURCES};
 use crate::StoreError;
 use bastioncms_domain::{PageId, PrincipalId, ResourceRef, SiteId};
 use bastioncms_keep_read::{LocalPool, PageReader, begin_for_site};
@@ -1124,7 +1125,19 @@ struct PgContract {
 }
 
 impl crate::contract::Contract for PgContract {
-    const OPTIMISTIC_LOCKING: bool = true;
+    async fn create(
+        &mut self,
+        principal: PrincipalId,
+        parent: PageId,
+        page: PageId,
+    ) -> Result<crate::Revision, StoreError> {
+        let site = self.site;
+        self.store
+            .transaction(site, async |tx| {
+                crate::contract::create_via(tx, (site, principal, parent), page).await
+            })
+            .await
+    }
 
     async fn save(
         &mut self,
@@ -1133,17 +1146,12 @@ impl crate::contract::Contract for PgContract {
         input: PageInput,
         expected: Option<crate::Revision>,
     ) -> Result<crate::Revision, StoreError> {
-        save(
-            &self.store,
-            self.site,
-            principal,
-            page,
-            input,
-            expected.map(crate::Revision::get),
-            &[],
-        )
-        .await
-        .map(crate::Revision)
+        let site = self.site;
+        self.store
+            .transaction(site, async |tx| {
+                crate::contract::save_via(tx, (site, principal, page), input, expected).await
+            })
+            .await
     }
 
     async fn title(&self, page: PageId) -> Option<String> {

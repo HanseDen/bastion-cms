@@ -127,16 +127,22 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+mod audit_source;
+mod page_transaction;
 mod pg;
 
-pub use pg::{AuditSource, MAX_AUDIT_SOURCES, PgAdmin, PgContentStore, PgTransaction, migrator};
+pub use audit_source::{AuditSource, MAX_AUDIT_SOURCES};
+pub use page_transaction::PageTransaction;
+pub use pg::{PgAdmin, PgContentStore, PgTransaction, migrator};
 
 use bastioncms_domain::{PageId, PageTree, PrincipalId, ResourceRef, SiteId, TreeVersion};
 use bastioncms_portcullis::{LinkTarget, PageRecord, PageSchema, Validated};
 use bastioncms_warden::{
-    Authorized, Brand, DecisionBasis, Denied, EditContent, MovePage, Permission, PolicyEngine,
-    PolicyVersion, with_brand,
+    Authorized, Brand, CreatePage, DecisionBasis, Denied, EditContent, MovePage, Permission,
+    PolicyEngine, PolicyVersion, with_brand, with_brand_async,
 };
+
+use crate::audit_source::source_names;
 
 /// Monotonically increasing revision number of a stored value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -260,6 +266,11 @@ pub enum AuditAction {
         /// Who requested the move.
         requested_by: PrincipalId,
     },
+    /// An empty page was created below `parent`.
+    CreatePage {
+        /// The parent of the new page.
+        parent: PageId,
+    },
     /// A site was registered (setup).
     AddSite,
     /// A site was switched to four eyes for moves (setup).
@@ -288,6 +299,8 @@ pub struct AuditEntry {
     pub revision: Revision,
     /// Policy version the authorization was based on.
     pub policy_version: PolicyVersion,
+    /// Where the change came from beyond the principal (extensions and fields, the CLI).
+    pub sources: Vec<AuditSource>,
 }
 
 /// Errors of the store.
@@ -419,6 +432,7 @@ impl InMemoryContentStore {
         // them if the installation setting is relaxed later
         self.four_eyes_sites.insert(site);
         self.audit.push(AuditEntry {
+            sources: Vec::new(),
             principal: by,
             permission: "setup.require_move_review",
             resource: Some(ResourceRef::Site(site)),
@@ -460,6 +474,7 @@ impl InMemoryContentStore {
         let revision = self.next_revision()?;
         self.trees.insert(site, tree);
         self.audit.push(AuditEntry {
+            sources: Vec::new(),
             principal: by,
             permission: "setup.add_site",
             resource: Some(ResourceRef::Site(site)),
@@ -499,6 +514,7 @@ impl InMemoryContentStore {
         self.policy = policy;
         // the cause is recorded before its consequences
         self.audit.push(AuditEntry {
+            sources: Vec::new(),
             principal: by,
             permission: "setup.replace_policy",
             resource: None,
@@ -534,6 +550,37 @@ impl InMemoryContentStore {
             };
             f(&mut tx)
         });
+        if result.is_ok() {
+            let last_revision = self.last_revision;
+            *self = working;
+            self.last_revision = last_revision;
+        }
+        result
+    }
+
+    /// [`InMemoryContentStore::transaction`] for asynchronous work, such as the hook pipeline
+    /// of Casemate, which runs against both stores (ADR 0010). Same guarantees: the copy
+    /// replaces the store only if `f` returns `Ok`.
+    ///
+    /// # Errors
+    ///
+    /// Whatever `f` returns.
+    pub async fn transaction_async<R, E>(
+        &mut self,
+        f: impl for<'b> AsyncFnOnce(&mut Transaction<'b, '_>) -> Result<R, E>,
+    ) -> Result<R, E> {
+        let mut working = self.clone();
+        let revisions = &mut self.last_revision;
+        let result = with_brand_async(async |brand| {
+            let mut tx = Transaction {
+                store: &mut working,
+                revisions,
+                brand,
+                requested_here: BTreeSet::new(),
+            };
+            f(&mut tx).await
+        })
+        .await;
         if result.is_ok() {
             let last_revision = self.last_revision;
             *self = working;
@@ -691,6 +738,7 @@ impl InMemoryContentStore {
             let revision = next_revision(counter)?;
             self.move_requests.remove(&id);
             self.audit.push(AuditEntry {
+                sources: Vec::new(),
                 principal: by,
                 // not a permission the principal used on that page: the store acted
                 permission: "system.lapse_move",
@@ -725,7 +773,18 @@ impl InMemoryContentStore {
         action: AuditAction,
         revision: Revision,
     ) {
+        self.audit_with_sources(auth, action, revision, Vec::new());
+    }
+
+    fn audit_with_sources<P: Permission>(
+        &mut self,
+        auth: &Authorized<'_, P>,
+        action: AuditAction,
+        revision: Revision,
+        sources: Vec<AuditSource>,
+    ) {
         self.audit.push(AuditEntry {
+            sources,
             principal: auth.principal(),
             permission: P::NAME,
             resource: Some(auth.resource()),
@@ -858,23 +917,48 @@ impl<'b> Transaction<'b, '_> {
         &self.store.policy
     }
 
-    /// Stores the record of the page the token was issued for.
+    /// Stores the record of the page the token was issued for. `expected` is the revision
+    /// the editor started from (`None` for a page that was never saved).
     ///
     /// # Errors
     ///
-    /// Any [`StoreError`] from the re-check of the token, [`StoreError::SiteMismatch`],
-    /// [`StoreError::StaleSchema`], [`StoreError::UnknownLinkTarget`],
-    /// [`StoreError::SlugTaken`] or [`StoreError::RevisionOverflow`]. On error nothing is
-    /// written and no audit entry is created.
+    /// As [`Transaction::save_page_attributed`].
     pub fn save_page(
         &mut self,
         auth: &Authorized<'b, EditContent>,
         record: Validated<PageRecord>,
+        expected: Option<Revision>,
     ) -> Result<Revision, StoreError> {
+        self.save_page_attributed(auth, record, expected, &[])
+    }
+
+    /// Stores the record of the page the token was issued for, recording in the audit entry
+    /// where the change came from.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::TooManySources`]; any [`StoreError`] from the re-check of the token,
+    /// [`StoreError::SiteMismatch`], [`StoreError::StaleSchema`],
+    /// [`StoreError::UnknownLinkTarget`]; [`StoreError::Conflict`] if the page was saved since
+    /// `expected` (ADR 0010: no silent overwrite); [`StoreError::SlugTaken`] or
+    /// [`StoreError::RevisionOverflow`]. On error nothing is written and no audit entry is
+    /// created.
+    pub fn save_page_attributed(
+        &mut self,
+        auth: &Authorized<'b, EditContent>,
+        record: Validated<PageRecord>,
+        expected: Option<Revision>,
+        sources: &[AuditSource],
+    ) -> Result<Revision, StoreError> {
+        source_names(sources)?;
         let (site, page) = self.store.verify(auth)?;
         let record = record.into_inner();
         let tree = self.store.trees.get(&site).ok_or(StoreError::UnknownSite)?;
         check_record(&record, &self.store.schema, tree)?;
+        let current = self.store.pages.get(&(site, page)).map(|(revision, _)| *revision);
+        if current != expected {
+            return Err(StoreError::Conflict);
+        }
         let parent = tree.parent(page);
         if self
             .store
@@ -884,7 +968,63 @@ impl<'b> Transaction<'b, '_> {
         }
         let revision = next_revision(self.revisions)?;
         self.store.pages.insert((site, page), (revision, record));
-        self.store.audit(auth, AuditAction::SavePage, revision);
+        self.store
+            .audit_with_sources(auth, AuditAction::SavePage, revision, sources.to_vec());
+        Ok(revision)
+    }
+
+    /// Creates an empty page below the token's page (the parent). The site's tree changes,
+    /// so tokens issued before no longer match it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Transaction::create_page_attributed`].
+    pub fn create_page(
+        &mut self,
+        auth: &Authorized<'b, CreatePage>,
+        page: PageId,
+    ) -> Result<Revision, StoreError> {
+        self.create_page_attributed(auth, page, &[])
+    }
+
+    /// [`Transaction::create_page`], recording in the audit entry where the change came from.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::TooManySources`]; any [`StoreError`] from the re-check of the token;
+    /// [`StoreError::TreeRefused`] if the page exists or the tree would grow too deep or too
+    /// large; [`StoreError::RevisionOverflow`]. On error nothing changes.
+    pub fn create_page_attributed(
+        &mut self,
+        auth: &Authorized<'b, CreatePage>,
+        page: PageId,
+        sources: &[AuditSource],
+    ) -> Result<Revision, StoreError> {
+        source_names(sources)?;
+        let (site, parent) = self.store.verify(auth)?;
+        let mut tree = self
+            .store
+            .trees
+            .get(&site)
+            .ok_or(StoreError::UnknownSite)?
+            .clone();
+        tree.insert(page, parent)
+            .map_err(|_| StoreError::TreeRefused)?;
+        // one number for the page, one for each move request that lapses with the tree
+        // change (ADR 0009)
+        ensure_revisions(
+            *self.revisions,
+            self.store.move_requests.len().saturating_add(1),
+        )?;
+        let revision = next_revision(self.revisions)?;
+        self.store.trees.insert(site, tree);
+        self.store.audit_with_sources(
+            auth,
+            AuditAction::CreatePage { parent },
+            revision,
+            sources.to_vec(),
+        );
+        self.store.lapse_stale(auth.principal(), self.revisions)?;
         Ok(revision)
     }
 
@@ -1282,6 +1422,11 @@ mod tests {
         ResourceRef::Page(SITE, id)
     }
 
+    /// The stored revision of `id` on the test site, as an editor would have read it.
+    fn current(tx: &Transaction<'_, '_>, id: PageId) -> Option<Revision> {
+        tx.store.pages.get(&(SITE, id)).map(|(revision, _)| *revision)
+    }
+
     fn save(
         store: &mut InMemoryContentStore,
         principal: PrincipalId,
@@ -1292,7 +1437,8 @@ mod tests {
             let auth = tx
                 .authorize::<EditContent>(principal, page(target))
                 .map_err(|_| StoreError::NotPermitted)?;
-            tx.save_page(&auth, record)
+            let expected = current(tx, target);
+            tx.save_page(&auth, record, expected)
         })
     }
 
@@ -1333,6 +1479,7 @@ mod tests {
         assert_eq!(
             content_audit(&store),
             vec![&AuditEntry {
+                sources: Vec::new(),
                 principal: EDITOR,
                 permission: "content.edit",
                 resource: Some(page(PRESSE_2026)),
@@ -1430,7 +1577,7 @@ mod tests {
             let auth = tx.authorize::<EditContent>(EDITOR, page(PRESSE)).unwrap();
             // a token that outlived a policy change is refused by the re-check
             tx.store.policy = PolicyEngine::new(PolicyVersion::new(2), site_editor());
-            tx.save_page(&auth, record("x"))
+            tx.save_page(&auth, record("x"), None)
         });
         assert_eq!(result, Err(StoreError::StalePolicy));
         assert!(content_audit(&store).is_empty());
@@ -1679,7 +1826,7 @@ mod tests {
             let mv = tx.authorize::<MovePage>(EDITOR, page(KARRIERE)).unwrap();
             let target = tx.authorize::<MovePage>(EDITOR, page(PRESSE)).unwrap();
             tx.move_page(&mv, &target)?;
-            tx.save_page(&edit, record("nachher"))
+            tx.save_page(&edit, record("nachher"), None)
         });
         assert_eq!(result, Err(StoreError::StaleTree));
         assert_eq!(store.tree(SITE).unwrap().parent(KARRIERE), Some(ROOT));
@@ -2233,7 +2380,7 @@ mod tests {
         let mut store = store_with(site_editor());
         let result: Result<(), StoreError> = store.transaction(|tx| {
             let auth = tx.authorize::<EditContent>(EDITOR, page(PRESSE)).unwrap();
-            tx.save_page(&auth, record("erst"))?;
+            tx.save_page(&auth, record("erst"), None)?;
             Err(StoreError::StaleSchema)
         });
         assert!(result.is_err());
@@ -2248,7 +2395,7 @@ mod tests {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = store.transaction(|tx| {
                 let auth = tx.authorize::<EditContent>(EDITOR, page(PRESSE)).unwrap();
-                tx.save_page(&auth, record("halb"))?;
+                tx.save_page(&auth, record("halb"), None)?;
                 assert!(!hook_fails, "hook failed");
                 Ok::<(), StoreError>(())
             });
@@ -2268,7 +2415,7 @@ mod tests {
         let mut store = store_with(site_editor());
         let lost: Result<(), StoreError> = store.transaction(|tx| {
             let auth = tx.authorize::<EditContent>(EDITOR, page(PRESSE)).unwrap();
-            tx.save_page(&auth, record("a"))?;
+            tx.save_page(&auth, record("a"), None)?;
             Err(StoreError::StaleSchema)
         });
         assert!(lost.is_err());
