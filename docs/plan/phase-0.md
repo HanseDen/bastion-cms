@@ -652,8 +652,9 @@ Reihenfolge: P0-18 → P0-19 → P0-14 → P0-16 → P0-17 → P0-15.
 | Theme in Kubernetes | Theme liegt im Image; `load_dir` lehnt Symlinks weiter ab (P0-16) |
 | Bedingte Attribute | vorerst nicht; kontextzusammenführender Linter ist ein Phase-1-Thema |
 | TLS zur Datenbank | rustls mit `ring` (`tls-rustls-ring-webpki`); vertraut wird nur der CA aus dem Secret (`sslrootcert`); C/ASM von `ring` vor dem Eintrag in `c-deps-allowlist.txt` prüfen |
-| Externe Quellen (P0-16) | offizielle Charts und Images, auf Version und Digest gepinnt: CloudNativePG-Operator, `ghcr.io/cloudnative-pg/postgresql`, `valkey/valkey`, `distroless/static:nonroot` |
-| Gatehouse-Image | statisch mit `x86_64-unknown-linux-musl`, lokal gebaut; Image enthält nur das Binary |
+| Externe Quellen (P0-16) | offizielle Charts und Images, auf Version und Digest gepinnt: CloudNativePG-Operator, `ghcr.io/cloudnative-pg/postgresql` (schlankste offizielle Variante), `valkey/valkey` (schlankste offizielle Variante) |
+| Gatehouse-Image | `FROM scratch`, nur das statische Binary (`x86_64-unknown-linux-musl`, lokal gebaut, `--locked`), `USER 65532:65532`; Build bricht ab, wenn das Binary nicht statisch ist. Kein CA-Bundle, kein `tzdata`, kein `passwd` im Image (TLS vertraut nur dem CA aus dem Secret) |
+| Lieferkette | `cargo auditable` bettet die Crate-Liste ins Binary ein; Scan mit `trivy` (Abbruch bei bekannten Schwachstellen), SBOM mit `syft`; Test, dass das Image genau eine Datei enthält, ohne Root läuft und außer `/tmp` nichts beschreibt. Signieren mit `cosign` und Prüfung per Admission-Policy erst in Phase 1 |
 | CI | keine Änderung an `.github/workflows/` in Nacht 3; Vorschläge im Abschlussbericht |
 | Ablauf | am Stück, ohne Pause nach P0-19 |
 | Freigaben | `cargo-fuzz`/`libfuzzer-sys` in eigenem Fuzz-Workspace, `scripts/fuzz.sh` (P0-14); sqlx-Feature `tls-rustls` (P0-16, C-Code der TLS-Kette vor dem Eintrag prüfen); Compose, Helm-Chart, CloudNativePG, Valkey, NetworkPolicies, Skripte unter `scripts/` (P0-16); externes Lasttest-Werkzeug ohne Crate-Abhängigkeit (P0-17) |
