@@ -596,6 +596,7 @@ PostgreSQL ist die einzige Quelle der Wahrheit für Inhalte, Revisionen, Session
 | `bastion_delivery` | nur `SELECT` auf Sichten mit veröffentlichten Inhalten | Delivery |
 | `bastion_backend` | Lesen und Schreiben auf Inhalte, Workspaces, Sessions; nur `INSERT` auf Audit | Backend |
 | `bastion_worker` | Outbox lesen und quittieren, Veröffentlichungs-Tabellen schreiben, Suchindex | Worker |
+| `bastion_setup` | Sites mit Wurzelseite anlegen und auditieren; besitzt keine Tabellen, umgeht RLS nicht (ADR 0011) | CLI (Mason, `create-site`) |
 | `bastion_migrate` | DDL, sonst nichts | Migrations-Job |
 
 **Schema-Prinzipien**

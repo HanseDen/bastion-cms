@@ -133,7 +133,7 @@ mod pg;
 pub use audit_source::{AuditSource, MAX_AUDIT_SOURCES};
 pub use memory::{InMemoryContentStore, MAX_PENDING_MOVES, MoveRequestId, MoveReview, Transaction};
 pub use page_transaction::PageTransaction;
-pub use pg::{PgAdmin, PgContentStore, PgTransaction, migrator};
+pub use pg::{PgAdmin, PgContentStore, PgSetup, PgTransaction, migrator};
 
 use bastioncms_domain::{PageId, PageTree, PrincipalId, ResourceRef, SiteId};
 use bastioncms_portcullis::{LinkTarget, PageRecord, PageSchema};
@@ -341,6 +341,33 @@ fn check_record(
     Ok(())
 }
 
+/// Re-checks a token for the installation (ADR 0011) against the store's own policy: it
+/// must be for the installation, from the current policy version, decided on an installation
+/// grant, and that policy must still grant `P` on the installation (defence in depth, review
+/// P0-19, N1). The token is not bound to a site: within one unit of setup work it may create
+/// several sites.
+fn verify_installation_token<P: Permission>(
+    auth: &Authorized<'_, P>,
+    policy: &PolicyEngine,
+) -> Result<(), StoreError> {
+    if auth.resource() != ResourceRef::Installation {
+        return Err(StoreError::WrongResourceKind);
+    }
+    if auth.policy_version() != policy.version() {
+        return Err(StoreError::StalePolicy);
+    }
+    if auth.basis() != &DecisionBasis::Installation {
+        return Err(StoreError::BasisMismatch);
+    }
+    if !policy
+        .effective_installation_permissions(auth.principal())
+        .contains(P::NAME)
+    {
+        return Err(StoreError::NotPermitted);
+    }
+    Ok(())
+}
+
 /// Re-checks everything a token's decision rested on against the store's own policy and
 /// the authoritative tree of the token's site. Returns the token's site and page.
 fn verify_token<P: Permission>(
@@ -357,7 +384,7 @@ fn verify_token<P: Permission>(
     if auth.policy_version() != policy.version() {
         return Err(StoreError::StalePolicy);
     }
-    if auth.tree_version() != tree.version() {
+    if auth.tree_version() != Some(tree.version()) {
         return Err(StoreError::StaleTree);
     }
     if !tree.contains(page) {
@@ -386,7 +413,7 @@ mod tests {
 
     use super::*;
     use bastioncms_domain::TreeVersion;
-    use bastioncms_warden::{EditContent, Grant, Scope, with_brand};
+    use bastioncms_warden::{CreateSite, EditContent, Grant, Scope, with_brand};
 
     const SITE: SiteId = SiteId::new(1);
     const ROOT: PageId = PageId::new(1);
@@ -451,5 +478,46 @@ mod tests {
             StoreError::BasisMismatch.to_string(),
             "storage operation failed"
         );
+    }
+    #[test]
+    fn an_installation_token_is_rechecked_against_the_policy() {
+        // ADR 0011: as every other token, against the store's own policy
+        let grants = || {
+            vec![
+                Grant::new::<CreateSite>(EDITOR, Scope::Installation),
+                Grant::new::<CreateSite>(EDITOR, Scope::Site(SITE)),
+            ]
+        };
+        let current = PolicyEngine::new(PolicyVersion::new(2), grants());
+        let older = PolicyEngine::new(PolicyVersion::new(1), grants());
+        let site_tree = tree(&[]);
+        with_brand(|brand| {
+            let installation = current
+                .authorize_installation::<CreateSite>(brand, EDITOR)
+                .unwrap();
+            assert_eq!(verify_installation_token(&installation, &current), Ok(()));
+            assert_eq!(
+                verify_installation_token(&installation, &older),
+                Err(StoreError::StalePolicy)
+            );
+            // same version, but the grant is gone: refused (review P0-19, N1)
+            let without = PolicyEngine::new(PolicyVersion::new(2), Vec::new());
+            assert_eq!(
+                verify_installation_token(&installation, &without),
+                Err(StoreError::NotPermitted)
+            );
+            // a site token is no installation token, and vice versa
+            let on_site = current
+                .authorize::<CreateSite>(brand, &site_tree, EDITOR, ResourceRef::Site(SITE))
+                .unwrap();
+            assert_eq!(
+                verify_installation_token(&on_site, &current),
+                Err(StoreError::WrongResourceKind)
+            );
+            assert_eq!(
+                verify_token(&installation, &current, &site_tree),
+                Err(StoreError::WrongResourceKind)
+            );
+        });
     }
 }

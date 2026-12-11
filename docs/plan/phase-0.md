@@ -720,7 +720,7 @@ Offen (Phase 1, Chancery):
   (`created_pages_carry_audit_sources…`), in Casemate fehlt ein Audit-Leser ohne SQL.
 - `keep/src/pg.rs` liegt mit Doku bei rund 600 Zeilen (vorbestehend).
 
-### ☐ P0-19 Keep, Warden, Mason: Sites anlegen mit Token (ADR 0011)
+### ☑ P0-19 Keep, Warden, Mason: Sites anlegen mit Token (ADR 0011)
 
 **Ziel:** `ResourceRef::Installation`, `Scope::Installation`, Permission `CreateSite`;
 `create_site` verlangt `Authorized<CreateSite>`; Migration für die Rolle `bastion_setup`. Mason:
@@ -730,6 +730,47 @@ Policy, Ablauf; CLAUDE.md, Code-Struktur, S).
 **Abnahme:** `compile_fail` für `create_site` ohne Token; `Scope::Installation` deckt keine Site
 und keine Seite (Property-Test); `bastion_setup` kann keine Tabellen ändern, kein Audit ändern,
 keine fremde Site lesen; `bastion_backend` kann keine Site anlegen.
+
+**Ergebnis (2026-12-11):**
+
+- Domain/Warden: `ResourceRef::Installation` (`site()` liefert jetzt `Option<SiteId>`),
+  `Scope::Installation`, `DecisionBasis::Installation`, Permission `CreateSite`
+  (`site.create`), `PolicyEngine::authorize_installation` und
+  `effective_installation_permissions`. Tokens für die Installation tragen keine Baumversion
+  (`Authorized::tree_version()` ist jetzt `Option`). Property-Test: Installations-Grants decken
+  für keine Permission eine Site oder Seite; Site-Grants erreichen die Installation nicht.
+- Keep: `PgAdmin::new(pool, policy)`, `PgAdmin::setup` mit eigenem Brand, `PgSetup::authorize`
+  und `PgSetup::create_site(&Authorized<CreateSite>, …)`; `verify_installation_token` prüft
+  Ressource, Policy-Version und Basis erneut. Audit mit dem Principal des Tokens und
+  `site.create`. Setup liegt im eigenen Modul `pg/setup.rs`. `compile_fail` für
+  `create_site` ohne Token (E0061) und mit fremdem Token (E0308), Fehlergrund geprüft.
+- Migration 0004: Rolle `bastion_setup` (NOLOGIN, Prüfungen wie 0001) mit `INSERT` auf
+  `sites`, `pages (site_id, page_id, parent_id)` und `audit`, `SELECT` und
+  `UPDATE (tree_version)` auf `sites` (für den Trigger `page_created`). Tests: kann keine
+  Inhalte, kein Audit, keine Tabellen ändern, keine Inhalte oder Audit lesen, keine fremde Site
+  sehen oder anlegen; `bastion_backend` und `bastion_delivery` legen keine Sites an.
+- Mason: `create-site` über `bastion_setup` mit Token aus einer Installations-Policy; `execute`
+  zerlegt in `command.rs` (Argumente, ohne I/O), `policy.rs` (Phase-0-Policies) und `run.rs`
+  (Ablauf). Die Setup-Rolle kann keine Seiten anlegen oder speichern (Test).
+
+Security-Review: keine kritischen oder hohen Befunde. Behoben mit Regressionstests (ohne Fix
+rot): M1/M2 restriktive Policies für `bastion_setup` (nur Wurzelseiten, Baumversion nur 0 → 1,
+im Audit nur `add_site`/`site.create`), vorher konnte die Rolle fremden Sites ohne Audit Seiten
+anhängen und per Baumversion alle laufenden Token entwerten; L1 Mitgliedschaftsprüfung für alle
+vier Rollen in 0004; L2 Spaltenrechte auf `audit`; N1 `verify_installation_token` prüft auch,
+ob die Policy die Permission noch gewährt. Offen: N2 die Rolle wählt ihren RLS-Kontext selbst
+(wie die Anwendungsrollen, siehe 0001); die Grenze sind Token und Policies, nicht RLS. N3 Mason
+prüft nicht, als welche Rolle es verbunden ist (`create-site` funktioniert auch mit der
+Besitzer-Rolle); Prüfung von `current_user` in Keep wäre ein Phase-1-Punkt. Re-Review: R1
+(INSERT auf `sites` nur noch für `site_id`, `root_page`) behoben; R2 offen: Die Datenbank
+erzwingt den Audit-Eintrag nicht, mit dem rohen Zugang lässt sich eine Site ohne `add_site`
+anlegen oder ein zusätzlicher `add_site`-Eintrag schreiben. Grenze ist wie beim Backend der
+Zugang; erzwingen ließe es sich mit einem verzögerten Constraint-Trigger (Phase 1).
+
+Bewusst offen: Die Setup-Funktionen des Speicher-Stores (`add_site`, `replace_policy`,
+`require_move_review`) verlangen weiterhin kein Token; sie dienen nur als Referenz und in Tests.
+Ein Token für die Policy-Verwaltung gehört zur gespeicherten Policy in Phase 1. Betrieb (P0-16):
+Das Helm-Chart braucht ein weiteres Secret für `bastion_setup`.
 
 ### ☐ P0-14 Fuzzing
 

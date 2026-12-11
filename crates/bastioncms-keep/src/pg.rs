@@ -243,7 +243,7 @@ impl<'b> PgTransaction<'b, '_> {
         principal: PrincipalId,
         resource: ResourceRef,
     ) -> Result<Authorized<'b, P>, Denied> {
-        if resource.site() != self.tree.site() {
+        if resource.site() != Some(self.tree.site()) {
             return Err(Denied::NotPermitted);
         }
         self.store
@@ -487,84 +487,6 @@ async fn audit(
     Ok(Revision(from_db(revision)?))
 }
 
-/// Setup operations of the operator, through a pool of the role `bastion_migrate`.
-///
-/// # Security
-///
-/// Only the CLI (Mason) uses this; the application roles cannot create sites. Every
-/// operation is audited with the operator principal.
-#[derive(Debug)]
-pub struct PgAdmin {
-    pool: LocalPool,
-}
-
-impl PgAdmin {
-    /// Operator access through `pool` (role `bastion_migrate`).
-    #[must_use]
-    pub const fn new(pool: LocalPool) -> Self {
-        Self { pool }
-    }
-
-    /// Creates a site with its root page; `sources` go into the audit entry.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::SiteExists`] if the site exists; [`StoreError::UnknownSite`] for an
-    /// identifier beyond the database range; [`StoreError::TooManySources`];
-    /// [`StoreError::Database`].
-    pub async fn create_site(
-        &self,
-        by: PrincipalId,
-        site: SiteId,
-        root: PageId,
-        sources: &[AuditSource],
-    ) -> Result<Revision, StoreError> {
-        let sources = source_names(sources)?;
-        let mut tx = begin_for_site(self.pool.pool(), site)
-            .await
-            .map_err(|error| match error {
-                bastioncms_keep_read::ReadError::OutOfRange => StoreError::UnknownSite,
-                _ => StoreError::Database,
-            })?;
-        let (site, root, by) = (
-            to_db(site.get()).map_err(|_| StoreError::UnknownSite)?,
-            to_db(root.get())?,
-            to_db(by.get())?,
-        );
-        sqlx::query!(
-            "INSERT INTO bastion.sites (site_id, root_page) VALUES ($1, $2)",
-            site,
-            root
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(|error| match error {
-            sqlx::Error::Database(db) if db.is_unique_violation() => StoreError::SiteExists,
-            _ => StoreError::Database,
-        })?;
-        sqlx::query!(
-            "INSERT INTO bastion.pages (site_id, page_id, parent_id) VALUES ($1, $2, NULL)",
-            site,
-            root
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(database)?;
-        let revision = audit(
-            &mut tx,
-            site,
-            by,
-            "add_site",
-            "system.add_site",
-            root,
-            &sources,
-        )
-        .await?;
-        tx.commit().await.map_err(database)?;
-        Ok(revision)
-    }
-}
-
 /// Everything a page write sends to the database, converted before the first write.
 struct PageWrite {
     site: i64,
@@ -579,6 +501,10 @@ struct PageWrite {
     layout: String,
     sources: Vec<String>,
 }
+
+mod setup;
+
+pub use setup::{PgAdmin, PgSetup};
 
 #[cfg(test)]
 #[path = "pg_tests.rs"]

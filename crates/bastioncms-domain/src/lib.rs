@@ -86,14 +86,18 @@ pub enum ResourceRef {
     Site(SiteId),
     /// A single page of a site.
     Page(SiteId, PageId),
+    /// The installation as a whole, for actions outside any site, such as creating a site
+    /// (ADR 0011).
+    Installation,
 }
 
 impl ResourceRef {
-    /// Returns the site the resource belongs to.
+    /// Returns the site the resource belongs to; `None` for the installation.
     #[must_use]
-    pub const fn site(self) -> SiteId {
+    pub const fn site(self) -> Option<SiteId> {
         match self {
-            Self::Site(site) | Self::Page(site, _) => site,
+            Self::Site(site) | Self::Page(site, _) => Some(site),
+            Self::Installation => None,
         }
     }
 }
@@ -113,7 +117,8 @@ mod tests {
     #[test]
     fn resource_reports_its_site() {
         let site = SiteId::new(3);
-        assert_eq!(ResourceRef::Site(site).site(), site);
-        assert_eq!(ResourceRef::Page(site, PageId::new(42)).site(), site);
+        assert_eq!(ResourceRef::Site(site).site(), Some(site));
+        assert_eq!(ResourceRef::Page(site, PageId::new(42)).site(), Some(site));
+        assert_eq!(ResourceRef::Installation.site(), None);
     }
 }

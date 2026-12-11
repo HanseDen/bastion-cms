@@ -16,20 +16,22 @@
 //! - Every audit entry of the CLI carries the source `mason-cli`.
 //! - Database URLs (with passwords) are only read from files, never from arguments, which
 //!   other users of the machine could see in the process list. Only local hosts (until P0-16).
-//! - `migrate` and `create-site` need the role `bastion_migrate`; the others
-//!   `bastion_backend`.
+//! - `migrate` needs a role with DDL rights (the owner of the schema, `bastion_migrate`);
+//!   `create-site` the role `bastion_setup`, which owns nothing (ADR 0011), with a token for
+//!   the installation; the others `bastion_backend`.
 //! - Input files are size-limited and parsed into the strict page DTO.
 
 use std::path::Path;
 
-use bastioncms_domain::{PageId, PrincipalId, ResourceRef, SiteId};
-use bastioncms_keep::{AuditSource, PgAdmin, PgContentStore, Revision, StoreError, migrator};
+use bastioncms_keep::StoreError;
 use bastioncms_keep_read::{LocalPool, PgConnectOptions};
 use bastioncms_portcullis::{
-    DeploymentBase, PageInput, PageSchema, PageSchemaSpec, SchemaVersion, TextLimits, Untrusted,
-    validate_page,
+    DeploymentBase, PageSchema, PageSchemaSpec, SchemaVersion, TextLimits,
 };
-use bastioncms_warden::{CreatePage, EditContent, Grant, PolicyEngine, PolicyVersion, Scope};
+
+mod command;
+mod policy;
+mod run;
 
 /// Largest URL file in bytes.
 const MAX_URL_BYTES: u64 = 4096;
@@ -88,27 +90,12 @@ fn read_limited(path: &Path, max: u64) -> Result<String, MasonError> {
     Ok(text)
 }
 
-/// A service or operator principal: only from the reserved range, so the audit can tell a
-/// CLI action from a user's (review P0-13, M1).
-fn service(raw: &str) -> Result<PrincipalId, MasonError> {
-    let principal = PrincipalId::new(id(raw)?);
-    if principal.is_service() {
-        Ok(principal)
-    } else {
-        Err(MasonError::Usage)
-    }
-}
-
 async fn connect(url_file: &str) -> Result<LocalPool, MasonError> {
     let url = read_limited(Path::new(url_file), MAX_URL_BYTES)?;
     let options: PgConnectOptions = url.trim().parse().map_err(|_| MasonError::Connect)?;
     LocalPool::connect(options, 2)
         .await
         .map_err(|_| MasonError::Connect)
-}
-
-fn id(raw: &str) -> Result<u64, MasonError> {
-    raw.parse().map_err(|_| MasonError::Usage)
 }
 
 /// The page schema of phase 0 (one layout `standard`).
@@ -127,108 +114,13 @@ pub fn page_schema() -> PageSchema {
     )
 }
 
-/// The service principal may create and edit pages on the site, nothing else.
-///
-/// # Security
-///
-/// This policy is built by the CLI itself, so Warden's check here only binds the actions to
-/// the site and the reserved service principal; the actual boundary is the database
-/// credential (`bastion_backend`). Audit entries name the service principal and carry the
-/// source `mason-cli`. An authoritative, stored policy follows in phase 1.
-fn service_store(pool: LocalPool, service: PrincipalId, site: SiteId) -> PgContentStore {
-    PgContentStore::new(
-        pool,
-        PolicyEngine::new(
-            PolicyVersion::new(1),
-            vec![
-                Grant::new::<CreatePage>(service, Scope::Site(site)),
-                Grant::new::<EditContent>(service, Scope::Site(site)),
-            ],
-        ),
-        page_schema(),
-    )
-}
-
 /// Runs one command (`args` without the program name) and returns a line for the operator.
 ///
 /// # Errors
 ///
 /// [`MasonError`].
 pub async fn execute(args: &[&str]) -> Result<String, MasonError> {
-    match args {
-        ["migrate", url_file] => {
-            let pool = connect(url_file).await?;
-            migrator()
-                .run(pool.pool())
-                .await
-                .map_err(|_| MasonError::Migrate)?;
-            Ok("migrations applied".to_owned())
-        }
-        ["create-site", url_file, operator, site, root] => {
-            let admin = PgAdmin::new(connect(url_file).await?);
-            let revision = admin
-                .create_site(
-                    service(operator)?,
-                    SiteId::new(id(site)?),
-                    PageId::new(id(root)?),
-                    &[AuditSource::cli()],
-                )
-                .await?;
-            Ok(format!("site created (revision {})", revision.get()))
-        }
-        ["create-page", url_file, principal, site, parent, page] => {
-            let (service, site) = (service(principal)?, SiteId::new(id(site)?));
-            let (parent, page) = (PageId::new(id(parent)?), PageId::new(id(page)?));
-            let store = service_store(connect(url_file).await?, service, site);
-            let revision = store
-                .transaction(site, async |tx| {
-                    let auth = tx
-                        .authorize::<CreatePage>(service, ResourceRef::Page(site, parent))
-                        .map_err(|_| StoreError::NotPermitted)?;
-                    tx.create_page_attributed(&auth, page, &[AuditSource::cli()])
-                        .await
-                })
-                .await?;
-            Ok(format!("page created (revision {})", revision.get()))
-        }
-        [
-            "save-page",
-            url_file,
-            principal,
-            site,
-            page,
-            expected,
-            input_file,
-        ] => {
-            let (service, site) = (service(principal)?, SiteId::new(id(site)?));
-            let page = PageId::new(id(page)?);
-            let expected = match *expected {
-                "new" => None,
-                raw => Some(Revision::from_stored(id(raw)?)),
-            };
-            let text = read_limited(Path::new(input_file), MAX_INPUT_BYTES)?;
-            let input: PageInput = serde_json::from_str(&text).map_err(|_| MasonError::Input)?;
-            let store = service_store(connect(url_file).await?, service, site);
-            let schema = page_schema();
-            let result = store
-                .transaction(site, async |tx| {
-                    let auth = tx
-                        .authorize::<EditContent>(service, ResourceRef::Page(site, page))
-                        .map_err(|_| StoreError::NotPermitted)?;
-                    let Ok(record) = validate_page(Untrusted::new(input), &schema, tx.tree())
-                    else {
-                        return Ok(Err(MasonError::Firewall));
-                    };
-                    tx.save_page_attributed(&auth, record, expected, &[AuditSource::cli()])
-                        .await
-                        .map(Ok)
-                })
-                .await?;
-            let revision = result?;
-            Ok(format!("page saved (revision {})", revision.get()))
-        }
-        _ => Err(MasonError::Usage),
-    }
+    run::run(command::Command::parse(args)?).await
 }
 
 #[cfg(test)]

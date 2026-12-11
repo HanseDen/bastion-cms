@@ -1540,7 +1540,7 @@ mod saving_pg {
     use bastioncms_portcullis::{
         DeploymentBase, PageSchema, PageSchemaSpec, SchemaVersion, TextLimits,
     };
-    use bastioncms_warden::{CreatePage, EditContent};
+    use bastioncms_warden::{CreatePage, CreateSite, EditContent};
     use sqlx::Connection;
     use sqlx::postgres::PgConnectOptions;
     use std::str::FromStr;
@@ -1550,7 +1550,7 @@ mod saving_pg {
     const OPERATOR: PrincipalId = PrincipalId::new(1000);
 
     struct Setup {
-        migrate: PgConnectOptions,
+        operator: PgConnectOptions,
         backend: PgConnectOptions,
         delivery: PgConnectOptions,
     }
@@ -1587,7 +1587,7 @@ mod saving_pg {
                 // refuses that
                 sqlx::raw_sql(
                     "ALTER ROLE bastion_migrate NOLOGIN; ALTER ROLE bastion_backend NOLOGIN; \
-                     ALTER ROLE bastion_delivery NOLOGIN",
+                     ALTER ROLE bastion_delivery NOLOGIN; DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bastion_setup') THEN ALTER ROLE bastion_setup NOLOGIN; END IF; END $$",
                 )
                 .execute(&mut conn)
                 .await
@@ -1596,7 +1596,7 @@ mod saving_pg {
                 let admin_pool = LocalPool::connect(admin.clone(), 1).await.unwrap();
                 migrator().run(admin_pool.pool()).await.unwrap();
                 let password = random_hex(16);
-                for role in ["bastion_migrate", "bastion_backend", "bastion_delivery"] {
+                for role in ["bastion_migrate", "bastion_backend", "bastion_delivery", "bastion_setup"] {
                     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
                         "ALTER ROLE {role} LOGIN PASSWORD '{password}'"
                     )))
@@ -1606,7 +1606,7 @@ mod saving_pg {
                 }
                 let as_role = |role: &str| admin.clone().username(role).password(&password);
                 Setup {
-                    migrate: as_role("bastion_migrate"),
+                    operator: as_role("bastion_setup"),
                     backend: as_role("bastion_backend"),
                     delivery: as_role("bastion_delivery"),
                 }
@@ -1632,9 +1632,22 @@ mod saving_pg {
     async fn site() -> (SiteId, PgContentStore) {
         let setup = setup().await;
         let site = SiteId::new(NEXT_SITE.fetch_add(1, Ordering::Relaxed));
-        let admin = PgAdmin::new(LocalPool::connect(setup.migrate.clone(), 1).await.unwrap());
+        let admin = PgAdmin::new(
+            LocalPool::connect(setup.operator.clone(), 1).await.unwrap(),
+            PolicyEngine::new(
+                PolicyVersion::new(1),
+                vec![Grant::new::<CreateSite>(OPERATOR, Scope::Installation)],
+            ),
+        );
         admin
-            .create_site(OPERATOR, site, ROOT, &[AuditSource::cli()])
+            .setup(async |setup| {
+                let auth = setup
+                    .authorize::<CreateSite>(OPERATOR)
+                    .map_err(|_| StoreError::NotPermitted)?;
+                setup
+                    .create_site(&auth, site, ROOT, &[AuditSource::cli()])
+                    .await
+            })
             .await
             .unwrap();
         let store = PgContentStore::new(

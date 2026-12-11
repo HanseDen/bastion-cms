@@ -311,10 +311,9 @@ impl<'b> Transaction<'b, '_> {
         principal: PrincipalId,
         resource: ResourceRef,
     ) -> Result<Authorized<'b, P>, Denied> {
-        let tree = self
-            .store
-            .trees
-            .get(&resource.site())
+        let tree = resource
+            .site()
+            .and_then(|site| self.store.trees.get(&site))
             .ok_or(Denied::NotPermitted)?;
         self.store
             .policy

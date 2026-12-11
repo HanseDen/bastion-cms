@@ -90,7 +90,7 @@ mod success {
             // other test binaries may have given the roles login rights
             sqlx::raw_sql(
                 "ALTER ROLE bastion_migrate NOLOGIN; ALTER ROLE bastion_backend NOLOGIN; \
-                 ALTER ROLE bastion_delivery NOLOGIN",
+                 ALTER ROLE bastion_delivery NOLOGIN; DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bastion_setup') THEN ALTER ROLE bastion_setup NOLOGIN; END IF; END $$",
             )
             .execute(&mut conn)
             .await

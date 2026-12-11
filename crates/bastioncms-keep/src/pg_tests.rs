@@ -20,17 +20,19 @@ use bastioncms_portcullis::{
     DeploymentBase, PageInput, PageSchema, PageSchemaSpec, SchemaVersion, TextLimits, Untrusted,
     validate_page,
 };
-use bastioncms_warden::{CreatePage, EditContent, Grant, PolicyEngine, PolicyVersion, Scope};
+use bastioncms_warden::{
+    CreatePage, CreateSite, EditContent, Grant, PolicyEngine, PolicyVersion, Scope,
+};
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use sqlx::{Connection, PgConnection};
 use tokio::sync::OnceCell;
 
 struct Setup {
-    migrate: PgConnectOptions,
     password: String,
     admin: PgConnectOptions,
     backend: PgConnectOptions,
     delivery: PgConnectOptions,
+    operator: PgConnectOptions,
 }
 
 static SETUP: OnceCell<Setup> = OnceCell::const_new();
@@ -74,14 +76,14 @@ async fn setup() -> &'static Setup {
             // which the migration refuses (as it would for roles of another installation).
             sqlx::raw_sql(
                 "ALTER ROLE bastion_backend NOLOGIN; ALTER ROLE bastion_delivery NOLOGIN; \
-                 ALTER ROLE bastion_migrate NOLOGIN",
+                 ALTER ROLE bastion_migrate NOLOGIN; DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bastion_setup') THEN ALTER ROLE bastion_setup NOLOGIN; END IF; END $$",
             )
             .execute(&mut conn)
             .await
             .unwrap();
             migrator().run(&pool).await.unwrap();
             let password = random_hex(16);
-            for role in ["bastion_backend", "bastion_delivery", "bastion_migrate"] {
+            for role in ["bastion_backend", "bastion_delivery", "bastion_migrate", "bastion_setup"] {
                 sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
                     "ALTER ROLE {role} LOGIN PASSWORD '{password}'"
                 )))
@@ -91,10 +93,10 @@ async fn setup() -> &'static Setup {
             }
             let as_role = |role: &str| admin.clone().username(role).password(&password);
             Setup {
-                migrate: as_role("bastion_migrate"),
                 password: password.clone(),
                 backend: as_role("bastion_backend"),
                 delivery: as_role("bastion_delivery"),
+                operator: as_role("bastion_setup"),
                 admin,
             }
         })
@@ -622,7 +624,7 @@ async fn application_roles_own_nothing_and_cannot_bypass_rls() {
     .fetch_all(&admin)
     .await
     .unwrap();
-    assert_eq!(roles.len(), 3);
+    assert_eq!(roles.len(), 4);
     for role in &roles {
         assert!(
             !(role.superuser || role.bypass || role.createrole || role.createdb),
@@ -1274,6 +1276,50 @@ async fn migration_refuses_roles_with_dangerous_memberships() {
 }
 
 #[tokio::test]
+async fn the_setup_migration_refuses_members_among_application_roles() {
+    // Review P0-19, L1: 0004 may run long after 0001 created the other roles, so it checks
+    // their memberships again. Its checks run before any change; on the test cluster the
+    // roles can log in, so without the membership the login check would fire instead.
+    let _serial = ROLE_CHANGES.lock().await;
+    let setup = setup().await;
+    let admin = pool(&setup.admin, 1).await;
+    let sql = migrator()
+        .iter()
+        .find(|migration| migration.version == 4)
+        .unwrap()
+        .sql
+        .as_str()
+        .to_owned();
+    // returns the result, so that the membership is revoked before anything can panic
+    let run = async || {
+        let mut tx = admin.begin().await.unwrap();
+        let result = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.clone()))
+            .execute(&mut *tx)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        drop(tx);
+        result
+    };
+    sqlx::raw_sql("GRANT bastion_setup TO bastion_backend WITH INHERIT FALSE")
+        .execute(&admin)
+        .await
+        .unwrap();
+    let with_member = run().await;
+    sqlx::raw_sql("REVOKE bastion_setup FROM bastion_backend")
+        .execute(&admin)
+        .await
+        .unwrap();
+    let with_member = with_member.unwrap_err();
+    assert!(
+        with_member.contains("members of other roles"),
+        "{with_member}"
+    );
+    let without = run().await.unwrap_err();
+    assert!(without.contains("login right"), "{without}");
+}
+
+#[tokio::test]
 async fn migration_refuses_roles_that_can_already_log_in() {
     // Review P0-11, N2: after the setup migration this binary gave the roles the login right,
     // as an operator would; a migration of a further database must not take them over.
@@ -1364,40 +1410,213 @@ async fn the_postgres_store_fulfils_the_contract() {
 
 // --- setup operations (P0-13) -------------------------------------------------------------
 
+/// The setup access of the operator (role `bastion_setup`), whose policy grants
+/// `CreateSite` on the installation.
+async fn operator_admin() -> PgAdmin {
+    PgAdmin::new(
+        local(&setup().await.operator, 1).await,
+        PolicyEngine::new(
+            PolicyVersion::new(1),
+            vec![Grant::new::<CreateSite>(OPERATOR, Scope::Installation)],
+        ),
+    )
+}
+
+const OPERATOR: PrincipalId = PrincipalId::new(1000);
+
+/// Creates `site` as `principal` through the setup access.
+async fn create_site(
+    admin: &PgAdmin,
+    principal: PrincipalId,
+    site: SiteId,
+    sources: &[AuditSource],
+) -> Result<crate::Revision, StoreError> {
+    admin
+        .setup(async |setup| {
+            let auth = setup
+                .authorize::<CreateSite>(principal)
+                .map_err(|_| StoreError::NotPermitted)?;
+            setup
+                .create_site(&auth, site, PageId::new(1), sources)
+                .await
+        })
+        .await
+}
+
 #[tokio::test]
 async fn operator_creates_sites_once_and_audited() {
-    let setup = setup().await;
-    let admin = PgAdmin::new(local(&setup.migrate, 1).await);
+    let admin = operator_admin().await;
     let site = SiteId::new(NEXT_SITE.fetch_add(1, Ordering::Relaxed));
-    let operator = PrincipalId::new(1000);
     let cli = [AuditSource::cli()];
-    admin
-        .create_site(operator, site, PageId::new(1), &cli)
-        .await
-        .unwrap();
+    create_site(&admin, OPERATOR, site, &cli).await.unwrap();
     assert_eq!(
-        admin.create_site(operator, site, PageId::new(1), &[]).await,
+        create_site(&admin, OPERATOR, site, &[]).await,
         Err(StoreError::SiteExists)
     );
     assert_eq!(
-        admin
-            .create_site(operator, SiteId::new(u64::MAX), PageId::new(1), &[])
-            .await,
+        create_site(&admin, OPERATOR, SiteId::new(u64::MAX), &[]).await,
         Err(StoreError::UnknownSite)
     );
     assert_eq!(audit_count(site).await, 1);
     assert_eq!(audit_sources(site).await, [vec!["mason-cli".to_owned()]]);
-    // the application roles cannot create sites
-    let backend = pool(&setup.backend, 1).await;
-    let other = SiteId::new(NEXT_SITE.fetch_add(1, Ordering::Relaxed));
-    let mut tx = begin_for_site(&backend, other).await.unwrap();
+    let entry = sqlx::query!(
+        r#"SELECT principal AS "principal!", permission AS "permission!", action AS "action!"
+           FROM bastion.audit WHERE site_id = $1"#,
+        i64::try_from(site.get()).unwrap()
+    )
+    .fetch_one(&pool(&setup().await.admin, 1).await)
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            entry.principal,
+            entry.permission.as_str(),
+            entry.action.as_str()
+        ),
+        (1000, "site.create", "add_site")
+    );
+}
+
+#[tokio::test]
+async fn sites_are_created_only_with_an_installation_token() {
+    // ADR 0011: no token without a grant on the installation, not even with site rights
+    let other = PrincipalId::new(1001);
+    let admin = PgAdmin::new(
+        local(&setup().await.operator, 1).await,
+        PolicyEngine::new(
+            PolicyVersion::new(1),
+            vec![
+                Grant::new::<CreateSite>(OPERATOR, Scope::Installation),
+                Grant::new::<CreateSite>(other, Scope::Site(SiteId::new(1))),
+                Grant::new::<EditContent>(other, Scope::Installation),
+            ],
+        ),
+    );
+    let site = SiteId::new(NEXT_SITE.fetch_add(1, Ordering::Relaxed));
+    assert_eq!(
+        create_site(&admin, other, site, &[]).await,
+        Err(StoreError::NotPermitted)
+    );
+    let too_many = vec![AuditSource::cli(); MAX_AUDIT_SOURCES.saturating_add(1)];
+    assert_eq!(
+        create_site(&admin, OPERATOR, site, &too_many).await,
+        Err(StoreError::TooManySources)
+    );
+    assert_eq!(audit_count(site).await, 0);
+    // an installation grant for another permission yields only that permission's token; the
+    // re-check of stale or foreign tokens is tested in `tests` in lib.rs
+    let result = admin
+        .setup(async |setup| {
+            let auth = setup
+                .authorize::<EditContent>(other)
+                .map_err(|_| StoreError::NotPermitted)?;
+            Ok::<_, StoreError>(auth.resource())
+        })
+        .await;
+    assert_eq!(result, Ok(ResourceRef::Installation));
+}
+
+#[tokio::test]
+async fn the_operator_creates_sites_and_nothing_else() {
+    // ADR 0011: owns nothing, cannot change content, the audit or the schema, and sees only
+    // the site of its context
+    let setup = setup().await;
+    let admin = operator_admin().await;
+    let (mine, foreign) = (new_site().await, new_site().await);
+    let created = SiteId::new(NEXT_SITE.fetch_add(1, Ordering::Relaxed));
+    create_site(&admin, OPERATOR, created, &[]).await.unwrap();
+    let role = pool(&setup.operator, 1).await;
+    let id = |site: SiteId| i64::try_from(site.get()).unwrap();
+    for statement in [
+        "UPDATE bastion.pages SET title = 'x', slug = 'x', layout = 'x', revision = 1",
+        "UPDATE bastion.sites SET root_page = 2",
+        "DELETE FROM bastion.sites",
+        "DELETE FROM bastion.pages",
+        "UPDATE bastion.audit SET principal = 1",
+        "DELETE FROM bastion.audit",
+        "TRUNCATE bastion.audit",
+        "ALTER TABLE bastion.audit DISABLE TRIGGER ALL",
+        "ALTER TABLE bastion.sites NO FORCE ROW LEVEL SECURITY",
+        "SELECT title FROM bastion.pages",
+        "SELECT principal FROM bastion.audit",
+        "CREATE TABLE bastion.evil (x int)",
+        // review P0-19, M1/M2: no page below a root, no second root, no forged audit entry
+        "INSERT INTO bastion.pages (site_id, page_id, parent_id) \
+         SELECT site_id, 999, root_page FROM bastion.sites",
+        "INSERT INTO bastion.pages (site_id, page_id, parent_id) \
+         SELECT site_id, 998, NULL FROM bastion.sites",
+        "INSERT INTO bastion.audit (site_id, principal, action, permission, revision) \
+         SELECT site_id, 1, 'save_page', 'content.edit', 1 FROM bastion.sites",
+        // re-review P0-19, R1: an upsert does not reach an existing site
+        "INSERT INTO bastion.sites (site_id, root_page) SELECT site_id, 1 FROM bastion.sites \
+         ON CONFLICT (site_id) DO UPDATE SET tree_version = bastion.sites.tree_version + 1",
+        // review P0-19, L2: only the columns Keep writes
+        "INSERT INTO bastion.audit \
+         (site_id, principal, action, permission, revision, recorded_at) \
+         SELECT site_id, 1, 'add_site', 'site.create', 1, now() FROM bastion.sites",
+        "INSERT INTO bastion.audit OVERRIDING SYSTEM VALUE \
+         (id, site_id, principal, action, permission, revision) \
+         SELECT 1, site_id, 1, 'add_site', 'site.create', 1 FROM bastion.sites",
+    ] {
+        let mut tx = begin_for_site(&role, mine).await.unwrap();
+        let result = sqlx::raw_sql(statement).execute(&mut *tx).await;
+        assert!(result.is_err(), "{statement}");
+    }
+    // re-review P0-19, R1: a new site starts at tree version 0 (else it could be left
+    // without root and audit, or with a version that overflows)
+    let fresh = SiteId::new(NEXT_SITE.fetch_add(1, Ordering::Relaxed));
+    let mut tx = begin_for_site(&role, fresh).await.unwrap();
+    let preset = sqlx::query!(
+        "INSERT INTO bastion.sites (site_id, root_page, tree_version) VALUES ($1, 1, 5)",
+        id(fresh)
+    )
+    .execute(&mut *tx)
+    .await;
+    assert!(preset.is_err());
+    drop(tx);
+    // review P0-19, M1: the tree version of an existing site does not move (stale tokens)
+    let mut tx = begin_for_site(&role, mine).await.unwrap();
+    let bumped = sqlx::raw_sql("UPDATE bastion.sites SET tree_version = tree_version + 1")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(bumped.rows_affected(), 0);
+    drop(tx);
+    // other sites stay invisible within a site context (the role can choose its context;
+    // the boundary is the token and the policies above, review P0-19, N2)
+    let mut tx = begin_for_site(&role, mine).await.unwrap();
+    let visible = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "count!" FROM bastion.sites WHERE site_id = $1"#,
+        id(foreign)
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(visible, 0);
+    // a site of another context cannot be inserted either (RLS WITH CHECK)
     let insert = sqlx::query!(
         "INSERT INTO bastion.sites (site_id, root_page) VALUES ($1, 1)",
-        i64::try_from(other.get()).unwrap()
+        id(SiteId::new(NEXT_SITE.fetch_add(1, Ordering::Relaxed)))
     )
     .execute(&mut *tx)
     .await;
     assert!(insert.is_err());
+}
+
+#[tokio::test]
+async fn application_roles_cannot_create_sites() {
+    let setup = setup().await;
+    for role in [&setup.backend, &setup.delivery] {
+        let other = SiteId::new(NEXT_SITE.fetch_add(1, Ordering::Relaxed));
+        let mut tx = begin_for_site(&pool(role, 1).await, other).await.unwrap();
+        let insert = sqlx::query!(
+            "INSERT INTO bastion.sites (site_id, root_page) VALUES ($1, 1)",
+            i64::try_from(other.get()).unwrap()
+        )
+        .execute(&mut *tx)
+        .await;
+        assert!(insert.is_err());
+    }
 }
 
 async fn create(

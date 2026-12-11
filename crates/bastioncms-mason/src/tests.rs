@@ -5,6 +5,7 @@
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::str::FromStr;
 
+use bastioncms_domain::{PageId, SiteId};
 use bastioncms_keep_read::PageReader;
 use sqlx::Connection;
 
@@ -34,7 +35,7 @@ static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 struct Env {
     dir: std::path::PathBuf,
     admin: String,
-    migrate: String,
+    setup: String,
     backend: String,
     delivery: PgConnectOptions,
 }
@@ -74,7 +75,7 @@ async fn env() -> Env {
     // earlier test binaries may have given the roles login rights; the migration refuses that
     sqlx::raw_sql(
         "ALTER ROLE bastion_migrate NOLOGIN; ALTER ROLE bastion_backend NOLOGIN; \
-         ALTER ROLE bastion_delivery NOLOGIN",
+         ALTER ROLE bastion_delivery NOLOGIN; DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bastion_setup') THEN ALTER ROLE bastion_setup NOLOGIN; END IF; END $$",
     )
     .execute(&mut conn)
     .await
@@ -92,7 +93,12 @@ async fn env() -> Env {
     execute(&["migrate", &admin]).await.unwrap();
 
     let password = random_hex(16);
-    for role in ["bastion_migrate", "bastion_backend", "bastion_delivery"] {
+    for role in [
+        "bastion_migrate",
+        "bastion_backend",
+        "bastion_delivery",
+        "bastion_setup",
+    ] {
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "ALTER ROLE {role} LOGIN PASSWORD '{password}'"
         )))
@@ -102,7 +108,7 @@ async fn env() -> Env {
     }
     let as_role = |role: &str| admin_options.clone().username(role).password(&password);
     Env {
-        migrate: write_url(&dir, "migrate", &as_role("bastion_migrate"), &password),
+        setup: write_url(&dir, "setup", &as_role("bastion_setup"), &password),
         backend: write_url(&dir, "backend", &as_role("bastion_backend"), &password),
         delivery: as_role("bastion_delivery"),
         admin,
@@ -120,7 +126,7 @@ fn input_file(env: &Env, name: &str, json: &str) -> String {
 async fn site_pages_and_content_are_created_through_the_cli() {
     let _serial = SERIAL.lock().await;
     let env = env().await;
-    let out = execute(&["create-site", &env.migrate, OPERATOR, "1", "1"])
+    let out = execute(&["create-site", &env.setup, OPERATOR, "1", "1"])
         .await
         .unwrap();
     assert!(out.starts_with("site created"));
@@ -190,19 +196,44 @@ async fn site_pages_and_content_are_created_through_the_cli() {
 }
 
 #[tokio::test]
+async fn the_setup_role_creates_sites_only() {
+    // ADR 0011: the role for sites owns nothing and cannot touch pages
+    let _serial = SERIAL.lock().await;
+    let env = env().await;
+    execute(&["create-site", &env.setup, OPERATOR, "1", "1"])
+        .await
+        .unwrap();
+    // the setup role cannot create or save pages: its policy hides existing sites from the
+    // row lock (review P0-19, M1), so the store does not even find the site
+    assert_eq!(
+        execute(&["create-page", &env.setup, SERVICE, "1", "1", "5"]).await,
+        Err(MasonError::Store(StoreError::UnknownSite))
+    );
+    let page = input_file(
+        &env,
+        "setup-page.json",
+        r#"{"title":"T","slug":"t","teaser":null,"link":null,"layout":"standard"}"#,
+    );
+    assert_eq!(
+        execute(&["save-page", &env.setup, SERVICE, "1", "1", "new", &page]).await,
+        Err(MasonError::Store(StoreError::UnknownSite))
+    );
+}
+
+#[tokio::test]
 async fn the_cli_refuses_bad_input_and_wrong_roles() {
     let _serial = SERIAL.lock().await;
     let env = env().await;
-    execute(&["create-site", &env.migrate, OPERATOR, "1", "1"])
+    execute(&["create-site", &env.setup, OPERATOR, "1", "1"])
         .await
         .unwrap();
-    // the backend role cannot create sites
+    // the backend role cannot create sites (ADR 0011)
     assert_eq!(
         execute(&["create-site", &env.backend, OPERATOR, "2", "1"]).await,
         Err(MasonError::Store(StoreError::Database))
     );
     assert_eq!(
-        execute(&["create-site", &env.migrate, OPERATOR, "1", "1"]).await,
+        execute(&["create-site", &env.setup, OPERATOR, "1", "1"]).await,
         Err(MasonError::Store(StoreError::SiteExists))
     );
     // firewall: a script URL; strict DTO: unknown field; size limit
@@ -246,7 +277,7 @@ async fn the_cli_refuses_bad_input_and_wrong_roles() {
     for args in [
         &["frobnicate"][..],
         &["migrate"],
-        &["create-site", &env.migrate, "x", "1", "1"],
+        &["create-site", &env.setup, "x", "1", "1"],
         &["save-page", &env.backend, SERVICE, "1", "1", "maybe", &evil],
     ] {
         assert_eq!(execute(args).await, Err(MasonError::Usage), "{args:?}");
@@ -265,7 +296,7 @@ async fn the_cli_refuses_bad_input_and_wrong_roles() {
         Err(MasonError::Usage)
     );
     assert_eq!(
-        execute(&["create-site", &env.migrate, "42", "3", "1"]).await,
+        execute(&["create-site", &env.setup, "42", "3", "1"]).await,
         Err(MasonError::Usage)
     );
     let remote = input_file(&env, "remote", "postgres://u:p@10.0.0.5/db");

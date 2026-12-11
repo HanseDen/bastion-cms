@@ -173,6 +173,8 @@ permissions! {
     MovePage => "page.move",
     /// Create a page below a page (the permission is checked on the parent).
     CreatePage => "page.create",
+    /// Create a site (granted only on the installation, ADR 0011).
+    CreateSite => "site.create",
 }
 
 /// Marker for an invariant lifetime: `'b` can neither grow nor shrink.
@@ -250,14 +252,15 @@ pub async fn with_brand_async<R>(f: impl for<'b> AsyncFnOnce(Brand<'b>) -> R) ->
 ///
 /// # Security
 ///
-/// Only [`PolicyEngine::authorize`] creates this type. It is intentionally not
+/// Only [`PolicyEngine::authorize`] and [`PolicyEngine::authorize_installation`] create this
+/// type. It is intentionally not
 /// `Clone`, `Copy`, `Default`, `Serialize` or `Deserialize`.
 #[derive(Debug)]
 #[must_use = "an authorization token is useless unless it is passed to the action it authorizes"]
 pub struct Authorized<'b, P: Permission> {
     principal: PrincipalId,
     resource: ResourceRef,
-    tree_version: TreeVersion,
+    tree_version: Option<TreeVersion>,
     policy_version: PolicyVersion,
     basis: DecisionBasis,
     _brand: Invariant<'b>,
@@ -283,7 +286,7 @@ impl<P: Permission> Authorized<'_, P> {
     ///
     /// A store must refuse the action if the current tree version differs (ADR 0007).
     #[must_use]
-    pub const fn tree_version(&self) -> TreeVersion {
+    pub const fn tree_version(&self) -> Option<TreeVersion> {
         self.tree_version
     }
 
@@ -328,6 +331,8 @@ pub enum DecisionBasis {
     /// A subtree rule: the chain of pages from the resource up to the top of the granted
     /// subtree, both inclusive. Each page's successor in the chain is its parent.
     Subtree(Vec<PageId>),
+    /// A rule on the installation (ADR 0011); no tree was consulted.
+    Installation,
 }
 
 /// Version of a policy (grants, roles and assignments). Supplied by whoever loads the
@@ -397,6 +402,9 @@ pub enum Scope {
     Page(SiteId, PageId),
     /// A page and everything below it in the page tree.
     Subtree(SiteId, PageId),
+    /// The installation itself, for actions outside any site (ADR 0011). Covers only
+    /// [`ResourceRef::Installation`], never a site or a page.
+    Installation,
 }
 
 impl Scope {
@@ -404,7 +412,7 @@ impl Scope {
     /// Errors of the tree count as "not covered".
     fn covers(self, resource: ResourceRef, tree: &PageTree) -> Option<DecisionBasis> {
         match (self, resource) {
-            (Self::Site(site), _) => (site == resource.site()).then_some(DecisionBasis::Site),
+            (Self::Site(site), _) => (resource.site() == Some(site)).then_some(DecisionBasis::Site),
             (Self::Page(site, page), ResourceRef::Page(r_site, r_page)) => {
                 (site == r_site && page == r_page).then_some(DecisionBasis::Page)
             }
@@ -414,7 +422,13 @@ impl Scope {
                 }
                 ancestor_chain(tree, r_page, top).map(DecisionBasis::Subtree)
             }
-            (Self::Page(..) | Self::Subtree(..), ResourceRef::Site(_)) => None,
+            // The installation is never decided on a tree; see
+            // `PolicyEngine::authorize_installation`.
+            (
+                Self::Page(..) | Self::Subtree(..),
+                ResourceRef::Site(_) | ResourceRef::Installation,
+            )
+            | (Self::Installation, _) => None,
         }
     }
 }
@@ -618,7 +632,7 @@ impl PolicyEngine {
         principal: PrincipalId,
         resource: ResourceRef,
     ) -> BTreeSet<&'static str> {
-        if tree.site() != resource.site() {
+        if resource.site() != Some(tree.site()) {
             return BTreeSet::new();
         }
         if let ResourceRef::Page(_, page) = resource
@@ -654,7 +668,7 @@ impl PolicyEngine {
         principal: PrincipalId,
         resource: ResourceRef,
     ) -> Result<Authorized<'b, P>, Denied> {
-        if tree.site() != resource.site() {
+        if resource.site() != Some(tree.site()) {
             return Err(Denied::NotPermitted);
         }
         if let ResourceRef::Page(_, page) = resource
@@ -672,12 +686,61 @@ impl PolicyEngine {
         Ok(Authorized {
             principal,
             resource,
-            tree_version: tree.version(),
+            tree_version: Some(tree.version()),
             policy_version: self.version,
             basis,
             _brand: PhantomData,
             _permission: PhantomData,
         })
+    }
+
+    /// Whether `principal` may perform `P` on the installation as a whole (ADR 0011), such
+    /// as creating a site. Only grants with [`Scope::Installation`] count; no site or page
+    /// grant reaches the installation. The token binds to the policy version only.
+    ///
+    /// # Errors
+    ///
+    /// [`Denied::NotPermitted`] if no installation grant of `P` exists for `principal`.
+    pub fn authorize_installation<'b, P: Permission>(
+        &self,
+        _brand: Brand<'b>,
+        principal: PrincipalId,
+    ) -> Result<Authorized<'b, P>, Denied> {
+        let granted = self.rules.get(&principal).is_some_and(|rules| {
+            rules
+                .iter()
+                .any(|rule| rule.permission == P::NAME && rule.scope == Scope::Installation)
+        });
+        if !granted {
+            return Err(Denied::NotPermitted);
+        }
+        Ok(Authorized {
+            principal,
+            resource: ResourceRef::Installation,
+            tree_version: None,
+            policy_version: self.version,
+            basis: DecisionBasis::Installation,
+            _brand: PhantomData,
+            _permission: PhantomData,
+        })
+    }
+
+    /// Names of the permissions `principal` holds on the installation.
+    #[must_use]
+    pub fn effective_installation_permissions(
+        &self,
+        principal: PrincipalId,
+    ) -> BTreeSet<&'static str> {
+        self.rules
+            .get(&principal)
+            .map(|rules| {
+                rules
+                    .iter()
+                    .filter(|rule| rule.scope == Scope::Installation)
+                    .map(|rule| rule.permission)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -796,7 +859,7 @@ mod tests {
                 .unwrap();
             assert_eq!(token.principal(), ALICE);
             assert_eq!(token.resource(), page(SITE_A, PRESSE));
-            assert_eq!(token.tree_version(), tree.version());
+            assert_eq!(token.tree_version(), Some(tree.version()));
             assert_eq!(token.permission_name(), "content.edit");
         });
     }
@@ -990,7 +1053,7 @@ mod tests {
                 .map(|token| token.tree_version())
         });
         tree.move_page(PRESSE_2026, KARRIERE).unwrap();
-        assert_eq!(recorded, Ok(before));
+        assert_eq!(recorded, Ok(Some(before)));
         assert_ne!(tree.version(), before, "a store can detect the change");
     }
 
@@ -1350,9 +1413,98 @@ mod basis_tests {
             EditContent::NAME,
             PublishContent::NAME,
             MovePage::NAME,
+            CreatePage::NAME,
+            CreateSite::NAME,
         ];
         let unique: BTreeSet<&str> = names.iter().copied().collect();
         assert_eq!(unique.len(), names.len());
+    }
+}
+
+#[cfg(test)]
+mod installation {
+    //! ADR 0011: permissions on the installation as a whole (creating sites).
+
+    use super::*;
+
+    const OPERATOR: PrincipalId = PrincipalId::new(1000);
+    const SITE: SiteId = SiteId::new(1);
+    const ROOT: PageId = PageId::new(1);
+
+    fn installation_policy(grants: Vec<Grant>) -> PolicyEngine {
+        PolicyEngine::new(PolicyVersion::new(3), grants)
+    }
+
+    #[test]
+    fn an_installation_grant_allows_installation_actions() {
+        let policy = installation_policy(vec![Grant::new::<CreateSite>(
+            OPERATOR,
+            Scope::Installation,
+        )]);
+        with_brand(|brand| {
+            let token = policy
+                .authorize_installation::<CreateSite>(brand, OPERATOR)
+                .unwrap();
+            assert_eq!(token.resource(), ResourceRef::Installation);
+            assert_eq!(token.basis(), &DecisionBasis::Installation);
+            assert_eq!(token.policy_version(), PolicyVersion::new(3));
+            assert_eq!(token.tree_version(), None, "no tree was consulted");
+            assert_eq!(token.permission_name(), "site.create");
+        });
+    }
+
+    #[test]
+    fn site_grants_do_not_reach_the_installation() {
+        // no escalation from a site (even a site-wide grant of the same permission) to the
+        // installation, and no installation action for another principal or permission
+        let policy = installation_policy(vec![
+            Grant::new::<CreateSite>(OPERATOR, Scope::Site(SITE)),
+            Grant::new::<EditContent>(OPERATOR, Scope::Installation),
+        ]);
+        with_brand(|brand| {
+            assert_eq!(
+                policy
+                    .authorize_installation::<CreateSite>(brand, OPERATOR)
+                    .map(drop),
+                Err(Denied::NotPermitted)
+            );
+            assert!(
+                policy
+                    .authorize_installation::<CreateSite>(brand, PrincipalId::new(1))
+                    .is_err()
+            );
+        });
+        assert!(
+            installation_policy(vec![])
+                .effective_installation_permissions(OPERATOR)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_installation_is_not_a_resource_of_any_tree() {
+        let tree = PageTree::new(SITE, ROOT);
+        let policy = installation_policy(vec![
+            Grant::new::<CreateSite>(OPERATOR, Scope::Installation),
+            Grant::new::<CreateSite>(OPERATOR, Scope::Site(SITE)),
+        ]);
+        with_brand(|brand| {
+            assert!(
+                policy
+                    .authorize::<CreateSite>(brand, &tree, OPERATOR, ResourceRef::Installation)
+                    .is_err()
+            );
+        });
+        assert!(
+            policy
+                .effective_permissions(&tree, OPERATOR, ResourceRef::Installation)
+                .is_empty()
+        );
+        assert_eq!(ResourceRef::Installation.site(), None);
+        assert_eq!(
+            policy.effective_installation_permissions(OPERATOR),
+            BTreeSet::from(["site.create"])
+        );
     }
 }
 
@@ -1396,6 +1548,48 @@ mod properties {
                 }
             }
             prop_assert_eq!(decision, expected);
+        }
+
+        /// ADR 0011: a grant on the installation covers no site and no page, for any
+        /// permission, tree and resource.
+        #[test]
+        fn installation_grants_cover_no_site_and_no_page(
+            links in prop::collection::vec((2_u64..30, 1_u64..30), 0..60),
+            site in 0_u64..4,
+            other_site in 0_u64..4,
+            target in 0_u64..32,
+            whole_site in any::<bool>(),
+        ) {
+            let (site, other_site) = (SiteId::new(site), SiteId::new(other_site));
+            let mut tree = PageTree::new(site, PageId::new(1));
+            for (child, parent) in links {
+                let _ = tree.insert(PageId::new(child), PageId::new(parent));
+            }
+            let principal = PrincipalId::new(1);
+            let grants = vec![
+                Grant::new::<ReadDraft>(principal, Scope::Installation),
+                Grant::new::<EditContent>(principal, Scope::Installation),
+                Grant::new::<PublishContent>(principal, Scope::Installation),
+                Grant::new::<MovePage>(principal, Scope::Installation),
+                Grant::new::<CreatePage>(principal, Scope::Installation),
+                Grant::new::<CreateSite>(principal, Scope::Installation),
+            ];
+            let engine = PolicyEngine::new(PolicyVersion::new(1), grants);
+            let resource = if whole_site {
+                ResourceRef::Site(other_site)
+            } else {
+                ResourceRef::Page(other_site, PageId::new(target))
+            };
+            let any_token = with_brand(|brand| {
+                engine.authorize::<ReadDraft>(brand, &tree, principal, resource).is_ok()
+                    || engine.authorize::<EditContent>(brand, &tree, principal, resource).is_ok()
+                    || engine.authorize::<PublishContent>(brand, &tree, principal, resource).is_ok()
+                    || engine.authorize::<MovePage>(brand, &tree, principal, resource).is_ok()
+                    || engine.authorize::<CreatePage>(brand, &tree, principal, resource).is_ok()
+                    || engine.authorize::<CreateSite>(brand, &tree, principal, resource).is_ok()
+            });
+            prop_assert!(!any_token);
+            prop_assert!(engine.effective_permissions(&tree, principal, resource).is_empty());
         }
     }
 }
