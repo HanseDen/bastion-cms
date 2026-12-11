@@ -83,7 +83,7 @@ pub fn check_local(options: &PgConnectOptions) -> Result<(), ConfigError> {
 const CONNECT_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(5);
 
 /// A connection pool to a database on the local machine whose connections start without a
-/// site context. The only way to give Keep a database (review P0-11, L1 and L2).
+/// site context, and are closed instead of reused if they come back with one. The only way to give Keep a database (review P0-11, L1 and L2).
 #[derive(Debug, Clone)]
 pub struct LocalPool(PgPool);
 
@@ -115,6 +115,20 @@ impl LocalPool {
                     } else {
                         Err(sqlx::Error::Protocol("site context preset".to_owned()))
                     }
+                })
+            })
+            // A connection that comes back with a site context set for the session (by code
+            // that used the pool directly) is closed instead of reused (final review P0-15,
+            // M2); a failed check also closes it (fail closed). Not detected: a transaction
+            // block left open by such code (open decision, docs/plan/phase-0.md, P0-15).
+            .after_release(|connection, _| {
+                Box::pin(async move {
+                    let clean = sqlx::query_scalar!(
+                        r#"SELECT coalesce(current_setting('bastion.site', true), '') = '' AS "clean!""#
+                    )
+                    .fetch_one(&mut *connection)
+                    .await;
+                    Ok(matches!(clean, Ok(true)))
                 })
             })
             .connect_with(options)

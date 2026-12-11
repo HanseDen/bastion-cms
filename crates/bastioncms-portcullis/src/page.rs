@@ -285,8 +285,9 @@ impl PageSchema {
 /// Only the map form (named fields) is accepted. Unknown fields, duplicate fields and the
 /// positional sequence form that derived `Deserialize` implementations accept by default
 /// are rejected. The DTO is always wrapped in [`Untrusted`] before it reaches
-/// [`validate_page`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// [`validate_page`]. `Debug` shows no field values: they are unchecked input and must not
+/// reach a log (final review P0-15, N2).
+#[derive(Clone, PartialEq, Eq)]
 pub struct PageInput {
     /// Page title.
     pub title: String,
@@ -298,6 +299,12 @@ pub struct PageInput {
     pub link: Option<String>,
     /// Layout, one of the schema's options.
     pub layout: String,
+}
+
+impl core::fmt::Debug for PageInput {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PageInput").finish_non_exhaustive()
+    }
 }
 
 /// Field list of [`PageInput`] for the derived, strict field handling.
@@ -551,6 +558,19 @@ pub fn validate_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_output_shows_no_raw_input() {
+        let input = PageInput {
+            title: "<script>secret".to_owned(),
+            slug: "x".to_owned(),
+            teaser: Some("\u{202E}".to_owned()),
+            link: None,
+            layout: "standard".to_owned(),
+        };
+        let shown = format!("{input:?}");
+        assert_eq!(shown, "PageInput { .. }");
+    }
     use bastioncms_domain::PageId;
 
     const SITE: SiteId = SiteId::new(1);

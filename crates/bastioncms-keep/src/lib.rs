@@ -39,7 +39,7 @@
 //! let mut store: InMemoryContentStore = todo!();
 //! let _ = store.transaction(|tx| {
 //!     let auth = tx.authorize::<EditContent>(PrincipalId::new(1), ResourceRef::Page(site, PageId::new(1))).unwrap();
-//!     tx.save_page(&auth, String::from("<script>"))
+//!     tx.save_page(&auth, String::from("<script>"), None)
 //! });
 //! ```
 //!
@@ -56,7 +56,7 @@
 //! let mut store: InMemoryContentStore = todo!();
 //! let _ = store.transaction(|tx| {
 //!     let auth = tx.authorize::<ReadDraft>(PrincipalId::new(1), ResourceRef::Page(site, PageId::new(1))).unwrap();
-//!     tx.save_page(&auth, record())
+//!     tx.save_page(&auth, record(), None)
 //! });
 //! ```
 //!
@@ -76,7 +76,7 @@
 //! let evil = PolicyEngine::new(PolicyVersion::new(1), vec![Grant::new::<EditContent>(me, Scope::Site(site))]);
 //! with_brand(|foreign| {
 //!     let auth = evil.authorize::<EditContent>(foreign, &tree, me, ResourceRef::Page(site, PageId::new(1))).unwrap();
-//!     let _ = store.transaction(|tx| tx.save_page(&auth, record()));
+//!     let _ = store.transaction(|tx| tx.save_page(&auth, record(), None));
 //! });
 //! ```
 //!

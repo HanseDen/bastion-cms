@@ -881,11 +881,43 @@ Nicht ausgeführt: `curl` und `oha` sind in den Berechtigungen dieses Projekts n
 freigegeben, der Aufruf wurde abgelehnt; bitte selbst ausführen. Das Allocator-ADR folgt auf
 die Zahlen (Alternativen zu musl-`malloc` wären neue Abhängigkeiten, z. T. mit C-Code).
 
-### ☐ P0-15 Abschluss-Review der Phase
+### ◐ P0-15 Abschluss-Review der Phase
 
 **Ziel:** `security-reviewer` über alle Crates; Befunde abarbeiten; ADR „Ergebnis Phase 0“
 schreiben: Was hat die These bestätigt, wo war die Angriffsfläche größer als erwartet,
 was ändert sich für Phase 1?
+
+**Ergebnis (2026-12-11):** Abschluss-Review über alle Crates; ADR 0012 „Ergebnis Phase 0“
+(vorgeschlagen). Keine kritischen oder hohen Befunde. Behoben, jeweils mit Test, der ohne Fix
+fehlschlägt:
+- M1: Vier `compile_fail`-Doctests (Keep: ungeprüfte Daten, fremde Permission, fremder Brand;
+  Warden: gefälschtes `Authorized`) scheiterten an Argumentzahl bzw. Feldtyp statt an der
+  Garantie; auf Stable prüft rustdoc die Fehlercodes nicht. Korrigiert und mit
+  `RUSTC_BOOTSTRAP=1 cargo test --doc` geprüft; dabei fünf Fehlercodes korrigiert (`E0423`
+  statt `E0603`, Grund war schon richtig).
+- M2: Verbindungen mit sitzungsweitem Site-Kontext werden bei der Rückgabe verworfen
+  (`after_release`).
+- L1: Migration 0005, Backend schreibt Audit nur über Spaltenrechte (keine Rückdatierung).
+- N2: `PageInput` zeigt im `Debug` keine Rohdaten; N3: Test, dass `Debug` von Store und Pool
+  kein Passwort zeigt.
+
+Abnahme A1–A18: jeder Angriff hat mindestens einen Test (Zuordnung im Review). Schwach: A13
+(RLS-Kontext kann jede Rolle selbst setzen), A12 (Rechte von `PUBLIC`, z. B. `TEMP`, nicht
+entzogen). Offen (ADR 0012, Phase 1): L2 Audit-Vokabular der Stores beim Anlegen von Sites
+uneinheitlich, L3 `AuditSource::cli()` öffentlich, L4 Sperrliste in `check-delivery-deps.sh`
+(Guardrail), N4 Zugangsdaten in Kommandozeilen (`test-db.sh`, Valkey), N5 `check-helm.sh`
+erkennt leere `matchLabels` nicht, A17 ohne Versionsbindung und Schlüsselwiderruf.
+Re-Review der Fixes: ADR 0012 korrigiert (sieben überzogene oder falsche Aussagen);
+Migration 0005 bricht ab, wenn `INSERT` auf `id`/`recorded_at` über einen anderen Grantor
+bestehen bleibt (Test mit Gegenprobe); Positivtest, dass saubere Verbindungen wiederverwendet
+werden. **Offen, Entscheidung nötig:** Eine Verbindung, die roher Code mitten in einer
+Transaktion zurückgibt, wird wiederverwendet; das nächste `begin_for_site` würde die
+liegengebliebenen Schreibvorgänge mit committen. Über `sqlx::query!` (erweitertes Protokoll)
+lässt sich das nicht zuverlässig erkennen (`statement_timestamp()` und
+`transaction_timestamp()` unterscheiden sich schon zwischen Bind und Execute). Möglich wären
+eine konstante Abfrage über `sqlx::raw_sql` (einfaches Protokoll, Abweichung vom Wortlaut von I7)
+oder ein `ROLLBACK` bei jeder Rückgabe (Warnung im PostgreSQL-Log je Anfrage).
+P0-15 bleibt offen, bis P0-16 und P0-17 abgeschlossen sind.
 
 ---
 

@@ -26,7 +26,7 @@
 //!
 //! A link can only come out of [`validate_link`] or [`validate_page`]:
 //!
-//! ```compile_fail,E0603
+//! ```compile_fail,E0423
 //! use bastioncms_portcullis::SafeLink;
 //! let forged = SafeLink(todo!());
 //! ```
@@ -56,17 +56,17 @@
 //!
 //! Slugs and external URLs cannot be constructed outside the firewall:
 //!
-//! ```compile_fail,E0603
+//! ```compile_fail,E0423
 //! let forged = bastioncms_portcullis::Slug(String::from("../admin"));
 //! ```
 //!
-//! ```compile_fail,E0603
+//! ```compile_fail,E0423
 //! let forged = bastioncms_portcullis::ExternalUrl(todo!());
 //! ```
 //!
 //! A [`PlainText`] can only come out of [`validate_plain_text`]:
 //!
-//! ```compile_fail,E0603
+//! ```compile_fail,E0423
 //! use bastioncms_portcullis::PlainText;
 //! let forged = PlainText(String::from("evil\u{202E}"));
 //! ```

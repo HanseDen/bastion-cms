@@ -19,7 +19,7 @@
 //!
 //! The following must not compile:
 //!
-//! ```compile_fail,E0603
+//! ```compile_fail,E0423
 //! use bastioncms_render::Html;
 //! let forged = Html(String::from("<script>alert(1)</script>"));
 //! ```

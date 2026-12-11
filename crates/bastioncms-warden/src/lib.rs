@@ -26,7 +26,7 @@
 //! let forged: Authorized<'static, EditContent> = Authorized {
 //!     principal: PrincipalId::new(1),
 //!     resource: ResourceRef::Site(SiteId::new(1)),
-//!     tree_version: TreeVersion::new(0),
+//!     tree_version: Some(TreeVersion::new(0)),
 //!     policy_version: bastioncms_warden::PolicyVersion::new(0),
 //!     basis: bastioncms_warden::DecisionBasis::Site,
 //!     _brand: core::marker::PhantomData,

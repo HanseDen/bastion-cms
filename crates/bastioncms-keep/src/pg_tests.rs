@@ -526,6 +526,20 @@ async fn audit_cannot_be_changed_or_deleted() {
         .await;
     assert!(delete.is_err(), "backend must not delete from the audit");
     drop(tx);
+    // final review P0-15, L1: no back-dated or self-numbered entries
+    for forged in [
+        "INSERT INTO bastion.audit \
+         (site_id, principal, action, permission, revision, recorded_at) \
+         SELECT site_id, 1, 'save_page', 'content.edit', 1, now() - interval '1 year' \
+         FROM bastion.sites",
+        "INSERT INTO bastion.audit OVERRIDING SYSTEM VALUE \
+         (id, site_id, principal, action, permission, revision) \
+         SELECT 1, site_id, 1, 'save_page', 'content.edit', 1 FROM bastion.sites",
+    ] {
+        let mut tx = begin_for_site(&backend, site).await.unwrap();
+        let result = sqlx::raw_sql(forged).execute(&mut *tx).await;
+        assert!(result.is_err(), "{forged}");
+    }
 
     // even the owner is stopped by the trigger, with and without site context
     let admin = pool(&setup().await.admin, 1).await;
@@ -583,6 +597,57 @@ async fn without_site_context_nothing_is_visible() {
             .unwrap();
         assert_eq!((pages, sites), (0, 0));
     }
+}
+
+#[tokio::test]
+async fn debug_output_shows_no_database_password() {
+    // final review P0-15, N3
+    let setup = setup().await;
+    let store = store(SiteId::new(1)).await;
+    let shown = format!("{store:?} {:?}", local(&setup.delivery, 1).await);
+    assert!(!shown.contains(&setup.password), "{shown}");
+}
+
+async fn backend_pid(local: &LocalPool) -> i32 {
+    sqlx::query_scalar!(r#"SELECT pg_backend_pid() AS "pid!""#)
+        .fetch_one(local.pool())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn clean_connections_are_reused_after_a_site_transaction() {
+    // re-review P0-15: the release check must not close every connection
+    let site = new_site().await;
+    let delivery = local(&setup().await.delivery, 1).await;
+    let before = backend_pid(&delivery).await;
+    let tx = begin_for_site(delivery.pool(), site).await.unwrap();
+    tx.commit().await.unwrap();
+    let tx = begin_for_site(delivery.pool(), site).await.unwrap();
+    drop(tx);
+    assert_eq!(backend_pid(&delivery).await, before);
+}
+
+#[tokio::test]
+async fn a_session_wide_site_context_never_returns_to_the_pool() {
+    // Final review P0-15, M2: code with the pool could set the context for the session; the
+    // connection must not come back with it
+    let site = new_site().await;
+    let delivery = local(&setup().await.delivery, 1).await;
+    let mut conn = delivery.pool().acquire().await.unwrap();
+    sqlx::query!(
+        "SELECT set_config('bastion.site', $1, false) AS set",
+        site.get().to_string()
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    drop(conn);
+    let visible = sqlx::query_scalar!(r#"SELECT count(*) AS "count!" FROM bastion.sites"#)
+        .fetch_one(delivery.pool())
+        .await
+        .unwrap();
+    assert_eq!(visible, 0);
 }
 
 #[tokio::test]
@@ -1317,6 +1382,49 @@ async fn the_setup_migration_refuses_members_among_application_roles() {
     );
     let without = run().await.unwrap_err();
     assert!(without.contains("login right"), "{without}");
+}
+
+#[tokio::test]
+async fn the_audit_migration_refuses_insert_rights_it_cannot_revoke() {
+    // Re-review P0-15: REVOKE only removes rights granted by bastion_migrate; a right granted
+    // by another role must stop the migration. Everything runs in one rolled-back transaction.
+    let _serial = ROLE_CHANGES.lock().await;
+    let admin = pool(&setup().await.admin, 1).await;
+    let sql = migrator()
+        .iter()
+        .find(|migration| migration.version == 5)
+        .unwrap()
+        .sql
+        .as_str()
+        .to_owned();
+    let run = async |foreign_grant: bool| {
+        let mut tx = admin.begin().await.unwrap();
+        if foreign_grant {
+            let grantor = format!("bastion_it_grantor_{}", random_hex(6));
+            let grant = format!(
+                "CREATE ROLE {grantor}; \
+                 GRANT USAGE ON SCHEMA bastion TO {grantor}; \
+                 GRANT INSERT ON bastion.audit TO {grantor} WITH GRANT OPTION; \
+                 SET LOCAL ROLE {grantor}; \
+                 GRANT INSERT ON bastion.audit TO bastion_backend; \
+                 RESET ROLE;"
+            );
+            sqlx::raw_sql(sqlx::AssertSqlSafe(grant))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        let result = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.clone()))
+            .execute(&mut *tx)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        drop(tx);
+        result
+    };
+    let refused = run(true).await.unwrap_err();
+    assert!(refused.contains("may still set"), "{refused}");
+    run(false).await.unwrap();
 }
 
 #[tokio::test]
