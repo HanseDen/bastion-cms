@@ -67,6 +67,31 @@ synchrone Aufrufe; PostgreSQL ist asynchron.
 - Mason (`current_thread`) bleibt ohne Hooks; braucht es sie später, wechselt es auf die
   Multi-Thread-Laufzeit.
 
+## Nachtrag (2026-12-11, Umsetzung P0-18)
+
+Der Security-Review der Umsetzung hat zwei Punkte dieser Entscheidung korrigiert:
+
+- **`spawn_blocking` statt `block_in_place` (Punkt 3).** `block_in_place` panikt, wenn eine
+  Single-Thread-Laufzeit einen Handle der Multi-Thread-Laufzeit betritt. Das lässt sich über die
+  öffentliche Tokio-API vorher nicht erkennen, und mit `panic = "abort"` beendet es den ganzen
+  Prozess. Die Hooks laufen deshalb über `spawn_blocking` auf dem Blocking-Pool. Das panikt
+  nicht und funktioniert auf jeder Tokio-Laufzeit, auch `current_thread`. Abgelehnt wird nur
+  noch ohne Tokio-Laufzeit (fail closed). Dafür hält `HookChain` den Host als `Arc`. Wird die
+  Pipeline abgebrochen, laufen die Hooks auf dem Worker zu Ende; ihr Ergebnis wird verworfen.
+- **Wirkung der Sperre ist installationsweit (Punkt 4).** Eine laufende Pipeline hält neben der
+  Zeilensperre der Site auch eine Verbindung aus dem gemeinsamen Pool. Eine Kette hat höchstens
+  `MAX_HOOKS` = 16 Hooks; damit sind die Sperrdauer und die Zahl der Audit-Quellen (16 × 4 = 64)
+  begrenzt. Wie viele Pipelines gleichzeitig laufen, muss der Aufrufer begrenzen, **bevor** er
+  die Transaktion öffnet (offen für Chancery, Phase 1).
+- Weil abgebrochene Hooks auf dem Worker zu Ende laufen, begrenzt der Host die gleichzeitig
+  laufenden Ketten selbst (`HostLimits::max_running_chains`, Standard 64, nur absenkbar). Die
+  Genehmigung gilt bis zum Ende des Workers; ist keine frei, lehnt die Pipeline sofort mit
+  `SaveError::Busy` ab, statt mit offener Transaktion zu warten. Ein abgebrochener
+  Speichervorgang startet keinen weiteren Hook der Kette.
+- Schreibvorgänge in PostgreSQL vergiften die Transaktion, solange sie laufen. Ein abgebrochener
+  Schreib-Future (Timeout, `select!`) kann also nicht zu einer Änderung ohne Audit-Eintrag
+  führen.
+
 ## Verworfene Alternativen
 
 - **wasmtime mit `async`:** bräuchte `wasmtime-fiber` (eigener Stack-Wechsel mit `unsafe` in

@@ -12,8 +12,8 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{PgAdmin, PgContentStore, migrator};
-use crate::{AuditSource, MAX_AUDIT_SOURCES};
 use crate::StoreError;
+use crate::{AuditSource, MAX_AUDIT_SOURCES};
 use bastioncms_domain::{PageId, PrincipalId, ResourceRef, SiteId};
 use bastioncms_keep_read::{LocalPool, PageReader, begin_for_site};
 use bastioncms_portcullis::{
@@ -347,9 +347,10 @@ async fn transaction_is_bound_to_its_site() {
     // a token for a page of another site is not issued in this site's transaction
     let refused = store
         .transaction(site, async |tx| {
-            Ok(tx
-                .authorize::<EditContent>(EDITOR, ResourceRef::Page(other, NEWS))
-                .is_err())
+            Ok::<_, StoreError>(
+                tx.authorize::<EditContent>(EDITOR, ResourceRef::Page(other, NEWS))
+                    .is_err(),
+            )
         })
         .await
         .unwrap();
@@ -676,13 +677,183 @@ async fn an_inconsistent_stored_tree_is_refused() {
     );
 }
 
+/// A store on which the editor may edit and create pages on the whole site.
+async fn creating_store(site: SiteId) -> PgContentStore {
+    PgContentStore::new(
+        local(&setup().await.backend, 2).await,
+        PolicyEngine::new(
+            PolicyVersion::new(1),
+            vec![
+                Grant::new::<EditContent>(EDITOR, Scope::Site(site)),
+                Grant::new::<CreatePage>(EDITOR, Scope::Site(site)),
+            ],
+        ),
+        schema(),
+    )
+}
+
+/// Polls `write` once (it starts and waits for the database), then drops it, as a timeout or
+/// `select!` would.
+fn abandon<F: core::future::Future>(write: F) {
+    let write = core::pin::pin!(write);
+    let _ = write.poll(&mut core::task::Context::from_waker(
+        core::task::Waker::noop(),
+    ));
+}
+
+#[tokio::test]
+async fn an_abandoned_write_is_never_committed() {
+    // security review P0-18, M1: dropping a write between the page change and its audit entry
+    // must not let the closure commit the half
+    let site = new_site().await;
+    let store = creating_store(site).await;
+    let before = audit_count(site).await;
+    let schema = schema();
+    let saved = store
+        .transaction(site, async |tx| {
+            let auth = tx
+                .authorize::<EditContent>(EDITOR, ResourceRef::Page(site, NEWS))
+                .map_err(|_| StoreError::NotPermitted)?;
+            let record = validate_page(
+                Untrusted::new(input("Halb", "halb", None)),
+                &schema,
+                tx.tree(),
+            )
+            .unwrap();
+            abandon(tx.save_page(&auth, record, None));
+            Ok::<_, StoreError>(())
+        })
+        .await;
+    assert_eq!(saved, Err(StoreError::Database));
+    let created = store
+        .transaction(site, async |tx| {
+            let auth = tx
+                .authorize::<CreatePage>(EDITOR, ResourceRef::Page(site, NEWS))
+                .map_err(|_| StoreError::NotPermitted)?;
+            abandon(tx.create_page(&auth, PageId::new(30)));
+            Ok::<_, StoreError>(())
+        })
+        .await;
+    assert_eq!(created, Err(StoreError::Database));
+    let reader = PageReader::new(local(&setup().await.delivery, 1).await);
+    assert!(reader.page(site, NEWS).await.unwrap().is_none());
+    let exists = store
+        .transaction(site, async |tx| {
+            Ok::<_, StoreError>(tx.tree().contains(PageId::new(30)))
+        })
+        .await
+        .unwrap();
+    assert!(!exists);
+    assert_eq!(audit_count(site).await, before);
+    // a completed write keeps the transaction usable
+    assert!(
+        save(
+            &store,
+            site,
+            EDITOR,
+            NEWS,
+            input("Ganz", "ganz", None),
+            None,
+            &[]
+        )
+        .await
+        .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn a_swallowed_store_error_fails_an_own_error_type_too() {
+    #[derive(Debug, PartialEq)]
+    struct Workflow(StoreError);
+    impl From<StoreError> for Workflow {
+        fn from(error: StoreError) -> Self {
+            Self(error)
+        }
+    }
+    let site = new_site().await;
+    let store = store(site).await;
+    let before = audit_count(site).await;
+    let schema = schema();
+    let result: Result<(), Workflow> = store
+        .transaction(site, async |tx| {
+            let auth = tx
+                .authorize::<EditContent>(EDITOR, ResourceRef::Page(site, NEWS))
+                .map_err(|_| Workflow(StoreError::NotPermitted))?;
+            let record =
+                validate_page(Untrusted::new(input("A", "a", None)), &schema, tx.tree()).unwrap();
+            // a page never saved with an expected revision: a conflict, then ignored
+            let _ = tx
+                .save_page(&auth, record, Some(crate::Revision::from_stored(7)))
+                .await;
+            Ok(())
+        })
+        .await;
+    assert_eq!(result, Err(Workflow(StoreError::Database)));
+    assert_eq!(audit_count(site).await, before);
+    // a revision beyond the database range was never stored either
+    let huge = save(
+        &store,
+        site,
+        EDITOR,
+        NEWS,
+        input("B", "b", None),
+        Some(u64::MAX),
+        &[],
+    )
+    .await;
+    assert_eq!(huge, Err(StoreError::Conflict));
+}
+
+#[tokio::test]
+async fn an_own_error_type_rolls_the_transaction_back() {
+    // ADR 0010: the hook pipeline runs inside a store transaction with its own error type
+    #[derive(Debug, PartialEq)]
+    enum Workflow {
+        Store(StoreError),
+        Refused,
+    }
+    impl From<StoreError> for Workflow {
+        fn from(error: StoreError) -> Self {
+            Self::Store(error)
+        }
+    }
+    let site = new_site().await;
+    let store = store(site).await;
+    let before = audit_count(site).await;
+    let schema = schema();
+    let result: Result<(), Workflow> = store
+        .transaction(site, async |tx| {
+            let auth = tx
+                .authorize::<EditContent>(EDITOR, ResourceRef::Page(site, NEWS))
+                .map_err(|_| Workflow::Refused)?;
+            let record = validate_page(
+                Untrusted::new(input("Halb", "halb", None)),
+                &schema,
+                tx.tree(),
+            )
+            .unwrap();
+            tx.save_page(&auth, record, None).await?;
+            Err(Workflow::Refused)
+        })
+        .await;
+    assert_eq!(result, Err(Workflow::Refused));
+    let reader = PageReader::new(local(&setup().await.delivery, 1).await);
+    assert!(reader.page(site, NEWS).await.unwrap().is_none());
+    assert_eq!(audit_count(site).await, before);
+    // store errors arrive in the caller's type
+    let unknown: Result<(), Workflow> = store
+        .transaction(SiteId::new(u64::MAX), async |_| Ok(()))
+        .await;
+    assert_eq!(unknown, Err(Workflow::Store(StoreError::UnknownSite)));
+}
+
 #[tokio::test]
 async fn transaction_shows_its_site_tree_and_policy() {
     let site = new_site().await;
     let store = store(site).await;
     let (debug, root, version, pages) = store
         .transaction(site, async |tx| {
-            Ok((
+            Ok::<_, StoreError>((
                 format!("{tx:?}"),
                 tx.tree().root(),
                 tx.policy().version(),
@@ -791,7 +962,7 @@ async fn conversion_errors_happen_before_any_write() {
                 .map_err(|_| StoreError::NotPermitted)?;
             let record =
                 validate_page(Untrusted::new(input("A", "a", None)), &schema, tx.tree()).unwrap();
-            Ok(tx.save_page(&auth, record, None).await)
+            Ok::<_, StoreError>(tx.save_page(&auth, record, None).await)
         })
         .await;
     assert_eq!(result, Ok(Err(StoreError::UnknownPage)));

@@ -82,7 +82,8 @@ impl PgContentStore {
     }
 
     /// Runs `f` in a database transaction for `site`. The transaction is committed only if
-    /// `f` returns `Ok`; otherwise it is rolled back.
+    /// `f` returns `Ok`; otherwise it is rolled back. `f` may use its own error type (for
+    /// example the hook pipeline's), as long as store errors convert into it.
     ///
     /// Tokens are used inside `f`:
     ///
@@ -125,12 +126,13 @@ impl PgContentStore {
     ///
     /// [`StoreError::UnknownSite`] if the site does not exist (or is hidden by row-level
     /// security), [`StoreError::TreeRefused`] if the stored tree is inconsistent,
-    /// [`StoreError::Database`], or whatever `f` returns.
-    pub async fn transaction<'s, R>(
+    /// [`StoreError::Database`] (also when a write inside `f` failed in the database, even if
+    /// `f` swallowed that error), or whatever `f` returns.
+    pub async fn transaction<'s, R, E: From<StoreError>>(
         &'s self,
         site: SiteId,
-        f: impl for<'b> AsyncFnOnce(&mut PgTransaction<'b, 's>) -> Result<R, StoreError>,
-    ) -> Result<R, StoreError> {
+        f: impl for<'b> AsyncFnOnce(&mut PgTransaction<'b, 's>) -> Result<R, E>,
+    ) -> Result<R, E> {
         let mut tx = begin_for_site(self.pool.pool(), site)
             .await
             .map_err(|error| match error {
@@ -149,7 +151,7 @@ impl PgContentStore {
             let value = f(&mut unit).await?;
             if unit.poisoned {
                 // Dropping the transaction rolls it back.
-                return Err(StoreError::Database);
+                return Err(StoreError::Database.into());
             }
             unit.tx.commit().await.map_err(database)?;
             Ok(value)
@@ -285,7 +287,8 @@ impl<'b> PgTransaction<'b, '_> {
     /// [`StoreError::StaleSchema`], [`StoreError::UnknownLinkTarget`] for the record;
     /// [`StoreError::Conflict`] if the page was saved since `expected`;
     /// [`StoreError::SlugTaken`]; [`StoreError::TooManySources`]; [`StoreError::Database`].
-    /// An error after the first database write poisons the transaction.
+    /// An error after the first database write poisons the transaction, as does dropping
+    /// the future before it completes.
     pub async fn save_page_attributed(
         &mut self,
         auth: &Authorized<'b, EditContent>,
@@ -303,7 +306,11 @@ impl<'b> PgTransaction<'b, '_> {
             page: to_db(page.get())?,
             principal: to_db(auth.principal().get())?,
             permission: auth.permission_name(),
-            expected: expected.map(|revision| to_db(revision.get())).transpose()?,
+            // a revision beyond the database range was never stored: a conflict, as in the
+            // in-memory store
+            expected: expected
+                .map(|revision| to_db(revision.get()).map_err(|_| StoreError::Conflict))
+                .transpose()?,
             title: record.title().as_str().to_owned(),
             slug: record.slug().as_str().to_owned(),
             teaser: record.teaser().map(|teaser| teaser.as_str().to_owned()),
@@ -311,9 +318,13 @@ impl<'b> PgTransaction<'b, '_> {
             layout: record.layout().to_owned(),
             sources,
         };
+        // Poisoned while the write runs: if the future is dropped between the page update
+        // and the audit entry (timeout, `select!`), the transaction is not committed
+        // (security review P0-18, M1).
+        let poisoned_before = core::mem::replace(&mut self.poisoned, true);
         let result = self.write_page(write).await;
-        if result.is_err() {
-            self.poisoned = true;
+        if result.is_ok() {
+            self.poisoned = poisoned_before;
         }
         result
     }
@@ -358,20 +369,15 @@ impl<'b> PgTransaction<'b, '_> {
             to_db(parent.get())?,
             to_db(auth.principal().get())?,
         );
-        let result = self
+        // Poisoned while the insert runs, as in `save_page_attributed` (review P0-18, M1).
+        let poisoned_before = core::mem::replace(&mut self.poisoned, true);
+        let revision = self
             .insert_page(ids, auth.permission_name(), &sources)
-            .await;
-        match result {
-            Ok(revision) => {
-                // The database trigger raised the tree version by one, like `insert`.
-                self.tree = tree;
-                Ok(revision)
-            }
-            Err(error) => {
-                self.poisoned = true;
-                Err(error)
-            }
-        }
+            .await?;
+        self.poisoned = poisoned_before;
+        // The database trigger raised the tree version by one, like `insert`.
+        self.tree = tree;
+        Ok(revision)
     }
 
     async fn insert_page(

@@ -48,4 +48,6 @@ pub use manifest::{
     ExtensionId, ExtensionManifest, IdError, KeyError, KeyId, MAX_ID_LEN, PublisherKey,
     SIGNING_DOMAIN, component_sha256, signing_message,
 };
-pub use pipeline::{HookChain, SaveError, SaveRequest, save_page_with_hooks};
+pub use pipeline::{
+    HookChain, MAX_HOOKS, SaveError, SaveRequest, TooManyHooks, save_page_with_hooks,
+};

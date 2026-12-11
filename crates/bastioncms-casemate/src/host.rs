@@ -568,6 +568,8 @@ pub struct ExtensionHost {
     limits: HostLimits,
     keys: BTreeMap<KeyId, PublisherKey>,
     extensions: BTreeMap<ExtensionId, Loaded>,
+    /// One permit per running hook chain (see [`HostLimits::max_running_chains`]).
+    running_chains: Arc<tokio::sync::Semaphore>,
     // Declared last so the ticker stops after everything else is dropped.
     _ticker: EpochTicker,
 }
@@ -614,9 +616,11 @@ impl ExtensionHost {
             .map_err(|_| HostError::Engine)?;
 
         let ticker = EpochTicker::start(engine.clone())?;
+        let running_chains = Arc::new(tokio::sync::Semaphore::new(limits.max_running_chains()));
         Ok(Self {
             engine,
             linker,
+            running_chains,
             limits,
             keys: trusted,
             extensions: BTreeMap::new(),
@@ -698,6 +702,12 @@ impl ExtensionHost {
     /// # Errors
     ///
     /// See [`CallError`]; every error must be treated as a rejection.
+    /// A permit to run one hook chain, or `None` if [`HostLimits::max_running_chains`] chains
+    /// are running. Never waits: a save that waited would hold its transaction meanwhile.
+    pub(crate) fn try_run_chain(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.running_chains).try_acquire_owned().ok()
+    }
+
     pub(crate) fn before_save(
         &self,
         id: &ExtensionId,

@@ -36,6 +36,7 @@ pub struct HostLimits {
     max_table_elements: usize,
     max_input_bytes: usize,
     call_deadline: Duration,
+    max_running_chains: usize,
 }
 
 impl Default for HostLimits {
@@ -46,6 +47,8 @@ impl Default for HostLimits {
             max_table_elements: 10_000,
             max_input_bytes: 256 * 1024,
             call_deadline: Duration::from_millis(100),
+            // well below Tokio's blocking pool (512 threads by default)
+            max_running_chains: 64,
         }
     }
 }
@@ -86,6 +89,15 @@ impl HostLimits {
         self
     }
 
+    /// Lowers how many hook chains may run at once, across all saves of this host. A chain
+    /// counts until its worker thread is done, even if the save was abandoned (security
+    /// review P0-18, N1).
+    #[must_use]
+    pub fn tighten_running_chains(mut self, chains: usize) -> Self {
+        self.max_running_chains = self.max_running_chains.min(chains);
+        self
+    }
+
     /// Largest accepted component size in bytes.
     #[must_use]
     pub const fn max_component_bytes(&self) -> usize {
@@ -114,6 +126,12 @@ impl HostLimits {
     #[must_use]
     pub const fn call_deadline(&self) -> Duration {
         self.call_deadline
+    }
+
+    /// Hook chains that may run at once.
+    #[must_use]
+    pub const fn max_running_chains(&self) -> usize {
+        self.max_running_chains
     }
 
     /// The deadline in epoch ticks, rounded up, at least one tick.

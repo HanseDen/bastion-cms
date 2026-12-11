@@ -659,7 +659,7 @@ Reihenfolge: P0-18 → P0-19 → P0-14 → P0-16 → P0-17 → P0-15.
 | Ablauf | am Stück, ohne Pause nach P0-19 |
 | Freigaben | `cargo-fuzz`/`libfuzzer-sys` in eigenem Fuzz-Workspace, `scripts/fuzz.sh` (P0-14); sqlx-Feature `tls-rustls` (P0-16, C-Code der TLS-Kette vor dem Eintrag prüfen); Compose, Helm-Chart, CloudNativePG, Valkey, NetworkPolicies, Skripte unter `scripts/` (P0-16); externes Lasttest-Werkzeug ohne Crate-Abhängigkeit (P0-17) |
 
-### ☐ P0-18 Keep: gemeinsamer Vertrag der Stores (ADR 0010)
+### ☑ P0-18 Keep: gemeinsamer Vertrag der Stores (ADR 0010)
 
 **Ziel:** Ein schmaler Trait in Keep (`authorize`, `tree`, `policy`, `save_page` mit
 `expected`, `create_page`), den beide Stores erfüllen. Der Speicher-Store bekommt
@@ -670,34 +670,55 @@ Stores (Hooks in `block_in_place`, Ablehnung auf Single-Thread-Laufzeit).
 (Accept, Reject, Enrich, Hook-Fehler, Firewall) laufen gegen PostgreSQL; Regressionstest, dass
 der Speicher-Store nicht mehr still überschreibt; Benchmark der Pipeline gegen ADR 0002.
 
-**Stand (2026-12-10, angehalten, WIP-Commit):**
+**Ergebnis (2026-12-11):**
 
-Erledigt (nur `bastioncms-keep`, Tests von Keep grün):
+- Versiegelter Trait `PageTransaction<'b>` (`keep/src/page_transaction.rs`): `authorize`,
+  `site_tree`, `policy`, `save` (mit `expected` und Audit-Quellen), `create`; implementiert für
+  den Speicher-Store und `PgTransaction`. Fremde Implementierungen kompilieren nicht
+  (`compile_fail`, geprüft: E0277 `Sealed`).
+- Speicher-Store mit optimistischem Sperren (`Conflict`, auch bei `expected = None` für eine
+  gespeicherte Seite), `create_page` (lässt offene Verschiebe-Anträge verfallen wie
+  `move_page`), `transaction_async`, `revision()`; Audit-Einträge mit `sources`.
+- `PgContentStore::transaction` ist generisch über den Fehlertyp (`E: From<StoreError>`), damit
+  die Pipeline mit `SaveError` in der Transaktion läuft und bei jeder Ablehnung zurückrollt.
+- Pipeline (`casemate/src/pipeline.rs`) asynchron und generisch; Hooks über `spawn_blocking`
+  (statt `block_in_place`, siehe Nachtrag in ADR 0010); Ablehnung ohne Tokio-Laufzeit
+  (`SaveError::Runtime`, vor Autorisierung und Hooks); höchstens `MAX_HOOKS` = 16 Hooks je
+  Kette; Patches erscheinen als `<extension>:<feld>` im Audit (Review P0-10, L3).
+- Tests: Vertragstest ohne Ausnahme für beide Stores; Pipeline gegen PostgreSQL (Accept,
+  Enrich, Reject, Patch außerhalb der Capability, Timeout, Firewall, fehlende Rechte,
+  Konflikt, Site nach Fehler nicht gesperrt, Anfrage für fremde Site); jede Tokio-Laufzeit ohne
+  Panic, Ablehnung ohne Laufzeit; Rollback mit eigenem Fehlertyp; abgebrochener Schreib-Future
+  wird nie committet; Speicher-Store: `create_page` (Verfall von Anträgen, veraltete Tokens,
+  Überlauf, Rechte), `transaction_async`. Gegenprobe: Ohne die jeweilige Korrektur schlagen die
+  Regressionstests fehl.
+- SOLID S: `keep/src/lib.rs` aufgeteilt in `lib.rs` (gemeinsame Typen und Prüfungen),
+  `memory.rs` (Speicher-Store), `memory/moves.rs` (Verschieben, ADR 0009),
+  `memory/tests.rs`, `audit_source.rs`. `memory.rs` und `moves.rs` liegen mit Doku knapp über
+  400 Zeilen; weitere Teilung brächte keine klarere Verantwortung.
+- Benchmark (`--example measure`, 1000 Seiten, Speicher-Store, mit `spawn_blocking`): ohne Hook
+  p50 39,2 µs, p99 106,0 µs; mit einem Hook p50 108,9 µs, p99 243,9 µs (vorher 80,5/181,7 µs;
+  Aufschlag durch Laufzeit, Thread-Wechsel und Audit-Quellen). Ziel < 1 ms (ADR 0002) eingehalten.
+- Abhängigkeiten: `tokio` jetzt auch normale Abhängigkeit von Casemate, `sqlx` und
+  `bastioncms-keep-read` als dev-dependencies (alle bereits freigegeben, kein neues Crate im
+  Lockfile).
 
-- Versiegelter Trait `PageTransaction<'b>` (`page_transaction.rs`) mit `authorize`,
-  `site_tree`, `policy`, `save` (mit `expected` und Audit-Quellen) und `create`, implementiert
-  für `Transaction` (Speicher) und `PgTransaction`.
-- Speicher-Store: optimistisches Sperren in `save_page`/`save_page_attributed`
-  (`StoreError::Conflict`), neue `create_page`/`create_page_attributed` (lässt offene
-  Verschiebe-Anträge verfallen wie `move_page`), `transaction_async`.
-- `AuditSource`, `MAX_AUDIT_SOURCES` und `source_names` in eigenes Modul `audit_source.rs`
-  verschoben; `AuditEntry` hat ein Feld `sources`, neue `AuditAction::CreatePage`.
-- Vertragstest läuft über den Trait gegen beide Stores, ohne `OPTIMISTIC_LOCKING`-Ausnahme;
-  neues Szenario „angelegte Seiten kommen in den Baum“ und Konflikt auch bei `expected = None`.
+- Security-Review: M1 (abgebrochener Schreib-Future in PostgreSQL ohne Audit) und M2
+  (`block_in_place`-Panic) behoben, mit Regressionstests; L1 (Schreiben erst beim `await`,
+  Fehlersemantik im Trait dokumentiert) behoben; H1 (zu große Revision = `Conflict`) behoben;
+  H2 als `# Security` an `SaveError` dokumentiert. Re-Review: N1 (abgebrochene Speichervorgänge
+  ließen Hooks unbegrenzt weiterlaufen) behoben: höchstens `max_running_chains` (64) Ketten je
+  Host, Genehmigung bis zum Ende des Workers, sonst `SaveError::Busy`; ein abgebrochener
+  Speichervorgang startet keinen weiteren Hook. T1 (Test traf das M2-Szenario nicht)
+  korrigiert. `verify_token` hat wieder eigene Tests in `keep/src/lib.rs`.
 
-Offen:
+Offen (Phase 1, Chancery):
 
-- **Workspace baut nicht:** `bastioncms-casemate/src/pipeline.rs` ruft noch
-  `save_page(&auth, record)` ohne `expected` auf.
-- Pipeline asynchron und generisch über `PageTransaction` machen (Hooks in `block_in_place`,
-  Ablehnung auf `current_thread`), `SaveRequest` um `expected` erweitern; Aufrufer in
-  `host_tests.rs` und `examples/measure.rs` anpassen.
-- Pipeline-Tests gegen PostgreSQL; eigener Regressionstest im Speicher-Store
-  (kein stilles Überschreiben); `compile_fail`-Doctest des versiegelten Traits prüfen.
-- `crates/bastioncms-keep/src/lib.rs` liegt deutlich über ~400 Zeilen Nicht-Test-Code
-  (Code-Struktur, S): Aufteilung prüfen.
-- Benchmark, `scripts/verify.sh`, `scripts/check-coverage.sh`, `security-reviewer` und
-  Re-Review stehen noch aus.
+- `ContentReader` auf PostgreSQL (ADR 0010, Punkt 3).
+- Gleichzeitige Pipelines vor dem Öffnen der Transaktion begrenzen (Review P0-18, L2).
+- Audit-Quellen über PostgreSQL in der Pipeline prüfen; der Weg ist in Keep getestet
+  (`created_pages_carry_audit_sources…`), in Casemate fehlt ein Audit-Leser ohne SQL.
+- `keep/src/pg.rs` liegt mit Doku bei rund 600 Zeilen (vorbestehend).
 
 ### ☐ P0-19 Keep, Warden, Mason: Sites anlegen mit Token (ADR 0011)
 

@@ -75,18 +75,25 @@ fn main() -> Result<(), Box<dyn Error>> {
         )?;
     }
 
+    let host = Arc::new(host);
     let site = SiteId::new(1);
     let editor = PrincipalId::new(1);
     let (mut store, schema) = site_with_pages(site, editor)?;
 
+    // the pipeline needs the multi-thread runtime (ADR 0010)
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .build()?;
     let harmless = ExtensionId::new("harmless")?;
     for (label, hooks) in [
         ("save without hooks           ", vec![]),
         ("save with one hook (harmless)", vec![harmless.clone()]),
     ] {
-        let chain = HookChain::new(&host, hooks, Arc::new(NoContent));
+        let chain = HookChain::new(Arc::clone(&host), hooks, Arc::new(NoContent))?;
         let mut save = || {
-            store.transaction(|tx| {
+            let page = PageId::new(2);
+            let expected = store.revision(site, page);
+            runtime.block_on(store.transaction_async(async |tx| {
                 save_page_with_hooks(
                     tx,
                     &chain,
@@ -94,7 +101,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     SaveRequest {
                         principal: editor,
                         site,
-                        page: PageId::new(2),
+                        page,
                         input: PageInput {
                             title: "Hallo Welt".to_owned(),
                             slug: "hallo-welt".to_owned(),
@@ -102,9 +109,11 @@ fn main() -> Result<(), Box<dyn Error>> {
                             link: None,
                             layout: "standard".to_owned(),
                         },
+                        expected,
                     },
                 )
-            })
+                .await
+            }))
         };
         // warm-up
         for _ in 0..100 {

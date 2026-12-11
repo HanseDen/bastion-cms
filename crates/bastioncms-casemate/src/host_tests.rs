@@ -989,21 +989,46 @@ mod saving {
         }
     }
 
+    /// The editor saves the news page, never saved before.
+    fn request(title: &str) -> SaveRequest {
+        SaveRequest {
+            principal: EDITOR,
+            site: SITE,
+            page: NEWS,
+            input: input(title),
+            expected: None,
+        }
+    }
+
     fn save(
         store: &mut InMemoryContentStore,
-        host: &ExtensionHost,
+        host: &Arc<ExtensionHost>,
         hooks: &[&ExtensionId],
         principal: PrincipalId,
         page: PageId,
         title: &str,
     ) -> Result<bastioncms_keep::Revision, SaveError> {
+        let expected = store.revision(SITE, page);
+        save_expecting(store, host, hooks, (principal, page), title, expected)
+    }
+
+    /// As `save`, with the revision the editor started from given explicitly.
+    fn save_expecting(
+        store: &mut InMemoryContentStore,
+        host: &Arc<ExtensionHost>,
+        hooks: &[&ExtensionId],
+        (principal, page): (PrincipalId, PageId),
+        title: &str,
+        expected: Option<bastioncms_keep::Revision>,
+    ) -> Result<bastioncms_keep::Revision, SaveError> {
         let chain = HookChain::new(
-            host,
+            Arc::clone(host),
             hooks.iter().map(|&id| id.clone()).collect(),
             Arc::new(FixtureReader),
-        );
+        )
+        .unwrap();
         let schema = schema();
-        store.transaction(|tx| {
+        run(store.transaction_async(async |tx| {
             save_page_with_hooks(
                 tx,
                 &chain,
@@ -1013,9 +1038,20 @@ mod saving {
                     site: SITE,
                     page,
                     input: input(title),
+                    expected,
                 },
             )
-        })
+            .await
+        }))
+    }
+
+    /// Runs `future` on the multi-thread runtime the pipeline needs.
+    pub(super) fn run<F: Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap()
+            .block_on(future)
     }
 
     #[test]
@@ -1026,6 +1062,7 @@ mod saving {
             "harmless",
             Capabilities::none().allow_write(PatchField::Teaser),
         );
+        let host = Arc::new(host);
         let mut store = store();
         save(&mut store, &host, &[&id], EDITOR, NEWS, "set-teaser").unwrap();
         let record = store.page(SITE, NEWS).unwrap();
@@ -1034,8 +1071,259 @@ mod saving {
     }
 
     #[test]
+    fn an_outdated_revision_is_refused_after_the_hooks() {
+        // ADR 0010: no silent overwrite, also through the pipeline
+        let mut host = host();
+        let id = load_with(
+            &mut host,
+            "harmless",
+            Capabilities::none().allow_write(PatchField::Teaser),
+        );
+        let host = Arc::new(host);
+        let mut store = store();
+        let first = save(&mut store, &host, &[&id], EDITOR, NEWS, "erst").unwrap();
+        save(&mut store, &host, &[&id], EDITOR, NEWS, "zweit").unwrap();
+        let audit_before = store.audit_trail().len();
+        for outdated in [Some(first), None] {
+            assert!(matches!(
+                save_expecting(
+                    &mut store,
+                    &host,
+                    &[&id],
+                    (EDITOR, NEWS),
+                    "set-teaser",
+                    outdated
+                ),
+                Err(SaveError::Store(StoreError::Conflict))
+            ));
+        }
+        let record = store.page(SITE, NEWS).unwrap();
+        assert_eq!(record.title().as_str(), "zweit");
+        assert!(record.teaser().is_none());
+        assert_eq!(store.audit_trail().len(), audit_before);
+    }
+
+    #[test]
+    fn patches_are_attributed_to_extension_and_field() {
+        // review P0-10, L3: the audit names who changed what besides the editor
+        let mut host = host();
+        let id = load_with(
+            &mut host,
+            "harmless",
+            Capabilities::none().allow_write(PatchField::Teaser),
+        );
+        let host = Arc::new(host);
+        let mut store = store();
+        save(&mut store, &host, &[&id], EDITOR, NEWS, "set-teaser").unwrap();
+        let entry = store.audit_trail().last().unwrap();
+        assert_eq!(entry.principal, EDITOR);
+        assert_eq!(
+            entry.sources,
+            vec![bastioncms_keep::AuditSource::new("harmless", "teaser").unwrap()]
+        );
+        // a hook that only accepts leaves no source
+        save(&mut store, &host, &[&id], EDITOR, NEWS, "Ruhig").unwrap();
+        assert!(store.audit_trail().last().unwrap().sources.is_empty());
+    }
+
+    #[test]
+    fn outside_a_tokio_runtime_no_hook_runs() {
+        // ADR 0010: the hooks need a Tokio runtime for their worker thread; without one the
+        // pipeline refuses before authorizing or running a hook
+        let mut host = host();
+        let id = load(&mut host, "endless-loop").unwrap();
+        let host = Arc::new(host);
+        let mut store = store();
+        let audit_before = store.audit_trail().len();
+        let chain = HookChain::new(host, vec![id], Arc::new(FixtureReader)).unwrap();
+        let schema = schema();
+        {
+            // the future is ready at its first poll, before the looping hook could run
+            let future = std::pin::pin!(store.transaction_async(async |tx| {
+                save_page_with_hooks(tx, &chain, &schema, request("Titel")).await
+            }));
+            let polled = future.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+            assert!(matches!(
+                polled,
+                std::task::Poll::Ready(Err(SaveError::Runtime))
+            ));
+        }
+        assert!(store.page(SITE, NEWS).is_none());
+        assert_eq!(store.audit_trail().len(), audit_before);
+        assert_eq!(
+            SaveError::from(StoreError::Conflict).to_string(),
+            "page was not saved"
+        );
+    }
+
+    #[test]
+    fn hooks_run_on_every_kind_of_tokio_runtime_without_a_panic() {
+        // security review P0-18, M2: `block_in_place` panicked on a current-thread runtime
+        // that entered a multi-thread handle; with `panic = "abort"` that ended the process
+        let mut host = host();
+        let id = load_with(
+            &mut host,
+            "harmless",
+            Capabilities::none().allow_write(PatchField::Teaser),
+        );
+        let chain = HookChain::new(Arc::new(host), vec![id], Arc::new(FixtureReader)).unwrap();
+        let schema = schema();
+        let multi = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let single = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for entered in [false, true] {
+            let mut store = store();
+            // entered inside the current-thread task, so the pipeline sees the multi-thread
+            // handle while it is driven by the current-thread runtime (re-review T1)
+            let saved = single.block_on(async {
+                let _guard = entered.then(|| multi.handle().enter());
+                store
+                    .transaction_async(async |tx| {
+                        save_page_with_hooks(tx, &chain, &schema, request("set-teaser")).await
+                    })
+                    .await
+            });
+            assert!(saved.is_ok(), "entered multi-thread handle: {entered}");
+            let record = store.page(SITE, NEWS).unwrap();
+            assert_eq!(record.teaser().unwrap().as_str(), "Kurzfassung");
+        }
+    }
+
+    #[test]
+    fn running_chains_are_limited_and_an_abandoned_chain_stops_early() {
+        // security review P0-18, N1: a dropped save must not leave unbounded work behind
+        let mut host = host_with(HostLimits::default().tighten_running_chains(1));
+        let looping = load(&mut host, "endless-loop").unwrap();
+        let quick = load(&mut host, "harmless").unwrap();
+        let host = Arc::new(host);
+        let reader: Arc<dyn ContentReader> = Arc::new(FixtureReader);
+        let slow = HookChain::new(
+            Arc::clone(&host),
+            vec![looping; crate::MAX_HOOKS],
+            Arc::clone(&reader),
+        )
+        .unwrap();
+        let fast = HookChain::new(host, vec![quick], reader).unwrap();
+        let schema = schema();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut busy_store = store();
+            let mut other = store();
+            {
+                let mut started = std::pin::pin!(busy_store.transaction_async(async |tx| {
+                    save_page_with_hooks(tx, &slow, &schema, request("x")).await
+                }));
+                let first = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(started.as_mut().poll(cx).is_pending())
+                })
+                .await;
+                assert!(first, "the slow chain runs on its worker");
+                let refused = other
+                    .transaction_async(async |tx| {
+                        save_page_with_hooks(tx, &fast, &schema, request("Titel")).await
+                    })
+                    .await;
+                assert!(matches!(refused, Err(SaveError::Busy)));
+            }
+            // abandoned: the worker keeps its permit until the running hook ends at its
+            // deadline; then the slot is free again
+            let abandoned_at = Instant::now();
+            loop {
+                let saved = other
+                    .transaction_async(async |tx| {
+                        save_page_with_hooks(tx, &fast, &schema, request("Titel")).await
+                    })
+                    .await;
+                match saved {
+                    Ok(_) => break,
+                    Err(SaveError::Busy) => {
+                        assert!(
+                            abandoned_at.elapsed() < Duration::from_secs(1),
+                            "the abandoned chain kept its slot"
+                        );
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(other) => panic!("unexpected {other:?}"),
+                }
+            }
+            assert!(busy_store.page(SITE, NEWS).is_none());
+            assert_eq!(other.page(SITE, NEWS).unwrap().title().as_str(), "Titel");
+        });
+        assert_eq!(HostLimits::default().max_running_chains(), 64);
+        assert_eq!(
+            HostLimits::default()
+                .tighten_running_chains(100)
+                .max_running_chains(),
+            64,
+            "limits only tighten"
+        );
+    }
+
+    #[test]
+    fn an_abandoned_chain_starts_no_further_hook() {
+        // security review P0-18, N1: the flag is checked before every hook
+        let mut host = host();
+        let id = load_with(
+            &mut host,
+            "harmless",
+            Capabilities::none().allow_write(PatchField::Teaser),
+        );
+        let context = HookContext::new(
+            EDITOR,
+            Arc::new(site_tree()),
+            Arc::new(policy()),
+            Arc::new(FixtureReader),
+        );
+        let hooks = [id];
+        let mut patched = input("set-teaser");
+        let running = std::sync::atomic::AtomicBool::new(false);
+        let sources =
+            crate::pipeline::run_hooks(&host, &hooks, &context, &mut patched, &running).unwrap();
+        assert_eq!(patched.teaser.as_deref(), Some("Kurzfassung"));
+        assert_eq!(sources.len(), 1);
+
+        let mut untouched = input("set-teaser");
+        let abandoned = std::sync::atomic::AtomicBool::new(true);
+        assert!(matches!(
+            crate::pipeline::run_hooks(&host, &hooks, &context, &mut untouched, &abandoned),
+            Err(SaveError::Runtime)
+        ));
+        assert!(untouched.teaser.is_none());
+    }
+
+    #[test]
+    fn a_chain_is_limited_in_length() {
+        // security review P0-18, L2/H3: the chain bounds how long a save holds the site lock
+        // and how many audit sources it can produce
+        let mut host = host();
+        let id = load(&mut host, "harmless").unwrap();
+        let host = Arc::new(host);
+        let reader: Arc<dyn ContentReader> = Arc::new(FixtureReader);
+        let at_limit = vec![id.clone(); crate::MAX_HOOKS];
+        assert!(HookChain::new(Arc::clone(&host), at_limit, Arc::clone(&reader)).is_ok());
+        let over = vec![id; crate::MAX_HOOKS.saturating_add(1)];
+        assert_eq!(
+            HookChain::new(host, over, reader).unwrap_err(),
+            crate::TooManyHooks
+        );
+        assert_eq!(crate::TooManyHooks.to_string(), "too many hooks");
+        assert!(
+            crate::MAX_HOOKS.saturating_mul(PatchField::ALL.len())
+                <= bastioncms_keep::MAX_AUDIT_SOURCES
+        );
+    }
+
+    #[test]
     fn without_hooks_the_input_is_saved_unchanged() {
-        let host = host();
+        let host = Arc::new(host());
         let mut store = store();
         save(&mut store, &host, &[], EDITOR, NEWS, "Titel").unwrap();
         assert_eq!(store.page(SITE, NEWS).unwrap().title().as_str(), "Titel");
@@ -1047,6 +1335,7 @@ mod saving {
         // the event page
         let mut host = host();
         let id = load(&mut host, "harmless").unwrap();
+        let host = Arc::new(host);
         let mut store = store();
         let audit_before = store.audit_trail().len();
         assert!(matches!(
@@ -1071,6 +1360,7 @@ mod saving {
             .allow_read(kind("page"))
             .allow_write(PatchField::Teaser);
         let id = load_with(&mut host, "reader", caps);
+        let host = Arc::new(host);
         let mut store = store();
         save(&mut store, &host, &[&id], EDITOR, NEWS, "copy:4").unwrap();
         assert!(store.page(SITE, NEWS).unwrap().teaser().is_none());
@@ -1089,6 +1379,7 @@ mod saving {
             "harmless",
             Capabilities::none().allow_write(PatchField::Slug),
         );
+        let host = Arc::new(host);
         let mut store = store();
         assert!(matches!(
             save(&mut store, &host, &[&id], EDITOR, NEWS, "set-title"),
@@ -1105,6 +1396,7 @@ mod saving {
             "harmless",
             Capabilities::none().allow_write(PatchField::Link),
         );
+        let host = Arc::new(host);
         let mut store = store();
         match save(&mut store, &host, &[&id], EDITOR, NEWS, "evil-link") {
             Err(SaveError::Firewall(rejection)) => assert_eq!(rejection.field, PageField::Link),
@@ -1121,6 +1413,7 @@ mod saving {
         let mut host = host();
         let harmless = load(&mut host, "harmless").unwrap();
         let looping = load(&mut host, "endless-loop").unwrap();
+        let host = Arc::new(host);
         let mut store = store();
         match save(
             &mut store,
@@ -1156,6 +1449,7 @@ mod saving {
     fn later_hooks_see_earlier_patches() {
         let mut host = host();
         let id = load(&mut host, "harmless").unwrap();
+        let host = Arc::new(host);
         let mut store = store();
         // the first call patches the title to "Neuer Titel"; the second sees it and accepts
         save(&mut store, &host, &[&id, &id], EDITOR, NEWS, "set-title").unwrap();
@@ -1174,6 +1468,7 @@ mod saving {
             .allow_read(kind("page"))
             .allow_write(PatchField::Teaser);
         let id = load_with(&mut host, "reader", caps);
+        let host = Arc::new(host);
         let mut store = store();
         save(&mut store, &host, &[&id], EDITOR, NEWS, "copy:4").unwrap();
         assert!(store.page(SITE, NEWS).unwrap().teaser().is_none());
@@ -1188,13 +1483,13 @@ mod saving {
             store.page(SITE, NEWS).unwrap().teaser().unwrap().as_str(),
             "Geheim"
         );
-        let chain = HookChain::new(&host, vec![id], Arc::new(FixtureReader));
+        let chain = HookChain::new(Arc::clone(&host), vec![id], Arc::new(FixtureReader)).unwrap();
         assert!(format!("{chain:?}").contains("reader"));
     }
 
     #[test]
     fn store_refusal_is_reported() {
-        let host = host();
+        let host = Arc::new(host());
         let mut store = store();
         let other_schema = PageSchema::new(
             &DeploymentBase::new(TextLimits::hard_maximum(), 2048, 64),
@@ -1207,8 +1502,8 @@ mod saving {
                 layouts: vec!["standard".to_owned()],
             },
         );
-        let chain = HookChain::new(&host, vec![], Arc::new(FixtureReader));
-        let result = store.transaction(|tx| {
+        let chain = HookChain::new(Arc::clone(&host), vec![], Arc::new(FixtureReader)).unwrap();
+        let result = run(store.transaction_async(async |tx| {
             save_page_with_hooks(
                 tx,
                 &chain,
@@ -1218,9 +1513,11 @@ mod saving {
                     site: SITE,
                     page: NEWS,
                     input: input("Titel"),
+                    expected: None,
                 },
             )
-        });
+            .await
+        }));
         assert!(matches!(
             result,
             Err(SaveError::Store(StoreError::StaleSchema))
@@ -1230,5 +1527,375 @@ mod saving {
             "page was not saved",
             "generic message"
         );
+    }
+}
+
+// --- saving through hooks with PostgreSQL (ADR 0010) ---------------------------------------
+
+mod saving_pg {
+    use super::*;
+    use crate::pipeline::{HookChain, SaveError, SaveRequest, save_page_with_hooks};
+    use bastioncms_keep::{AuditSource, PgAdmin, PgContentStore, StoreError, migrator};
+    use bastioncms_keep_read::{LocalPool, PageReader, StoredPage};
+    use bastioncms_portcullis::{
+        DeploymentBase, PageSchema, PageSchemaSpec, SchemaVersion, TextLimits,
+    };
+    use bastioncms_warden::{CreatePage, EditContent};
+    use sqlx::Connection;
+    use sqlx::postgres::PgConnectOptions;
+    use std::str::FromStr;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::sync::OnceCell;
+
+    const OPERATOR: PrincipalId = PrincipalId::new(1000);
+
+    struct Setup {
+        migrate: PgConnectOptions,
+        backend: PgConnectOptions,
+        delivery: PgConnectOptions,
+    }
+
+    static SETUP: OnceCell<Setup> = OnceCell::const_new();
+    static NEXT_SITE: AtomicU64 = AtomicU64::new(1);
+
+    fn random_hex(bytes: usize) -> String {
+        let mut buffer = vec![0u8; bytes];
+        let mut file = std::fs::File::open("/dev/urandom").unwrap();
+        std::io::Read::read_exact(&mut file, &mut buffer).unwrap();
+        buffer.iter().fold(String::new(), |mut hex, b| {
+            let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{b:02x}"));
+            hex
+        })
+    }
+
+    /// A fresh, migrated database with login rights for the roles (test infrastructure; the
+    /// test itself goes through Keep only).
+    async fn setup() -> &'static Setup {
+        SETUP
+            .get_or_init(|| async {
+                let url = std::env::var("DATABASE_URL").expect(
+                    "DATABASE_URL missing; start the test database with scripts/test-db.sh",
+                );
+                let server = PgConnectOptions::from_str(&url).unwrap();
+                let mut conn = sqlx::PgConnection::connect_with(&server).await.unwrap();
+                let database = format!("bastion_casemate_{}", random_hex(6));
+                sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
+                // earlier test binaries may have given the roles login rights; the migration
+                // refuses that
+                sqlx::raw_sql(
+                    "ALTER ROLE bastion_migrate NOLOGIN; ALTER ROLE bastion_backend NOLOGIN; \
+                     ALTER ROLE bastion_delivery NOLOGIN",
+                )
+                .execute(&mut conn)
+                .await
+                .unwrap();
+                let admin = server.clone().database(&database);
+                let admin_pool = LocalPool::connect(admin.clone(), 1).await.unwrap();
+                migrator().run(admin_pool.pool()).await.unwrap();
+                let password = random_hex(16);
+                for role in ["bastion_migrate", "bastion_backend", "bastion_delivery"] {
+                    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                        "ALTER ROLE {role} LOGIN PASSWORD '{password}'"
+                    )))
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
+                }
+                let as_role = |role: &str| admin.clone().username(role).password(&password);
+                Setup {
+                    migrate: as_role("bastion_migrate"),
+                    backend: as_role("bastion_backend"),
+                    delivery: as_role("bastion_delivery"),
+                }
+            })
+            .await
+    }
+
+    fn schema() -> PageSchema {
+        PageSchema::new(
+            &DeploymentBase::new(TextLimits::hard_maximum(), 2048, 64),
+            SchemaVersion::new(1),
+            PageSchemaSpec {
+                title: TextLimits::default(),
+                teaser: TextLimits::default(),
+                max_slug_len: 64,
+                max_link_bytes: 2048,
+                layouts: vec!["standard".to_owned()],
+            },
+        )
+    }
+
+    /// A fresh site `root ── news` on which the editor may edit and create the news page only.
+    async fn site() -> (SiteId, PgContentStore) {
+        let setup = setup().await;
+        let site = SiteId::new(NEXT_SITE.fetch_add(1, Ordering::Relaxed));
+        let admin = PgAdmin::new(LocalPool::connect(setup.migrate.clone(), 1).await.unwrap());
+        admin
+            .create_site(OPERATOR, site, ROOT, &[AuditSource::cli()])
+            .await
+            .unwrap();
+        let store = PgContentStore::new(
+            LocalPool::connect(setup.backend.clone(), 2).await.unwrap(),
+            PolicyEngine::new(
+                PolicyVersion::new(1),
+                vec![
+                    Grant::new::<CreatePage>(OPERATOR, Scope::Site(site)),
+                    Grant::new::<EditContent>(EDITOR, Scope::Page(site, NEWS)),
+                ],
+            ),
+            schema(),
+        );
+        store
+            .transaction(site, async |tx| {
+                let auth = tx
+                    .authorize::<CreatePage>(OPERATOR, ResourceRef::Page(site, ROOT))
+                    .map_err(|_| StoreError::NotPermitted)?;
+                tx.create_page(&auth, NEWS).await
+            })
+            .await
+            .unwrap();
+        (site, store)
+    }
+
+    async fn stored(site: SiteId, page: PageId) -> Option<StoredPage> {
+        let delivery = LocalPool::connect(setup().await.delivery.clone(), 1)
+            .await
+            .unwrap();
+        PageReader::new(delivery).page(site, page).await.unwrap()
+    }
+
+    async fn save(
+        store: &PgContentStore,
+        host: &Arc<ExtensionHost>,
+        hooks: &[&ExtensionId],
+        (site, principal, page): (SiteId, PrincipalId, PageId),
+        title: &str,
+        expected: Option<u64>,
+    ) -> Result<bastioncms_keep::Revision, SaveError> {
+        let chain = HookChain::new(
+            Arc::clone(host),
+            hooks.iter().map(|&id| id.clone()).collect(),
+            Arc::new(FixtureReader),
+        )
+        .unwrap();
+        let schema = schema();
+        store
+            .transaction(site, async |tx| {
+                save_page_with_hooks(
+                    tx,
+                    &chain,
+                    &schema,
+                    SaveRequest {
+                        principal,
+                        site,
+                        page,
+                        input: PageInput {
+                            title: title.to_owned(),
+                            slug: "seite".to_owned(),
+                            teaser: None,
+                            link: None,
+                            layout: "standard".to_owned(),
+                        },
+                        expected: expected.map(bastioncms_keep::Revision::from_stored),
+                    },
+                )
+                .await
+            })
+            .await
+    }
+
+    fn teaser_host() -> (Arc<ExtensionHost>, ExtensionId) {
+        let mut host = host();
+        let id = load_with(
+            &mut host,
+            "harmless",
+            Capabilities::none().allow_write(PatchField::Teaser),
+        );
+        let host = Arc::new(host);
+        (host, id)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn accepted_and_enriched_saves_are_stored() {
+        let (site, store) = site().await;
+        let (host, id) = teaser_host();
+        let first = save(&store, &host, &[&id], (site, EDITOR, NEWS), "Ruhig", None)
+            .await
+            .unwrap();
+        assert_eq!(stored(site, NEWS).await.unwrap().title, "Ruhig");
+        save(
+            &store,
+            &host,
+            &[&id],
+            (site, EDITOR, NEWS),
+            "set-teaser",
+            Some(first.get()),
+        )
+        .await
+        .unwrap();
+        let page = stored(site, NEWS).await.unwrap();
+        assert_eq!(page.title, "set-teaser");
+        assert_eq!(page.teaser.as_deref(), Some("Kurzfassung"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejections_and_hook_failures_store_nothing() {
+        let (site, store) = site().await;
+        let mut host = super::host();
+        let id = load_with(
+            &mut host,
+            "harmless",
+            Capabilities::none().allow_write(PatchField::Teaser),
+        );
+        let looping = load(&mut host, "endless-loop").unwrap();
+        let host = Arc::new(host);
+        // reject: an empty title is refused by the harmless extension
+        assert!(matches!(
+            save(&store, &host, &[&id], (site, EDITOR, NEWS), "", None).await,
+            Err(SaveError::Rejected(_))
+        ));
+        // patch outside the capability (title) fails the save
+        assert!(matches!(
+            save(
+                &store,
+                &host,
+                &[&id],
+                (site, EDITOR, NEWS),
+                "set-title",
+                None
+            )
+            .await,
+            Err(SaveError::Hook(CallError::NotPermitted))
+        ));
+        // a hook that runs past its deadline fails the save (and ends the site lock)
+        assert!(matches!(
+            save(&store, &host, &[&looping], (site, EDITOR, NEWS), "x", None).await,
+            Err(SaveError::Hook(CallError::Timeout))
+        ));
+        // a patch the firewall refuses
+        let linker = {
+            let mut linking = super::host();
+            let id = load_with(
+                &mut linking,
+                "harmless",
+                Capabilities::none().allow_write(PatchField::Link),
+            );
+            (Arc::new(linking), id)
+        };
+        assert!(matches!(
+            save(
+                &store,
+                &linker.0,
+                &[&linker.1],
+                (site, EDITOR, NEWS),
+                "evil-link",
+                None
+            )
+            .await,
+            Err(SaveError::Firewall(_))
+        ));
+        assert!(stored(site, NEWS).await.is_none());
+        // the site is not left locked: a following save goes through
+        save(&store, &host, &[], (site, EDITOR, NEWS), "Danach", None)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_for_another_site_is_refused_in_both() {
+        // the transaction covers one site; a request naming another gets no token there
+        let (other, _) = site().await;
+        let (site, store) = site().await;
+        let (host, id) = teaser_host();
+        let chain = HookChain::new(host, vec![id], Arc::new(FixtureReader)).unwrap();
+        let schema = schema();
+        let result = store
+            .transaction(site, async |tx| {
+                save_page_with_hooks(
+                    tx,
+                    &chain,
+                    &schema,
+                    SaveRequest {
+                        principal: EDITOR,
+                        site: other,
+                        page: NEWS,
+                        input: PageInput {
+                            title: "set-teaser".to_owned(),
+                            slug: "seite".to_owned(),
+                            teaser: None,
+                            link: None,
+                            layout: "standard".to_owned(),
+                        },
+                        expected: None,
+                    },
+                )
+                .await
+            })
+            .await;
+        assert!(matches!(result, Err(SaveError::NotPermitted)));
+        assert!(stored(site, NEWS).await.is_none());
+        assert!(stored(other, NEWS).await.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_user_must_be_allowed_and_up_to_date() {
+        let (site, store) = site().await;
+        let (host, id) = teaser_host();
+        // confused deputy: the extension may patch, the user may not edit the root
+        assert!(matches!(
+            save(
+                &store,
+                &host,
+                &[&id],
+                (site, EDITOR, ROOT),
+                "set-teaser",
+                None
+            )
+            .await,
+            Err(SaveError::NotPermitted)
+        ));
+        assert!(matches!(
+            save(
+                &store,
+                &host,
+                &[&id],
+                (site, CHIEF, NEWS),
+                "set-teaser",
+                None
+            )
+            .await,
+            Err(SaveError::NotPermitted)
+        ));
+        let first = save(&store, &host, &[&id], (site, EDITOR, NEWS), "erst", None)
+            .await
+            .unwrap();
+        save(
+            &store,
+            &host,
+            &[&id],
+            (site, EDITOR, NEWS),
+            "zweit",
+            Some(first.get()),
+        )
+        .await
+        .unwrap();
+        for outdated in [Some(first.get()), None] {
+            assert!(matches!(
+                save(
+                    &store,
+                    &host,
+                    &[&id],
+                    (site, EDITOR, NEWS),
+                    "set-teaser",
+                    outdated
+                )
+                .await,
+                Err(SaveError::Store(StoreError::Conflict))
+            ));
+        }
+        assert_eq!(stored(site, NEWS).await.unwrap().title, "zweit");
     }
 }

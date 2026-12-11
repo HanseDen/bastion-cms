@@ -251,10 +251,7 @@ impl Contract for InMemory {
     }
 
     async fn revision(&self, page: PageId) -> Option<Revision> {
-        self.store
-            .pages
-            .get(&(self.site, page))
-            .map(|(revision, _)| *revision)
+        self.store.revision(self.site, page)
     }
 
     async fn audit_entries(&self) -> usize {

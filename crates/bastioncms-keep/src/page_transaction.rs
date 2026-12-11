@@ -40,6 +40,11 @@ mod sealed {
 /// Every write re-checks its token against the store's own state (ADR 0007); `save` refuses
 /// a record when the page was saved since `expected` ([`StoreError::Conflict`]), in both
 /// stores.
+///
+/// A write happens when its future is awaited, in both stores. Treat a failed or abandoned
+/// write as the end of the transaction: PostgreSQL rolls the transaction back even if the
+/// caller swallows the error or drops the future (security review P0-18, M1); in the
+/// in-memory store a failed write changes nothing, so there is nothing to roll back.
 pub trait PageTransaction<'b>: sealed::Sealed + Send {
     /// Asks the store's policy whether `principal` may perform `P` on `resource`.
     ///
@@ -97,24 +102,24 @@ impl<'b> PageTransaction<'b> for Transaction<'b, '_> {
         Transaction::policy(self)
     }
 
-    fn save(
+    // Written when awaited, as in PostgreSQL (security review P0-18, L1).
+    async fn save(
         &mut self,
         auth: &Authorized<'b, EditContent>,
         record: Validated<PageRecord>,
         expected: Option<Revision>,
         sources: &[AuditSource],
-    ) -> impl Future<Output = Result<Revision, StoreError>> + Send {
-        // The in-memory store does not wait; the result is ready at once.
-        core::future::ready(self.save_page_attributed(auth, record, expected, sources))
+    ) -> Result<Revision, StoreError> {
+        self.save_page_attributed(auth, record, expected, sources)
     }
 
-    fn create(
+    async fn create(
         &mut self,
         auth: &Authorized<'b, CreatePage>,
         page: PageId,
         sources: &[AuditSource],
-    ) -> impl Future<Output = Result<Revision, StoreError>> + Send {
-        core::future::ready(self.create_page_attributed(auth, page, sources))
+    ) -> Result<Revision, StoreError> {
+        self.create_page_attributed(auth, page, sources)
     }
 }
 
