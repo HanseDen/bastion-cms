@@ -5,3 +5,6 @@
 .claude/settings.local.json
 /.idea
 /test-extensions/target
+/fuzz/target
+/fuzz/artifacts
+/fuzz/corpus

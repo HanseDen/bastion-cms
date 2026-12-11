@@ -772,13 +772,30 @@ Bewusst offen: Die Setup-Funktionen des Speicher-Stores (`add_site`, `replace_po
 Ein Token für die Policy-Verwaltung gehört zur gespeicherten Policy in Phase 1. Betrieb (P0-16):
 Das Helm-Chart braucht ein weiteres Secret für `bastion_setup`.
 
-### ☐ P0-14 Fuzzing
+### ☑ P0-14 Fuzzing
 
 **Ziel:** `cargo-fuzz`-Targets für `validate_plain_text`, Link-Parsing, Rich-Text-Renderer,
 Template-Linter und Pfad-Normalisierung. Kurzlauf (z. B. 60 s pro Target) als eigenes Skript.
 
 **Hinweis:** `cargo-fuzz` braucht eine Nightly-Toolchain; das Fuzzing läuft daher getrennt von
 `verify.sh` und nutzt die Nightly-Toolchain nur dafür.
+
+**Ergebnis (2026-12-11):** Eigener Workspace `fuzz/` mit fünf Zielen und Orakeln
+(`plain_text`, `link`, `rich_text`, `template`, `path`; Übersicht in `docs/testing.md`),
+`scripts/fuzz.sh`. Eingaben werden aus Rohbytes dekodiert (eigener Dekoder für Rich-Text-Bäume
+bis über `MAX_DEPTH` hinaus), daher außer `libfuzzer-sys` keine weitere Abhängigkeit. Jedes
+Ziel wurde per Mutation geprüft (Kodierung von `<` entfernt, Auto-Escape aus, `http` erlaubt,
+Großbuchstaben in Pfaden): Alle fünf finden den Fehler in unter 60 s. Dabei zeigte sich, dass
+das Template-Orakel zunächst leer lief (Vorlagenname ohne Endung, jede Eingabe vorher
+abgelehnt); ein Unit-Test stellt jetzt sicher, dass die Startvorlagen wirklich gerendert
+werden. Kurzlauf je 60 s ohne Befund.
+
+Offen: `libfuzzer-sys` steht nicht in `deps-allowlist.txt` und `c-deps-allowlist.txt`, weil die
+Prüfskripte nur den Haupt-Workspace sehen; ob der Fuzz-Workspace dort eingetragen oder von
+`cargo deny` mitgeprüft werden soll, ist eine Entscheidung zu den Guardrails (Vorschlag im
+Abschlussbericht). `cargo deny` auf `fuzz/`: Advisories und Quellen ok, Lizenz scheitert an
+`NCSA` (libFuzzer aus LLVM, OSI- und FSF-frei), die `deny.toml` nicht erlaubt; der Fuzz-Workspace
+wird nicht verteilt. Fuzzing in der CI (nächtlich) ebenfalls nur als Vorschlag.
 
 ### ☐ P0-16 Lokale Umgebung: Compose und Kubernetes (k3d/kind)
 

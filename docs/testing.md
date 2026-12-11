@@ -29,10 +29,31 @@ wenn die Garantie bricht.
 | Property-Tests | Invarianten über viele Eingaben (z. B. „Ausgabe ist immer NFC“, „Validieren ist idempotent“) | `tests/` bzw. Testmodul, `proptest` (ab P0-04) | `cargo test` |
 | Integrationstests | Zusammenspiel mit PostgreSQL und Valkey (Rollen, RLS, Audit) | `crates/<crate>/tests/`, Container per Skript | ab P0-11, eigenes Skript |
 | Malicious-Extension-Tests | Sandbox-Grenzen (Endlosschleife, Speicherbombe, unerlaubte Imports) | `test-extensions/` | ab P0-09 |
-| Fuzzing | Parser und Normalisierer | `fuzz/`, `cargo-fuzz` (Nightly) | ab P0-14, getrennt von `verify.sh` |
+| Fuzzing | Parser, Kodierer, Linter (mit Orakeln) | `fuzz/`, `cargo-fuzz` (Nightly) | `scripts/fuzz.sh`, getrennt von `verify.sh` |
 | Benchmarks | Ziele aus ADR 0002 | `benches/`, `criterion` | ab P0-06 |
 | Cluster-Tests | Helm-Chart, NetworkPolicies, Probes | lokal auf k3d/kind | ab P0-16 |
 | DAST, Pentest | Gesamtsystem von außen | Testumgebung | vor Releases (Architektur) |
+
+## Fuzzing
+
+`fuzz/` ist ein eigener Workspace (libFuzzer ist C++ und braucht Nightly; im Prozess der
+Binaries landet davon nichts). Jedes Ziel prüft ein **Orakel**, nicht nur „kein Absturz“:
+
+| Ziel | Funktion | Orakel |
+| --- | --- | --- |
+| `plain_text` | `validate_plain_text` | angenommene Werte sind idempotent, getrimmt, in den Grenzen, ohne Steuer- und Bidi-Zeichen |
+| `link` | `validate_link` | nur `https`, `mailto`, `tel` oder Seiten des eigenen Baums; ohne Leer- und Steuerzeichen; idempotent |
+| `rich_text` | `render_rich_text` | Ausgabe nur mit erlaubten Tags und Attributen, ausgeglichen, keine verschachtelten Links, jedes `&` eine Entität, jedes `href` sicher; interne Links nur der gerenderten Site |
+| `template` | `check_source`, `Theme` | eine angenommene Vorlage gibt einen Wert nie unkodiert aus |
+| `path` | `path_segments` | angenommene Pfade sind kanonisch und setzen sich aus den Slugs wieder zusammen |
+
+- `scripts/fuzz.sh [sekunden] [ziel …]` führt erst die Unit-Tests der Orakel aus (auch, dass
+  sie nicht leer laufen: die Startvorlagen werden wirklich gerendert), dann jedes Ziel (Standard
+  60 s). Korpus und Funde liegen unter `target/fuzz/`; ein Fund lässt das Skript fehlschlagen.
+- Start-Korpus `fuzz/seeds/<ziel>/` und Wörterbuch `fuzz/dict/<ziel>.dict` sind optional.
+- Zum Bauen startet das Skript die Test-Datenbank (sqlx-Makros in `keep-read` über Gatehouse).
+- Ein neues Orakel wird mit einer Mutation geprüft: Fehler in den geprüften Code einbauen,
+  das Ziel muss ihn finden (für alle fünf Ziele bei P0-14 gemacht).
 
 ## Testabdeckung
 

@@ -1,0 +1,63 @@
+# Fuzz-Ziele (P0-14). Eigener Workspace, nicht Teil des Haupt-Workspaces: libfuzzer-sys bringt
+# libFuzzer (C++) mit und braucht Nightly. Freigegeben 2026-12-10 nur fuer diesen Workspace;
+# im Prozess der Binaries landet davon nichts. Aufruf ueber scripts/fuzz.sh.
+#
+# Eigener unsafe-Code ist verboten; unsafe steckt nur im von `fuzz_target!` erzeugten
+# Einstiegspunkt (`extern "C"`, `no_mangle`), deshalb kein `forbid(unsafe_code)` auf Crate-Ebene.
+# Die Orakel in src/ verbieten unsafe selbst.
+[workspace]
+
+[package]
+name = "bastioncms-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+libfuzzer-sys = "0.4"
+bastioncms-domain = { path = "../crates/bastioncms-domain" }
+bastioncms-portcullis = { path = "../crates/bastioncms-portcullis" }
+bastioncms-render = { path = "../crates/bastioncms-render" }
+bastioncms-gatehouse = { path = "../crates/bastioncms-gatehouse" }
+
+[[bin]]
+name = "plain_text"
+path = "fuzz_targets/plain_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "link"
+path = "fuzz_targets/link.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rich_text"
+path = "fuzz_targets/rich_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "template"
+path = "fuzz_targets/template.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "path"
+path = "fuzz_targets/path.rs"
+test = false
+doc = false
+bench = false
