@@ -1,0 +1,39 @@
+# Werte des Charts. Sicherheitsrelevante Einstellungen (securityContext, NetworkPolicies,
+# Pod-Security) sind nicht konfigurierbar, nur verschaerfbar (I9).
+
+gatehouse:
+  image:
+    repository: bastioncms/gatehouse
+    # Tag fuer lokale Cluster; produktiv per Digest pinnen (digest hat Vorrang).
+    tag: dev
+    digest: ""
+  replicas: 2
+  # Host-Name (klein, ohne Port) -> Site.
+  hosts:
+    demo.localhost: 1
+  # Secret mit dem Schluessel "url": Datenbank-URL der Rolle bastion_delivery. Fuer entfernte
+  # Datenbanken mit sslmode=verify-full und sslrootcert (offen, siehe docs/plan/phase-0.md).
+  databaseSecret: bastioncms-delivery-db
+  resources:
+    requests: { cpu: 50m, memory: 32Mi }
+    limits: { cpu: "1", memory: 128Mi }
+  tmpSize: 16Mi
+  # Woher Anfragen kommen duerfen (NetworkPolicy): Namespaces mit diesen Labels, z. B. der
+  # Ingress-Controller. Leer = keine eingehenden Verbindungen (I5).
+  ingressFromNamespaces: []
+  #  - kubernetes.io/metadata.name: kube-system
+
+database:
+  # Pods der Datenbank (Ziel der Egress-Policy), z. B. CloudNativePG.
+  podLabels:
+    cnpg.io/cluster: bastioncms-db
+  port: 5432
+
+valkey:
+  enabled: true
+  image: valkey/valkey:9.2.2-alpine@sha256:ae04a5023e8dcdcf6aee74542ca38e1e55769bad888e7b2fb99c232b6a63b21a
+  # Secret mit dem Schluessel "password".
+  passwordSecret: bastioncms-valkey
+  resources:
+    requests: { cpu: 20m, memory: 32Mi }
+    limits: { cpu: 500m, memory: 128Mi }

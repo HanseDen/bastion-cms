@@ -811,6 +811,65 @@ Valkey und PostgreSQL erreicht, aber nichts sonst (NetworkPolicy); mit ungültig
 wird der Pod nicht ready; das Binary läuft ohne einen einzigen beschreibbaren Pfad außer `/tmp`
 (`emptyDir` mit Limit).
 
+**Stand (2026-12-11, Teil 1, nicht abgeschlossen):**
+
+Erledigt:
+- Gatehouse: Frist je Verbindung gegen Slowloris ohne neue Abhängigkeit (`connection.rs`):
+  vollständiger Anfragekopf binnen `CONNECTION_DEADLINE` (10 s, ab Annahme bzw. letzter
+  Antwort), danach bis zur ersten Antwort `IN_FLIGHT_LIMIT` (10 s); höchstens
+  `MAX_CONNECTIONS` (1024) offene Verbindungen; Herunterfahren nach `DRAIN_LIMIT` (15 s)
+  begrenzt. Security-Review: H1 (Frist schnitt laufende Anfragen ab), L1, L2 behoben, mit
+  Regressionstests (ohne Fix rot). Re-Review: R1 (leere Zeilen vor der Anfragezeile öffneten
+  das In-Flight-Fenster) behoben mit Test; Grenze dokumentiert: höchstens
+  `CONNECTION_DEADLINE + IN_FLIGHT_LIMIT` ohne Schreiben des Servers, Body-Bytes nach einer
+  Antwort können ein weiteres Fenster je Antwort öffnen (Ablehnung von Bodies vor dem Handler
+  wäre die Abhilfe). R2: Die Drain-Grenze beendet nur das Warten; die Verbindungstasks enden
+  mit der Laufzeit (`shutdown_timeout` in `main`), Doku und Log korrigiert.
+- `deploy/theme/` (Standard-Theme, Test: lädt und kodiert), `deploy/gatehouse.Dockerfile`
+  (`FROM scratch`, `USER 65532:65532`), `scripts/build-gatehouse-image.sh`: statisches
+  musl-Binary mit `cargo auditable` (Abbruch, wenn dynamisch oder ohne Crate-Liste), Image mit
+  genau Binary und Theme-Dateien, `trivy` (0 Befunde), SBOM mit `syft` (140 Pakete),
+  Image 3,4 MB. musl-Target in `rust-toolchain.toml`.
+- `deploy/compose.yaml` (PostgreSQL, Valkey, gepinnt, nur 127.0.0.1, nur lesbar, ohne
+  Capabilities) und `scripts/dev-env.sh up|down`: Migration, Rollen-Logins, Demo-Site;
+  Zugangsdaten zufällig unter `target/dev-env/` (0700). Lauf erfolgreich.
+- `deploy/helm/bastioncms`: Gatehouse, Valkey, NetworkPolicies (Namespace standardmäßig
+  verweigernd; Gatehouse hinaus nur DNS, Datenbank, Valkey; hinein nur aus freigegebenen
+  Namespaces), Pod Security `restricted` fest im Chart, kein Service-Account-Token,
+  `emptyDir` mit Limit, Secrets nur als Dateien. `scripts/check-helm.sh` prüft das offline
+  (Gegenprobe: erkennt fehlendes `readOnlyRootFilesystem` und fehlende Default-Deny-Policy).
+
+Offen, mit Entscheidung durch den Menschen:
+- **TLS zur Datenbank:** `tls-rustls-ring-webpki` vertraut in sqlx 0.9.1 immer zusätzlich
+  allen öffentlichen Mozilla-Wurzeln (`import_root_certs`), `sslrootcert` wird nur
+  hinzugefügt; „nur der CA aus dem Secret“ ist damit nicht erreichbar. Optionen: (a) webpki
+  trotzdem (öffentliche CAs dürfen keine Zertifikate für `.svc`-Namen ausstellen; Restrisiko
+  Fehlausstellung), (b) `tls-rustls-ring-native-roots` (im scratch-Image gibt es keinen
+  System-Store, also nur der CA aus dem Secret; auf anderen Systemen zählt der System-Store),
+  (c) Upstream-Änderung in sqlx (Option ohne eingebaute Wurzeln). Bis dahin verbindet sich
+  Gatehouse nur lokal (`check_local`); im Cluster wird der Pod daher nicht ready (fail closed).
+  Empfehlung: (b) mit Startprüfung, dass `SSL_CERT_FILE`/`SSL_CERT_DIR` nicht gesetzt sind,
+  und Issue bei sqlx für (c).
+- **Datenbank im Cluster:** CloudNativePG-Cluster, Migrations-Job und Mason-Image fehlen. Die
+  Rollenprüfung der Migration (keine Logins vor der Migration) verträgt sich nicht mit
+  CNPG-`managed roles`, die Rollen vor der Migration anlegen; Vorschlag: Migration als Job mit
+  dem Superuser-Secret, danach Logins per Job aus eigenen Secrets.
+- **Laufzeittest des Images** (nur lesbar außer `/tmp`, ohne Capabilities, liefert die
+  Demo-Seite): Der Aufruf wurde vom Auto-Mode-Classifier abgelehnt (Kopie der
+  Datenbank-URL in eine für den Container-Benutzer lesbare Datei); nicht umgangen, bitte selbst
+  ausführen oder freigeben.
+- **Theme im Image** widerspricht „Image enthält genau eine Datei“; umgesetzt ist Binary plus
+  Theme-Dateien (geprüft gegen genau diese Liste). Alternative: Theme ins Binary einbetten.
+- Security-Review P0-16, M1: Ein Angreifer kann alle Verbindungsplätze belegen; die Probes laufen
+  über denselben Port, der Pod würde neu gestartet. Vorschlag: eigener Health-Port ohne Limit,
+  kürzere Leerlauffrist als Kopffrist, Höchstdauer je Verbindung; Limits je Client-IP am
+  Ingress. L3: Keep-alive-Frist des Ingress muss kürzer sein als die von Gatehouse (10 s).
+  N1: `poll_write_vectored` fehlt (Benchmark).
+- `dev-env.sh` legt die Passwörter für PostgreSQL und Valkey als 0644 ab (Container-Benutzer
+  müssen lesen); geschützt nur durch das Verzeichnis (0700).
+- Deployment auf k3d, Test der NetworkPolicies im Cluster und Pod-Security-Label des
+  Namespace stehen aus.
+
 ### ☐ P0-17 Erste Performance-Messung
 
 **Ziel:** Lasttest gegen Gatehouse im lokalen Cluster, Vergleich mit den Zielen aus ADR 0002.

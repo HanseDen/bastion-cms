@@ -27,7 +27,11 @@ fn main() -> ExitCode {
         tracing::error!("runtime could not start");
         return ExitCode::FAILURE;
     };
-    match runtime.block_on(run(&config, shutdown_signal())) {
+    let result = runtime.block_on(run(&config, shutdown_signal()));
+    // Connections still open after the drain limit end here, without waiting long for
+    // blocking work (re-review P0-16, R2).
+    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!(?error, "delivery stopped");

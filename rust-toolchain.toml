@@ -3,5 +3,6 @@
 channel = "1.97.0"
 components = ["clippy", "rustfmt"]
 # Fuer die Test-Extensions (P0-09): no_std-Gaeste und Gaeste mit std/WASI.
-targets = ["wasm32-unknown-unknown", "wasm32-wasip2"]
+# musl fuer statische Binaries in Images FROM scratch (P0-16).
+targets = ["wasm32-unknown-unknown", "wasm32-wasip2", "x86_64-unknown-linux-musl"]
 profile = "minimal"

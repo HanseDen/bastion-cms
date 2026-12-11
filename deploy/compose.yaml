@@ -1,0 +1,57 @@
+# Schneller lokaler Zyklus (P0-16): PostgreSQL und Valkey, nur auf 127.0.0.1.
+# Start, Migration, Rollen und Demo-Site: scripts/dev-env.sh up (erzeugt target/dev-env/).
+# Images auf Version und Digest gepinnt; PostgreSQL wie scripts/test-db.sh.
+name: bastioncms-dev
+
+services:
+  postgres:
+    image: postgres:17-alpine@sha256:6f30057d31f5861b66f3545d4821f987aacf1dd920765f0acadea0c58ff975b1
+    environment:
+      POSTGRES_DB: bastion
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres-admin
+    secrets:
+      - postgres-admin
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    read_only: true
+    tmpfs:
+      - /run/postgresql
+      - /tmp
+    cap_drop: [ALL]
+    # Das Entrypoint-Skript legt das Datenverzeichnis an und wechselt zum Benutzer postgres.
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "bastion"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  valkey:
+    # Noch ohne Nutzer im Code (Cache folgt in Phase 1); nie Quelle der Wahrheit (ADR 0003).
+    image: valkey/valkey:9.2.2-alpine@sha256:ae04a5023e8dcdcf6aee74542ca38e1e55769bad888e7b2fb99c232b6a63b21a
+    entrypoint: ["sh", "-c", "exec valkey-server --save '' --appendonly no --requirepass \"$$(cat /run/secrets/valkey)\""]
+    secrets:
+      - valkey
+    ports:
+      - "127.0.0.1:56379:6379"
+    read_only: true
+    user: "65532:65532"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD-SHELL", "valkey-cli -a \"$$(cat /run/secrets/valkey)\" --no-auth-warning ping | grep -q PONG"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+secrets:
+  postgres-admin:
+    file: ../target/dev-env/postgres-admin
+  valkey:
+    file: ../target/dev-env/valkey
+
+volumes:
+  postgres-data:

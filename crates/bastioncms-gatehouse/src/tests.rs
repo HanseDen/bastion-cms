@@ -2,8 +2,11 @@
 //! integration tests of Keep.
 
 use super::*;
+use crate::connection::ConnectionLimits;
+use crate::server::serve_with;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -568,4 +571,235 @@ async fn the_database_reader_is_a_page_source() {
     let reader = PageReader::new(pool);
     let found = PageSource::page_at(&reader, SiteId::new(987_654), &["nope"]).await;
     assert_eq!(found, Ok(None));
+}
+
+// --- connections: deadline and limit (P0-16, Slowloris) -------------------------------------
+
+/// Serves `gatehouse` with `limits` on a fresh local port; returns the address and a stop
+/// switch.
+async fn serve_limited(
+    limits: ConnectionLimits,
+) -> (std::net::SocketAddr, tokio::sync::oneshot::Sender<()>) {
+    let (gatehouse, _) = app_with("<p>{{ title }}</p>");
+    serve_source(gatehouse, limits).await.0
+}
+
+/// Serves `gatehouse` with `limits`; returns the address, a stop switch and the server task.
+async fn serve_source<S: PageSource>(
+    gatehouse: Arc<Gatehouse<S>>,
+    limits: ConnectionLimits,
+) -> (
+    (std::net::SocketAddr, tokio::sync::oneshot::Sender<()>),
+    tokio::task::JoinHandle<Result<(), RunError>>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve_with(listener, gatehouse, limits, async {
+        drop(stopped.await);
+    }));
+    ((address, stop), server)
+}
+
+/// Answers like [`Fixed`] after `delay`.
+struct Slow(Duration);
+
+impl PageSource for Slow {
+    async fn page_at(
+        &self,
+        site: SiteId,
+        segments: &[&str],
+    ) -> Result<Option<StoredPage>, ReadError> {
+        tokio::time::sleep(self.0).await;
+        Fixed.page_at(site, segments).await
+    }
+}
+
+fn gatehouse_with<S: PageSource>(source: S) -> Arc<Gatehouse<S>> {
+    let hosts = HostTable([("example.local".to_owned(), 1)].into());
+    Arc::new(Gatehouse::new(&hosts, theme("<p>{{ title }}</p>"), source))
+}
+
+const REQUEST: &[u8] = b"GET /news HTTP/1.1\r\nHost: example.local\r\n\r\n";
+
+/// Reads one response head and body of a keep-alive connection (the body is short).
+async fn read_response(stream: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut buffer = vec![0_u8; 16 * 1024];
+    let read = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
+    String::from_utf8_lossy(buffer.get(..read).unwrap()).into_owned()
+}
+
+/// Whether the server closes `stream` within `within`, without sending a response.
+async fn closed_without_answer(stream: &mut tokio::net::TcpStream, within: Duration) -> bool {
+    use tokio::io::AsyncReadExt;
+    let mut buffer = [0_u8; 64];
+    matches!(
+        tokio::time::timeout(within, stream.read(&mut buffer)).await,
+        Ok(Ok(0) | Err(_))
+    )
+}
+
+#[tokio::test]
+async fn a_request_whose_headers_never_complete_is_cut_off() {
+    use tokio::io::AsyncWriteExt;
+    let deadline = Duration::from_millis(300);
+    let (address, _stop) = serve_limited(ConnectionLimits::new(deadline, 8)).await;
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    // Slowloris: a byte now and then, the headers never end
+    for chunk in [
+        &b"GET /news HTTP/1.1\r\n"[..],
+        b"Host: exa",
+        b"mple.local\r\n",
+        b"X-A: 1\r\n",
+    ] {
+        // the server may already have closed the connection (review P0-16, N3)
+        if stream.write_all(chunk).await.is_err() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(closed_without_answer(&mut stream, Duration::from_secs(2)).await);
+}
+
+#[tokio::test]
+async fn keep_alive_works_within_the_deadline_and_idle_connections_close() {
+    use tokio::io::AsyncWriteExt;
+    let deadline = Duration::from_millis(400);
+    let (address, _stop) = serve_limited(ConnectionLimits::new(deadline, 8)).await;
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    for _ in 0..3 {
+        stream.write_all(REQUEST).await.unwrap();
+        let response = read_response(&mut stream).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        // each response starts a fresh deadline for the next request
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    // an idle connection is closed after the deadline
+    assert!(closed_without_answer(&mut stream, Duration::from_secs(2)).await);
+}
+
+#[tokio::test]
+async fn connections_beyond_the_limit_wait_until_one_closes() {
+    use tokio::io::AsyncWriteExt;
+    let (address, _stop) = serve_limited(ConnectionLimits::new(Duration::from_secs(5), 1)).await;
+    let first = tokio::net::TcpStream::connect(address).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut second = tokio::net::TcpStream::connect(address).await.unwrap();
+    second.write_all(REQUEST).await.unwrap();
+    let mut buffer = [0_u8; 64];
+    let waited = tokio::time::timeout(Duration::from_millis(300), async {
+        use tokio::io::AsyncReadExt;
+        second.read(&mut buffer).await
+    })
+    .await;
+    assert!(waited.is_err(), "the second connection was served at once");
+    drop(first);
+    let response = read_response(&mut second).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+}
+
+#[test]
+fn the_deadline_outlasts_the_request_timeout() {
+    // a page may take up to REQUEST_TIMEOUT; the connection must not be cut off meanwhile
+    const {
+        assert!(CONNECTION_DEADLINE.as_millis() > REQUEST_TIMEOUT.as_millis());
+        assert!(MAX_CONNECTIONS >= MAX_CONCURRENT_PAGES);
+    }
+}
+
+#[test]
+fn the_shipped_theme_loads_and_renders_escaped() {
+    // deploy/theme goes into the image (P0-16); it must pass the linter and render the
+    // values delivery provides, with and without teaser
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/theme");
+    let theme = Theme::load_dir(&dir, ThemeLimits::default()).unwrap();
+    for teaser in [None, Some("<b>&</b>")] {
+        let html = theme
+            .render("page.html", &delivery::page_context("<script>", teaser))
+            .unwrap();
+        assert!(
+            html.as_str().contains("<h1>&lt;script&gt;</h1>"),
+            "{}",
+            html.as_str()
+        );
+        assert!(!html.as_str().contains("<script>"));
+        assert_eq!(
+            html.as_str()
+                .contains("<p>&lt;b&gt;&amp;&lt;&#x2f;b&gt;</p>"),
+            teaser.is_some(),
+            "{}",
+            html.as_str()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_request_in_flight_is_not_cut_off_by_the_deadline() {
+    // Review P0-16, H1: hyper keeps reading while the handler runs; the deadline for the
+    // headers must not end a request whose headers are complete
+    use tokio::io::AsyncWriteExt;
+    let deadline = Duration::from_millis(400);
+    let lookup = Duration::from_millis(300);
+    let ((address, _stop), _) = serve_source(
+        gatehouse_with(Slow(lookup)),
+        ConnectionLimits::new(deadline, 8),
+    )
+    .await;
+    // keep-alive: the second request comes late in the window of the first response
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    stream.write_all(REQUEST).await.unwrap();
+    assert!(read_response(&mut stream).await.starts_with("HTTP/1.1 200"));
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    stream.write_all(REQUEST).await.unwrap();
+    let response = read_response(&mut stream).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    // a fresh connection whose headers take most of the window
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let (head, tail) = REQUEST.split_at(20);
+    stream.write_all(head).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    stream.write_all(tail).await.unwrap();
+    let response = read_response(&mut stream).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+}
+
+#[tokio::test]
+async fn shutdown_does_not_wait_for_hanging_requests() {
+    // Review P0-16, L1: draining after the signal is bounded
+    use tokio::io::AsyncWriteExt;
+    let limits =
+        ConnectionLimits::new(CONNECTION_DEADLINE, 8).with_drain(Duration::from_millis(200));
+    let ((address, stop), server) = serve_source(gatehouse_with(Hanging), limits).await;
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    stream.write_all(REQUEST).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    stop.send(()).unwrap();
+    let stopped = tokio::time::timeout(Duration::from_secs(2), server).await;
+    assert!(matches!(stopped, Ok(Ok(Ok(())))), "{stopped:?}");
+}
+
+#[tokio::test]
+async fn leading_empty_lines_do_not_start_the_in_flight_window() {
+    // Re-review P0-16, R1: hyper skips empty lines before the request line
+    use tokio::io::AsyncWriteExt;
+    let deadline = Duration::from_millis(300);
+    let (address, _stop) = serve_limited(ConnectionLimits::new(deadline, 8)).await;
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for chunk in [
+        &b"\r\n\r\n"[..],
+        b"GET /news",
+        b" HTTP/1.1\r\n",
+        b"Host: exa",
+    ] {
+        if stream.write_all(chunk).await.is_err() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(closed_without_answer(&mut stream, Duration::from_secs(2)).await);
 }

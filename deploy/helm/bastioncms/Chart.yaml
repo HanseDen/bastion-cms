@@ -1,0 +1,6 @@
+apiVersion: v2
+name: bastioncms
+description: BastionCMS delivery (Gatehouse) for Kubernetes (ADR 0006, P0-16)
+type: application
+version: 0.0.1
+appVersion: "0.0.1"

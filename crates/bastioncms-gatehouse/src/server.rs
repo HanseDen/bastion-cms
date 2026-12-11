@@ -1,12 +1,13 @@
 //! Starting and stopping the service.
 
-use std::future::Future;
+use std::future::{Future, IntoFuture};
 use std::sync::Arc;
 
 use bastioncms_keep_read::PageReader;
 use bastioncms_render::Theme;
 
 use crate::config::{Config, ConfigError, read_limited};
+use crate::connection::{ConnectionLimits, GuardedListener};
 use crate::delivery::{Gatehouse, PageSource, page_context};
 
 /// Why delivery could not start or stopped with an error.
@@ -72,7 +73,8 @@ fn sqlx_options(url: &str) -> Result<bastioncms_keep_read::PgConnectOptions, Run
     url.parse().map_err(|_| RunError::Database)
 }
 
-/// Serves `gatehouse` on `listener` until `shutdown` completes.
+/// Serves `gatehouse` on `listener` until `shutdown` completes, with the deadline and the
+/// connection limit of [`crate::CONNECTION_DEADLINE`] and [`crate::MAX_CONNECTIONS`].
 ///
 /// # Errors
 ///
@@ -82,15 +84,41 @@ pub async fn serve<S: PageSource>(
     gatehouse: Arc<Gatehouse<S>>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), RunError> {
+    serve_with(listener, gatehouse, ConnectionLimits::default(), shutdown).await
+}
+
+/// [`serve`] with tighter `limits` (tests).
+pub(crate) async fn serve_with<S: PageSource>(
+    listener: tokio::net::TcpListener,
+    gatehouse: Arc<Gatehouse<S>>,
+    limits: ConnectionLimits,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), RunError> {
     gatehouse.set_ready(true);
     let router = Arc::clone(&gatehouse).router();
     let stopping = Arc::clone(&gatehouse);
-    axum::serve(listener, router)
+    let signalled = Arc::new(tokio::sync::Notify::new());
+    let signal = Arc::clone(&signalled);
+    let serving = axum::serve(GuardedListener::new(listener, limits), router)
         .with_graceful_shutdown(async move {
             shutdown.await;
             stopping.set_ready(false);
             tracing::info!("shutting down");
+            signal.notify_one();
         })
-        .await
-        .map_err(|_| RunError::Serve)
+        .into_future();
+    // Waiting is bounded: after the signal, running connections get the drain limit; then
+    // serving returns without them (review P0-16, L1). Their tasks end with the runtime
+    // (re-review R2).
+    let drained = async {
+        signalled.notified().await;
+        tokio::time::sleep(limits.drain()).await;
+    };
+    tokio::select! {
+        result = serving => result.map_err(|_| RunError::Serve),
+        () = drained => {
+            tracing::warn!("drain limit reached, no longer waiting for open connections");
+            Ok(())
+        }
+    }
 }

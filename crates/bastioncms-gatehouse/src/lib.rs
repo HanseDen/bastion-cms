@@ -10,6 +10,9 @@
 //!   naming another host) a 400.
 //! - Each page has a time limit and the number of pages in flight is bounded; beyond that the
 //!   answer is 503 at once instead of a growing queue.
+//! - Each connection must deliver a complete request within [`CONNECTION_DEADLINE`] (counted
+//!   from accepting it or from the last response byte), and at most [`MAX_CONNECTIONS`] are
+//!   open; this bounds slow clients (Slowloris) without a proxy in front.
 //! - Paths are accepted only in canonical form: `/` or `/slug/slug…` with slugs of
 //!   `[a-z0-9]` words joined by single hyphens. Anything else (`..`, percent-encoding, double
 //!   slashes, control characters, upper case, trailing slashes) is refused before any lookup.
@@ -25,15 +28,18 @@
 //!
 //! One responsibility each (CLAUDE.md, Code-Struktur): `config` reads and checks the
 //! configuration, `routing` maps a request to a site and a slug path, `headers` sets the
-//! security headers, `delivery` holds the handlers, `server` starts and stops the service.
+//! security headers, `delivery` holds the handlers, `connection` bounds connections, `server`
+//! starts and stops the service.
 
 mod config;
+mod connection;
 mod delivery;
 mod headers;
 mod routing;
 mod server;
 
 pub use config::{Config, ConfigError, HostTable, MAX_CONFIG_BYTES, MAX_HOSTS};
+pub use connection::{CONNECTION_DEADLINE, DRAIN_LIMIT, IN_FLIGHT_LIMIT, MAX_CONNECTIONS};
 pub use delivery::{Gatehouse, MAX_CONCURRENT_PAGES, PageSource, REQUEST_TIMEOUT};
 pub use headers::{CSP, SECURITY_HEADERS};
 pub use routing::{MAX_PATH_BYTES, path_segments};

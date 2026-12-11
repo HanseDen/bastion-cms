@@ -759,6 +759,22 @@ mod tests {
     const PRESSEARCHIV: PageId = PageId::new(20);
     const KARRIERE: PageId = PageId::new(30);
 
+    #[test]
+    fn accessors_return_what_was_given_and_errors_stay_generic() {
+        assert_eq!(PolicyVersion::new(7).get(), 7);
+        let name = RoleName::new("redaktion").unwrap();
+        assert_eq!(name.as_str(), "redaktion");
+        let role = Role::new(name.clone(), Vec::new());
+        assert_eq!(role.name(), &name);
+        for error in [
+            PolicyError::DuplicateRole,
+            PolicyError::UnknownRole,
+            PolicyError::InvalidRoleName,
+        ] {
+            assert_eq!(error.to_string(), "invalid policy");
+        }
+    }
+
     /// root
     /// ├── presse
     /// │   └── 2026

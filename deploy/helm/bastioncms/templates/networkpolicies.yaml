@@ -1,0 +1,84 @@
+# Standardmaessig verweigert (I5): Ohne eigene Policy kommt kein Pod dieses Namespace hinein
+# oder hinaus. Gilt fuer den ganzen Namespace; eine Datenbank im selben Namespace braucht
+# eigene Policies (z. B. CloudNativePG: Operator, Replikation, API-Server).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  labels:
+    {{- include "bastioncms.labels" . | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+# Gatehouse: Anfragen nur aus den freigegebenen Namespaces; hinaus nur DNS, Datenbank, Valkey.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gatehouse
+  labels:
+    {{- include "bastioncms.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: gatehouse
+  policyTypes: [Ingress, Egress]
+  ingress:
+    {{- if .Values.gatehouse.ingressFromNamespaces }}
+    - from:
+        {{- range .Values.gatehouse.ingressFromNamespaces }}
+        - namespaceSelector:
+            matchLabels:
+              {{- toYaml . | nindent 14 }}
+        {{- end }}
+      ports:
+        - { protocol: TCP, port: 8080 }
+    {{- end }}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- toYaml .Values.database.podLabels | nindent 14 }}
+      ports:
+        - { protocol: TCP, port: {{ .Values.database.port }} }
+    {{- if .Values.valkey.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: valkey
+      ports:
+        - { protocol: TCP, port: 6379 }
+    {{- end }}
+{{- if .Values.valkey.enabled }}
+---
+# Valkey: nur Gatehouse darf hinein, hinaus gar nichts.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: valkey
+  labels:
+    {{- include "bastioncms.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: valkey
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: gatehouse
+      ports:
+        - { protocol: TCP, port: 6379 }
+  egress: []
+{{- end }}
