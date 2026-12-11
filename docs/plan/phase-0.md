@@ -875,6 +875,12 @@ Offen, mit Entscheidung durch den Menschen:
 **Ziel:** Lasttest gegen Gatehouse im lokalen Cluster, Vergleich mit den Zielen aus ADR 0002.
 Ergebnis entscheidet die Allocator-Frage (musl-Standard oder Alternative) als eigenes ADR.
 
+**Stand (2026-12-11):** `scripts/load-test.sh` misst glibc- und musl-Binary gegen die lokale
+Umgebung bei 1, 16, 64 und 256 parallelen Verbindungen (oha, Ergebnisse unter `target/load/`).
+Nicht ausgeführt: `curl` und `oha` sind in den Berechtigungen dieses Projekts nicht
+freigegeben, der Aufruf wurde abgelehnt; bitte selbst ausführen. Das Allocator-ADR folgt auf
+die Zahlen (Alternativen zu musl-`malloc` wären neue Abhängigkeiten, z. T. mit C-Code).
+
 ### ☐ P0-15 Abschluss-Review der Phase
 
 **Ziel:** `security-reviewer` über alle Crates; Befunde abarbeiten; ADR „Ergebnis Phase 0“
