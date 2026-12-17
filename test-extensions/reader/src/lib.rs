@@ -5,6 +5,7 @@
 //! - `"read:<id>"` -> err("<kind>|<title>|<slug>|<teaser or ->") or err("none")
 //! - `"copy:<id>"` -> reads the page and proposes its title as teaser (data flow into a patch)
 //! - `"flood"`     -> calls `get` 1000 times (the host must stop it after its read limit)
+//! - `"echo:..."`  -> err("<title>|<slug>|<teaser or ->"): what the hook was handed (P0-21, M1)
 //! - otherwise     -> ok
 #![no_std]
 
@@ -36,7 +37,10 @@ fn page_id(text: &str) -> u64 {
 }
 
 impl Guest for Extension {
-    fn before_save(title: String, _slug: String, _teaser: Option<String>) -> Result<(), String> {
+    fn before_save(title: String, slug: String, teaser: Option<String>) -> Result<(), String> {
+        if title.starts_with("echo:") {
+            return Err(format!("{title}|{slug}|{}", teaser.as_deref().unwrap_or("-")));
+        }
         if let Some(id) = title.strip_prefix("read:") {
             return Err(match get(page_id(id)) {
                 Some((kind, title, slug, teaser)) => format!(

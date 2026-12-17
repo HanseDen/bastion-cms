@@ -13,6 +13,9 @@
 //! - `"evil-link"` -> a patch with a `javascript:` link (the firewall must refuse it)
 //! - `"layout"` -> a patch of `layout`, which is not a patch field (host must refuse it)
 //! - empty slug -> one patch with a slug derived from the title
+//! - teaser `"patch-title"` (checked first) -> one patch of the title to `"Gepatcht"`
+//! - teaser `"patch-teaser"` (checked first) -> one patch of the teaser to `"Kurzfassung"`
+//! - `"twice-teaser"` -> two patches of the teaser (the host must refuse the save)
 //! - otherwise -> ok, save unchanged
 #![no_std]
 
@@ -55,8 +58,16 @@ struct Extension;
 use bastioncms::extension::outcome::add_patch;
 
 impl Guest for Extension {
-    fn before_save(title: String, slug: String, _teaser: Option<String>) -> Result<(), String> {
+    fn before_save(title: String, slug: String, teaser: Option<String>) -> Result<(), String> {
         let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+        if teaser.as_deref() == Some("patch-title") {
+            add_patch("title", "Gepatcht");
+            return Ok(());
+        }
+        if teaser.as_deref() == Some("patch-teaser") {
+            add_patch("teaser", "Kurzfassung");
+            return Ok(());
+        }
         match title.as_str() {
             "" => Err(String::from("title must not be empty")),
             "count" => Err(decimal(calls)),
@@ -78,6 +89,11 @@ impl Guest for Extension {
             }
             "set-teaser" => {
                 add_patch("teaser", "Kurzfassung");
+                Ok(())
+            }
+            "twice-teaser" => {
+                add_patch("teaser", "eins");
+                add_patch("teaser", "zwei");
                 Ok(())
             }
             "set-link" => {

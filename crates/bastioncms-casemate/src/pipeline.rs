@@ -7,12 +7,17 @@
 //! 1. The user's right to edit the page ([`EditContent`]) is checked in the store's
 //!    transaction. Without it no hook runs (confused deputy: an extension never acts for a
 //!    user on a page the user may not edit).
-//! 2. The hooks run in order, each on a fresh instance, for that user. Reads are limited to
+//! 2. The input passes the content firewall before any hook runs; invalid input runs no hook.
+//! 3. The hooks run in order, each on a fresh instance, for that user. Every hook sees the
+//!    same state: the fields as the firewall checked and normalised them, never the raw input
+//!    and never the patches of other hooks (review P0-21, M1; ADR 0014). Reads are limited to
 //!    what the user may read and the extension's capabilities allow; patches to fields
-//!    outside the capabilities fail the save. Any hook error or rejection stops the save
-//!    (fail closed, invariant I12).
-//! 3. The patched input passes the content firewall as a whole (invariant I3).
-//! 4. The store saves it with the user's token; it re-checks token, site, schema, links and
+//!    outside the capabilities fail the save, and two patches of the same field fail it too.
+//!    Any hook error or rejection stops the save (fail closed, invariant I12). A hook's
+//!    approval refers to that checked state, not to the patched page.
+//! 4. The patches are applied after the last hook, and the patched input passes the content
+//!    firewall again as a whole (invariant I3).
+//! 5. The store saves it with the user's token; it re-checks token, site, schema, links and
 //!    the revision the editor started from (no silent overwrite, ADR 0010). The audit entry
 //!    names every extension and field that changed the page (review P0-10, L3).
 //!
@@ -44,9 +49,9 @@ use crate::host::{
 };
 use crate::manifest::ExtensionId;
 
-/// Most hooks in one chain. Four patch fields each fill at most
-/// [`bastioncms_keep::MAX_AUDIT_SOURCES`] audit sources, so a chain within the limit never
-/// fails on the number of sources.
+/// Most hooks in one chain. A chain never fails on the number of audit sources: every patch
+/// field is changed at most once per save (otherwise [`SaveError::ConflictingPatches`]), so a
+/// save has at most one source per field, far below [`bastioncms_keep::MAX_AUDIT_SOURCES`].
 pub const MAX_HOOKS: usize = 16;
 
 /// A chain with more than [`MAX_HOOKS`] hooks.
@@ -130,7 +135,7 @@ pub enum SaveError {
     /// A hook failed (timeout, limit, trap, malformed result, patch outside its
     /// capabilities).
     Hook(CallError),
-    /// The input, after the hooks' patches, did not pass the firewall.
+    /// The input did not pass the firewall: before any hook ran, or after the hooks' patches.
     Firewall(PageRejection),
     /// The store refused the write.
     Store(StoreError),
@@ -139,6 +144,8 @@ pub enum SaveError {
     Runtime,
     /// Too many hook chains are running on this host; nothing ran, try again later.
     Busy,
+    /// Two hooks proposed a change of the same field; neither applies (review P0-21, M1).
+    ConflictingPatches,
 }
 
 impl core::fmt::Display for SaveError {
@@ -189,6 +196,16 @@ pub async fn save_page_with_hooks<'b, T: PageTransaction<'b>>(
         .authorize::<EditContent>(principal, ResourceRef::Page(site, page))
         .map_err(|_| SaveError::NotPermitted)?;
     let tree = tx.site_tree(site).ok_or(SaveError::NotPermitted)?;
+    // The hooks judge what would be stored: the checked, normalised fields (review P0-21,
+    // M1). Invalid input stops here, before any extension runs.
+    let checked = validate_page(Untrusted::new(input.clone()), schema, tree)
+        .map_err(SaveError::Firewall)?
+        .into_inner();
+    let draft = PageDraft {
+        title: checked.title().as_str().to_owned(),
+        slug: checked.slug().as_str().to_owned(),
+        teaser: checked.teaser().map(|teaser| teaser.as_str().to_owned()),
+    };
     // Copies, because a call's state must be 'static; both are the store's own state.
     let context = HookContext::new(
         principal,
@@ -208,7 +225,8 @@ pub async fn save_page_with_hooks<'b, T: PageTransaction<'b>>(
     let (input, sources) = runtime
         .spawn_blocking(move || {
             let _permit = permit;
-            run_hooks(&host, &hooks, &context, &mut input, &flag).map(|sources| (input, sources))
+            run_hooks(&host, &hooks, &context, &draft, &mut input, &flag)
+                .map(|sources| (input, sources))
         })
         .await
         .map_err(|_| SaveError::Runtime)??;
@@ -238,44 +256,54 @@ impl Drop for Abandoned {
     }
 }
 
-/// Runs the hooks in order and applies their patches to `input`. Returns the audit sources:
-/// one per extension and field it changed, each once.
+/// Runs the hooks in order, each on the same checked `draft`, and applies their patches to
+/// `input` only after the last hook accepted. Returns the audit sources: one per extension
+/// and field it changed.
+///
+/// # Errors
+///
+/// [`SaveError::ConflictingPatches`] if two patches name the same field; otherwise as the
+/// hooks fail. On error `input` is unchanged.
 pub(crate) fn run_hooks(
     host: &ExtensionHost,
     hooks: &[ExtensionId],
     context: &HookContext,
+    draft: &PageDraft,
     input: &mut PageInput,
     abandoned: &AtomicBool,
 ) -> Result<Vec<AuditSource>, SaveError> {
     let mut sources = Vec::new();
+    let mut patches = Vec::new();
     for hook in hooks {
         if abandoned.load(Ordering::Acquire) {
             return Err(SaveError::Runtime);
         }
-        let draft = PageDraft {
-            title: input.title.clone(),
-            slug: input.slug.clone(),
-            teaser: input.teaser.clone(),
-        };
         match host
-            .before_save(hook, &draft, context)
+            .before_save(hook, draft, context)
             .map_err(SaveError::Hook)?
         {
             HookOutcome::Accept => {}
             HookOutcome::Reject(reason) => return Err(SaveError::Rejected(reason)),
-            HookOutcome::Enrich(patches) => {
-                for patch in patches {
+            HookOutcome::Enrich(proposed) => {
+                for patch in proposed {
+                    if patches
+                        .iter()
+                        .any(|earlier: &crate::host::FieldPatch| earlier.field == patch.field)
+                    {
+                        return Err(SaveError::ConflictingPatches);
+                    }
                     // Extension names and field names follow the rules of `AuditSource`; a
                     // mismatch would be a bug, and the save fails rather than go unrecorded.
                     let source = AuditSource::new(hook.as_str(), patch.field.as_str())
                         .ok_or(SaveError::Hook(CallError::BadResult))?;
-                    if !sources.contains(&source) {
-                        sources.push(source);
-                    }
-                    patch.apply_to(input);
+                    sources.push(source);
+                    patches.push(patch);
                 }
             }
         }
+    }
+    for patch in patches {
+        patch.apply_to(input);
     }
     Ok(sources)
 }

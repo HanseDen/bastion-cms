@@ -194,11 +194,23 @@ Tests (beide Stores, wo möglich):
   durch fremden Code; der Redakteur entscheidet.
 - **wasmtime mit `async`:** weiter ausgeschlossen (ADR 0010).
 
-## Offene Fragen
+## Entschieden (2026-12-17)
 
-- Deklarierbare Eingaben in Phase 0: Vorschlag wie Nr. 1 (Felder der Seite, neu und
-  gespeichert; Inhaltstyp konstant `page`).
-- Bei `Conflict` nach den Hooks: Fehler an den Redakteur (Vorschlag) oder ein einziger
-  automatischer neuer Lauf.
-- Befund M1 im heutigen Code: vor dem Umbau beheben (Hooks bekommen die geprüften Werte) oder
-  erst mit dem Umbau.
+- **Deklarierbare Eingaben in Phase 0:** wie Nr. 1, Felder der Seite (neu und gespeichert),
+  Inhaltstyp konstant `page`. Der Typ kommt an genau einer Stelle aus Keep; Prüfung beim Laden
+  und Ablehnung zur Laufzeit bleiben im Code, damit ein echtes Typfeld (Phase 1) nur die Quelle
+  ändert.
+- **`Conflict` nach den Hooks:** Fehler an den Redakteur, kein automatischer neuer Lauf.
+- **Befund M1:** vor dem Umbau behoben. Die Firewall prüft die Eingabe, bevor ein Hook läuft;
+  alle Hooks sehen die geprüften, normalisierten Felder, nie die Patches anderer Hooks; Patches
+  werden nach dem letzten Hook angewendet, zwei Patches auf dasselbe Feld lehnen ab
+  (`SaveError::ConflictingPatches`).
+- **Vorgaben für den Umbau aus dem Review des Fixes:**
+  - Eine Kette darf keine Extension doppelt enthalten (`HookChain` lehnt ab); bisher führt das
+    zu `ConflictingPatches` bei jedem Speichern, also erst zur Laufzeit.
+  - `link` gehört zu den deklarierbaren Eingaben; heute sieht kein Hook den Link, obwohl er
+    gepatcht werden kann.
+  - `draft` und Eingabe liegen gemeinsam in `Prepared`, statt als zwei Argumente.
+  - Wer `content.write` für ein Feld hat, kommt an jedem prüfenden Hook für dieses Feld vorbei,
+    weil Patches von keinem Hook mehr gesehen werden (nur von der Firewall). Das gehört in die
+    Dokumentation der Capabilities und in die Prüfung von Extensions in Chancery.

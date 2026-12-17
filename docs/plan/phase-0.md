@@ -1006,9 +1006,11 @@ gemessen: 16 Hooks knapp unter der Frist, 1,6 s. ADR-Entwurf
 `docs/adr/0014-hooks-ausserhalb-der-transaktion.md` (angenommen 2026-12-17), Security-Review
 eingearbeitet (M1–M4, N1–N5, H1–H7). **Befund im heutigen Code (M1):** Hooks bekommen die rohe
 Eingabe, die Firewall normalisiert erst danach; ein prüfender Hook lässt sich so umgehen (NFD
-statt NFC), und Hooks sehen ungeprüfte Patches früherer Hooks. **Offen, Entscheidung nötig:**
-deklarierbare Eingaben in Phase 0, Verhalten bei `Conflict` nach den
-Hooks, M1 vor oder mit dem Umbau beheben.
+statt NFC), und Hooks sehen ungeprüfte Patches früherer Hooks. **Entschieden (2026-12-17):** Eingaben in Phase 0
+nur Felder der Seite, Inhaltstyp konstant `page` (Erweiterung in Phase 1); bei `Conflict`
+Fehler an den Redakteur; M1 sofort behoben: Firewall vor den Hooks, alle Hooks sehen denselben
+geprüften Stand, Patches nach dem letzten Hook, zwei Patches auf dasselbe Feld lehnen ab
+(Tests mit Gegenprobe). Als Nächstes: Umbau nach ADR 0014.
 
 ### ☑ P0-22 Gatehouse härten
 

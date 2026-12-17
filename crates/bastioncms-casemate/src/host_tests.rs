@@ -1054,6 +1054,179 @@ mod saving {
             .block_on(future)
     }
 
+    /// The editor saves the news page with `input`, from its current revision.
+    fn save_input(
+        store: &mut InMemoryContentStore,
+        host: &Arc<ExtensionHost>,
+        hooks: &[&ExtensionId],
+        input: PageInput,
+    ) -> Result<bastioncms_keep::Revision, SaveError> {
+        let chain = HookChain::new(
+            Arc::clone(host),
+            hooks.iter().map(|&id| id.clone()).collect(),
+            Arc::new(FixtureReader),
+        )
+        .unwrap();
+        let schema = schema();
+        let expected = store.revision(SITE, NEWS);
+        run(store.transaction_async(async |tx| {
+            save_page_with_hooks(
+                tx,
+                &chain,
+                &schema,
+                SaveRequest {
+                    principal: EDITOR,
+                    site: SITE,
+                    page: NEWS,
+                    input,
+                    expected,
+                },
+            )
+            .await
+        }))
+    }
+
+    fn rejection(result: Result<bastioncms_keep::Revision, SaveError>) -> String {
+        match result {
+            Err(SaveError::Rejected(reason)) => text(&reason).to_owned(),
+            other => panic!("expected a rejection, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hooks_see_the_input_as_the_firewall_normalised_it() {
+        // P0-21, M1: a checking hook must judge what will be stored, not the raw input;
+        // decomposed "e" + U+0301 is stored as the composed "é" and must reach the hook so
+        let mut host = host();
+        let echo = load(&mut host, "reader").unwrap();
+        let host = Arc::new(host);
+        let mut store = store();
+        let mut raw = input("echo:Cafe\u{301}");
+        raw.teaser = Some("  Kurz  ".to_owned());
+        assert_eq!(
+            rejection(save_input(&mut store, &host, &[&echo], raw)),
+            "echo:Caf\u{e9}|seite|Kurz"
+        );
+    }
+
+    #[test]
+    fn a_hook_does_not_see_the_patches_of_earlier_hooks() {
+        // P0-21, M1: every hook of a chain judges the same, checked state
+        let mut host = host();
+        let patcher = load_with(
+            &mut host,
+            "harmless",
+            Capabilities::none().allow_write(PatchField::Title),
+        );
+        let echo = load(&mut host, "reader").unwrap();
+        let host = Arc::new(host);
+        let mut store = store();
+        let mut raw = input("echo:x");
+        raw.teaser = Some("patch-title".to_owned());
+        assert_eq!(
+            rejection(save_input(
+                &mut store,
+                &host,
+                &[&patcher, &echo],
+                raw.clone()
+            )),
+            "echo:x|seite|patch-title"
+        );
+        // positive control (review M1 fix, L4): the patcher alone does patch the title
+        save_input(&mut store, &host, &[&patcher], raw).unwrap();
+        assert_eq!(store.page(SITE, NEWS).unwrap().title().as_str(), "Gepatcht");
+    }
+
+    #[test]
+    fn patches_of_different_hooks_on_different_fields_are_all_stored() {
+        // review M1 fix, L1: the merge after the last hook keeps every patch and its source
+        let mut host = host();
+        let titler = load_with(
+            &mut host,
+            "harmless",
+            Capabilities::none().allow_write(PatchField::Title),
+        );
+        let copier = load_with(
+            &mut host,
+            "reader",
+            Capabilities::none()
+                .allow_read(kind("page"))
+                .allow_write(PatchField::Teaser),
+        );
+        let host = Arc::new(host);
+        let mut store = store();
+        let mut raw = input("copy:2");
+        raw.teaser = Some("patch-title".to_owned());
+        save_input(&mut store, &host, &[&titler, &copier], raw).unwrap();
+        let page = store.page(SITE, NEWS).unwrap();
+        assert_eq!(page.title().as_str(), "Gepatcht");
+        assert_eq!(
+            page.teaser().map(bastioncms_portcullis::PlainText::as_str),
+            Some("Nachrichten")
+        );
+        assert_eq!(
+            store.audit_trail().last().unwrap().sources,
+            vec![
+                bastioncms_keep::AuditSource::new("harmless", "title").unwrap(),
+                bastioncms_keep::AuditSource::new("reader", "teaser").unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn two_patches_of_the_same_field_refuse_the_save() {
+        // P0-21, M1: no hook silently overrides another
+        let mut host = host();
+        let teaser = Capabilities::none().allow_write(PatchField::Teaser);
+        let first = load_with(&mut host, "harmless", teaser.clone());
+        let second = load_with(&mut host, "reader", teaser.allow_read(kind("page")));
+        let host = Arc::new(host);
+        let mut store = store();
+        let audit_before = store.audit_trail().len();
+        // the same extension twice
+        assert!(matches!(
+            save_input(&mut store, &host, &[&first, &first], input("set-teaser")),
+            Err(SaveError::ConflictingPatches)
+        ));
+        // two different extensions (review M1 fix, L3)
+        let mut both = input("copy:2");
+        both.teaser = Some("patch-teaser".to_owned());
+        assert!(matches!(
+            save_input(&mut store, &host, &[&first, &second], both),
+            Err(SaveError::ConflictingPatches)
+        ));
+        // one hook proposing the same field twice (L3)
+        assert!(matches!(
+            save_input(&mut store, &host, &[&first], input("twice-teaser")),
+            Err(SaveError::ConflictingPatches)
+        ));
+        assert_eq!(store.revision(SITE, NEWS), None);
+        assert_eq!(store.audit_trail().len(), audit_before);
+        // one hook alone still enriches
+        save_input(&mut store, &host, &[&first], input("set-teaser")).unwrap();
+    }
+
+    #[test]
+    fn input_the_firewall_refuses_runs_no_hook() {
+        // P0-21, M1: hooks never see raw input, so they cannot repair it either; an empty
+        // slug used to be filled in by `harmless`
+        let mut host = host();
+        let id = load_with(
+            &mut host,
+            "harmless",
+            Capabilities::none().allow_write(PatchField::Slug),
+        );
+        let host = Arc::new(host);
+        let mut store = store();
+        let mut raw = input("Neue Seite");
+        raw.slug = String::new();
+        assert!(matches!(
+            save_input(&mut store, &host, &[&id], raw),
+            Err(SaveError::Firewall(rejection)) if rejection.field == PageField::Slug
+        ));
+        assert_eq!(store.revision(SITE, NEWS), None);
+    }
+
     #[test]
     fn patch_within_capability_is_saved_after_the_firewall() {
         let mut host = host();
@@ -1283,17 +1456,26 @@ mod saving {
             Arc::new(FixtureReader),
         );
         let hooks = [id];
+        let checked = draft("set-teaser", "seite");
         let mut patched = input("set-teaser");
         let running = std::sync::atomic::AtomicBool::new(false);
         let sources =
-            crate::pipeline::run_hooks(&host, &hooks, &context, &mut patched, &running).unwrap();
+            crate::pipeline::run_hooks(&host, &hooks, &context, &checked, &mut patched, &running)
+                .unwrap();
         assert_eq!(patched.teaser.as_deref(), Some("Kurzfassung"));
         assert_eq!(sources.len(), 1);
 
         let mut untouched = input("set-teaser");
         let abandoned = std::sync::atomic::AtomicBool::new(true);
         assert!(matches!(
-            crate::pipeline::run_hooks(&host, &hooks, &context, &mut untouched, &abandoned),
+            crate::pipeline::run_hooks(
+                &host,
+                &hooks,
+                &context,
+                &checked,
+                &mut untouched,
+                &abandoned
+            ),
             Err(SaveError::Runtime)
         ));
         assert!(untouched.teaser.is_none());
@@ -1344,6 +1526,12 @@ mod saving {
         ));
         assert!(matches!(
             save(&mut store, &host, &[&id], CHIEF, NEWS, "set-teaser"),
+            Err(SaveError::NotPermitted)
+        ));
+        // the right is checked before the firewall: invalid input from someone without the
+        // right is `NotPermitted`, so the firewall tells them nothing (review M1 fix, L5)
+        assert!(matches!(
+            save(&mut store, &host, &[&id], EDITOR, EVENT, ""),
             Err(SaveError::NotPermitted)
         ));
         assert!(store.page(SITE, EVENT).is_none());
@@ -1446,17 +1634,19 @@ mod saving {
     }
 
     #[test]
-    fn later_hooks_see_earlier_patches() {
+    fn later_hooks_do_not_build_on_earlier_patches() {
+        // Before ADR 0014 the second call saw the first call's title and accepted it. Now
+        // every hook judges the same checked state, so both propose the title and the save
+        // is refused instead of one silently winning (review P0-21, M1).
         let mut host = host();
         let id = load(&mut host, "harmless").unwrap();
         let host = Arc::new(host);
         let mut store = store();
-        // the first call patches the title to "Neuer Titel"; the second sees it and accepts
-        save(&mut store, &host, &[&id, &id], EDITOR, NEWS, "set-title").unwrap();
-        assert_eq!(
-            store.page(SITE, NEWS).unwrap().title().as_str(),
-            "Neuer Titel"
-        );
+        assert!(matches!(
+            save(&mut store, &host, &[&id, &id], EDITOR, NEWS, "set-title"),
+            Err(SaveError::ConflictingPatches)
+        ));
+        assert!(store.page(SITE, NEWS).is_none());
     }
 
     #[test]
@@ -1868,10 +2058,15 @@ mod saving_pg {
         );
         let looping = load(&mut host, "endless-loop").unwrap();
         let host = Arc::new(host);
-        // reject: an empty title is refused by the harmless extension
+        // reject by a hook (`count` always answers with a reason)
+        assert!(matches!(
+            save(&store, &host, &[&id], (site, EDITOR, NEWS), "count", None).await,
+            Err(SaveError::Rejected(_))
+        ));
+        // invalid input is refused by the firewall before any hook runs (P0-21, M1)
         assert!(matches!(
             save(&store, &host, &[&id], (site, EDITOR, NEWS), "", None).await,
-            Err(SaveError::Rejected(_))
+            Err(SaveError::Firewall(_))
         ));
         // patch outside the capability (title) fails the save
         assert!(matches!(
