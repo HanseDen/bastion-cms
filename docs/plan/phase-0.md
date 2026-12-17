@@ -996,10 +996,15 @@ Gatehouse ist unverändert. Security-Review des Entwurfs eingearbeitet (H1–H3,
 - fester binärer Kopf, strenge Grammatik des Manifests mit Grenzen;
 - Verfügbarkeit je Site.
 
-Rückmeldung (2026-12-17): 24 h Weiterliefern sind angenommen; neue Pods nehmen nur frisch
-signierte Köpfe an. Als Speicher wird PostgreSQL mit kleinem Snapshot-Dienst empfohlen. Offen
-(siehe ADR): Speicher, Signierer, Komprimierung (Abhängigkeit), Laden bei Bedarf,
-Abfrageintervall, Assets, Rückfall-Variante.
+Rückmeldung (2026-12-17):
+
+- **Frische:** 24 h Weiterliefern und 5 min „frisch beim Annehmen“ angenommen.
+- **Speicher:** konfigurierbar, Standard PostgreSQL, Option S3 (extern oder mitgeliefert,
+  Vorschlag SeaweedFS, nicht standardmäßig aktiv). Gatehouse liest in jedem Fall nur über den
+  Snapshot-Dienst.
+
+Offen (siehe ADR): Signierer, Komprimierung (Abhängigkeit), Laden bei Bedarf, Abfrageintervall,
+Assets, Rückfall-Variante, Schwelle für S3 (Messung).
 
 ### ☑ P0-21 Hooks außerhalb der Schreibtransaktion (Neubewertung ADR 0010)
 

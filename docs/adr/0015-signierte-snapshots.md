@@ -249,6 +249,59 @@ Speicher.
     - **Formular-Token über eine Fragment-Lücke** (ADR 0004 Nr. 3): Das entfällt; Formulare
       laufen über eigene, kleine Dienste.
 
+12. **Speicher konfigurierbar, Gatehouse liest immer über den Snapshot-Dienst**
+    (Rückmeldung 2026-12-17):
+    - **Eine Schnittstelle für Gatehouse:** Gatehouse spricht nur mit dem Snapshot-Dienst im
+      Cluster, per einfachem HTTP-GET auf feste Pfade (Kopf, Manifest und Blob je Site, Blob
+      nur über geprüftes Hex) und nur per NetworkPolicy. Gatehouse kennt weder Datenbank noch
+      S3 und hat in keiner Variante ein Geheimnis. Der Speicher lässt sich wechseln, ohne
+      Gatehouse zu ändern.
+    - **Snapshot-Dienst:** klein, nur lesend, mindestens zwei Replikas. Er liest je nach
+      Konfiguration `snapshot_store = database | s3` aus PostgreSQL oder aus S3 und hält
+      dafür die Zugangsdaten (Datenbankrolle nur mit Lesezugriff auf die Snapshot-Tabellen,
+      bzw. ein S3-Schlüssel nur zum Lesen). Geschrieben wird nur aus Worker und Signierer.
+    - **Standard PostgreSQL:**
+      - Kein zusätzliches System.
+      - Register und Blobs lassen sich in einer Transaktion schreiben: Ein Kopf wird erst
+        sichtbar, wenn alle Blobs liegen, und Aufräumen ist einfach.
+      - Kosten: Jeder neue Blob geht durch WAL, Replikas und Backup. Ändert sich die
+        Navigation einer Site mit 100.000 Seiten, sind das rund 670 MiB unkomprimiert
+        (Komprimierung, offene Frage 4).
+    - **Option S3**, extern (Cloud-Anbieter) oder mitgeliefert:
+      - Gebaut für Blobs; belastet die Datenbank nicht.
+      - Keine Transaktion mit dem Register. Deshalb gilt eine feste Schreibreihenfolge
+        (Blobs, dann Manifest, dann Kopf), und Aufräumen erst 24 h, nachdem kein Stand mehr auf
+        einen Blob verweist.
+      - Snapshots sind abgeleitete Daten: Gehen sie verloren, rendert der Worker neu. Ein
+        mitgelieferter S3-Speicher braucht daher kein Backup und darf ein einzelner Knoten
+        sein. Fällt er aus, liefern laufende Pods weiter (24 h), neue Pods starten nicht.
+    - **Wann S3 besser passt:** Geschätzt, nicht gemessen, ab Sites mit mehr als rund 10.000
+      Seiten oder vielen Sites mit häufigen vollen Änderungen. Kleine Installationen kommen
+      mit PostgreSQL ohne weiteres System aus. Die Schwelle wird mit der Messung beim Lesen
+      aus PostgreSQL bestimmt.
+    - **Helm-Chart:**
+      - `snapshots.store: database` ist der Standard.
+      - `snapshots.store: s3` mit `snapshots.s3.endpoint`, Bucket und Secret für einen externen
+        Speicher.
+      - Oder `snapshots.s3.bundled.enabled: true` für einen kleinen, mitgelieferten Speicher.
+        Er ist nicht standardmäßig aktiv, weil er eine zustandsbehaftete Komponente mehr ist.
+    - **Mitgelieferter S3-Speicher (Stand der Recherche Dezember 2026):**
+      - **SeaweedFS:** Apache-2.0, lange im Einsatz, ein Prozess für einen Knoten, Rechte je
+        Bucket und Schlüssel. Vorschlag.
+      - **Garage:** Rust, sehr leicht, AGPL-3.0; Rechte nur je Schlüssel und Bucket, keine
+        Bucket-Policies. Brauchbar, aber schmaler.
+      - **RustFS:** erst seit September 2026 stabil, daher noch zu jung.
+      - **MinIO:** ausgeschlossen. Die Community-Ausgabe wird nicht mehr gepflegt, das Archiv
+        ist schreibgeschützt, Images werden nicht mehr veröffentlicht.
+
+      Ein Image wird wie Valkey mit festem Digest eingebunden. Unauthentifizierte Schreib- oder
+      Lesezugriffe werden ausdrücklich abgeschaltet (Test im Chart wie `check-helm.sh`).
+    - **Tests, wenn umgesetzt:** derselbe Vertragstest für beide Speicher (Datenbank und S3):
+      - ein Kopf ist nie sichtbar, bevor alle Blobs liegen;
+      - Aufräumen löscht nichts, worauf ein Stand der letzten 24 h verweist;
+      - Gatehouse ist mit beiden Speichern gleich;
+      - der mitgelieferte S3-Speicher lehnt anonymes Schreiben und Lesen ab.
+
 ## Sicherheitsfolgen
 
 - **Angriffsfläche von Delivery kleiner:** Gatehouse kann keine SQL-Anfrage stellen, keine
@@ -378,33 +431,12 @@ AEM trennt Redaktion (Author) und Auslieferung (Publish) und verteilt Inhalte in
 
 ## Offene Fragen (Entscheidung durch den Menschen)
 
-1. **Speicher der Snapshots** (Rückmeldung: möglichst keine zusätzlichen externen
-   Schnittstellen):
-   - **PostgreSQL mit kleinem Snapshot-Dienst (Empfehlung):**
-     - Snapshots liegen als Tabellen in der vorhandenen Datenbank; es entsteht kein neues
-       System.
-     - Ein kleiner, nur lesender Dienst im Cluster liefert Köpfe, Manifeste und Blobs per HTTP
-       an Gatehouse aus, z. B. als Teil des Worker-Binarys oder als eigenes kleines Binary mit
-       zwei Replikas.
-     - Gatehouse bleibt ohne Datenbank und ohne Geheimnis; es braucht nur einen HTTP-Client
-       (Freigabe nötig).
-     - Fällt PostgreSQL aus, liefern laufende Pods bis zu 24 h weiter (Nr. 7).
-   - **PostgreSQL direkt aus Gatehouse:** am wenigsten Teile, mit einer eigenen Rolle, die nur
-     die Snapshot-Tabellen lesen darf. Gatehouse bekäme aber wieder `sqlx`, eine Verbindung
-     und ein Passwort. Ein übernommener Pod sähe trotzdem nur signierte, öffentliche Stände;
-     das Hauptziel „kein Geheimnis in Delivery“ wäre aufgegeben.
-   - **Valkey/Redis:** nicht empfohlen.
-     - Ohne Persistenz (ADR 0003) gehen alle Snapshots bei einem Neustart verloren; der Worker
-       müsste alle Sites neu rendern.
-     - Große Sites kosten RAM in Valkey (670 MiB bei 100.000 Seiten unkomprimiert).
-     - Gatehouse bräuchte einen RESP-Client und ein ACL-Passwort.
-     - Valkey würde mit diesem Entwurf sonst ganz entfallen; als Speicher käme es als
-       Schnittstelle hinzu, statt eine zu sparen.
-   - **S3-kompatibler Objektspeicher:** gut für sehr große Installationen, aber ein
-     zusätzliches System (z. B. im Cluster betrieben) und ebenfalls ein HTTP-Client.
-2. **Frische und Takedown:** 24 h Weiterliefern sind angenommen (Nr. 7). Offen ist der
-   Vorschlag „frisch beim Annehmen“ (5 min, Herzschlag 60 s), und ob der Takedown über die
-   Konfiguration reicht oder einen schnelleren Weg ohne Steuerendpunkt braucht.
+1. **Speicher der Snapshots:** entschieden als konfigurierbar, Standard PostgreSQL, S3 als
+   Option (Nr. 12). Offen ist nur, ob der mitgelieferte S3-Speicher SeaweedFS wird und ab
+   welcher Größe der Betrieb S3 empfiehlt (Messung).
+2. **Frische und Takedown:** angenommen sind 24 h Weiterliefern und 5 min „frisch beim
+   Annehmen“ (Nr. 7). Offen ist nur, ob der Takedown über die Konfiguration reicht oder einen
+   schnelleren Weg ohne Steuerendpunkt braucht.
 3. **Signierer:** eigener Dienst im Cluster oder KMS? Schlüssel je Site oder je Gruppe von
    Sites?
 4. **Komprimierung:** vorab komprimierte Blobs (brotli/gzip) senken Speicher und Übertragung
