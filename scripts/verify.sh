@@ -28,6 +28,12 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 step "Tests inkl. compile_fail-Doctests"
 cargo test --workspace --locked
 
+# rustdoc prueft die Fehlercodes in `compile_fail,E....` nur auf nightly. Ohne diesen Lauf
+# besteht ein compile_fail-Doctest auch dann, wenn er aus dem falschen Grund nicht kompiliert
+# (Befund P0-15: vier Doctests prueften nichts). RUSTC_BOOTSTRAP nur fuer diesen Lauf.
+step "compile_fail-Doctests mit Pruefung der Fehlercodes"
+RUSTC_BOOTSTRAP=1 cargo test --workspace --locked --doc
+
 step "Keine C-Bibliotheken ausser Allowlist"
 scripts/check-no-c-deps.sh
 
@@ -42,6 +48,9 @@ scripts/test-guards.sh
 
 step "Keine verbotenen Muster im Code"
 scripts/check-forbidden-patterns.sh
+
+step "SQL nur ueber die sqlx-Makros (I7)"
+scripts/check-raw-sql.sh
 
 step "cargo-deny (Advisories, Lizenzen, Quellen)"
 cargo deny check

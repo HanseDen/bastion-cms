@@ -71,5 +71,40 @@ delivery_case pass  read-side-only  $'bastioncms-gatehouse v0.0.1\nbastioncms-ke
 delivery_case block write-side      $'bastioncms-gatehouse v0.0.1\nbastioncms-keep v0.0.1 (/x)'
 delivery_case block cli             $'bastioncms-mason v0.0.1'
 
+# --- SQL nur ueber Makros (scripts/raw-sql-lib.sh) --------------------------------------------
+source scripts/raw-sql-lib.sh
+sql_case() { # <erwartet: pass|block> <name> <relativer-pfad> <inhalt>
+  local root="$tmp/sql-$2"
+  mkdir -p "$root/$(dirname "$3")"
+  printf '%s\n' "$4" > "$root/$3"
+  raw_sql_check "$root" 2>/dev/null
+  local rc=$?
+  if [[ $1 == pass && $rc -ne 0 ]]; then echo "WAECHTER-FEHLER: faelschlich blockiert: $2" >&2; fail=1; fi
+  if [[ $1 == block && $rc -eq 0 ]]; then echo "WAECHTER-FEHLER: nicht erkannt: $2" >&2; fail=1; fi
+}
+release='const RELEASE_CHECK: &str = "SELECT true";
+fn f() { sqlx::raw_sql(RELEASE_CHECK); }'
+
+sql_case pass  macro-only          a/src/lib.rs 'fn f() { sqlx::query!("SELECT 1"); }'
+sql_case pass  the-exception       bastioncms-keep-read/src/lib.rs "$release"
+sql_case pass  raw-sql-in-tests    a/src/pg_tests.rs 'fn t() { sqlx::raw_sql(AssertSqlSafe(format!("x"))); }'
+sql_case pass  raw-sql-in-examples a/examples/m.rs 'fn m() { sqlx::query("x"); }'
+sql_case pass  url-method          a/src/lib.rs 'fn f() { url.query().is_none(); }'
+sql_case pass  doc-mention         a/src/lib.rs '/// never use `sqlx::raw_sql(` or AssertSqlSafe here'
+sql_case block raw-sql-elsewhere   a/src/lib.rs 'fn f() { sqlx::raw_sql("DELETE FROM x"); }'
+sql_case block second-raw-sql      bastioncms-keep-read/src/lib.rs "$release
+fn g() { sqlx::raw_sql(OTHER); }"
+sql_case block other-constant      bastioncms-keep-read/src/lib.rs 'fn f() { sqlx::raw_sql(OTHER); }'
+sql_case block computed-constant   bastioncms-keep-read/src/lib.rs 'const RELEASE_CHECK: &str = concat!("a", "b");
+fn f() { sqlx::raw_sql(RELEASE_CHECK); }'
+sql_case block assert-sql-safe     a/src/lib.rs 'fn f() { let q = sqlx::AssertSqlSafe(s); }'
+sql_case block leaked-string       a/src/lib.rs 'fn f() { let q: &str = s.leak(); }'
+sql_case block box-leak            a/src/lib.rs 'fn f() { let q = Box::leak(b); }'
+sql_case block query-function      a/src/lib.rs 'fn f() { sqlx::query_as(&text); }'
+sql_case block imported-query      a/src/lib.rs 'fn f() { query(&text); }'
+sql_case block literal-to-executor a/src/lib.rs 'fn f() { conn.execute("DROP TABLE x"); }'
+sql_case block raw-literal-fetch   a/src/lib.rs 'fn f() { conn.fetch_one(r#"SELECT 1"#); }'
+sql_case block inline-test-module  a/src/lib.rs '#[cfg(test)] mod t { fn f() { sqlx::raw_sql("x"); } }'
+
 if [[ $fail -ne 0 ]]; then exit 1; fi
 echo "OK: Waechter erkennen alle Testfaelle korrekt."
