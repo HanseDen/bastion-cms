@@ -246,8 +246,11 @@ Speicher.
      - Er erzeugt einen Audit-Eintrag `(site, hash, grund)`.
      - Das CDN wird über die Surrogate-Keys geleert (Nr. 11).
      - Versionierung im Speicher ist aus (beim Start geprüft), damit nichts als ältere
-       Objektversion übrig bleibt. Ob SeaweedFS die Bytes sofort oder erst bei der Compaction
-       entfernt, ist zu prüfen; gegebenenfalls stößt der Takedown sie an.
+       Objektversion übrig bleibt.
+     - SeaweedFS markiert gelöschte Objekte nur; die Bytes verschwinden erst bei der
+       Compaction (`volume.vacuum`, automatisch erst ab 30 % Müll im Volume). Der Takedown
+       stößt die Compaction deshalb selbst an und gilt erst danach als erledigt. Die Compaction
+       braucht freien Platz für eine Kopie der lebenden Daten (Platz, Nr. 12).
    - **Zeitgesteuerte Inhalte:** Blobs für Inhalte mit Startzeit in der Zukunft werden erst ab
      der Startzeit hochgeladen.
    - **Nur Öffentliches:** In einen Snapshot kommt nur, was anonym sichtbar ist. Seiten mit
@@ -324,24 +327,34 @@ Speicher.
     - **Klartext im Cluster:**
       - Lesen im Klartext ist zugelassen, weil die Signatur die Echtheit sichert und die Inhalte
         öffentlich sind.
-      - Schreiben nur mit TLS oder mit signiertem Payload (`x-amz-content-sha256`, kein
-        `UNSIGNED-PAYLOAD`), damit ein Mitleser keine Schreibvorgänge wiedereinspielen oder
+      - Schreiben nur über TLS, damit ein Mitleser keine Schreibvorgänge wiedereinspielen oder
         Inhalte austauschen kann (L1).
+      - Unsere Clients senden immer einen signierten Payload. Ob SeaweedFS
+        `UNSIGNED-PAYLOAD` ablehnt, ist nicht belegt; darauf verlassen wir uns nicht.
 
     **Schreiben und Löschen, getrennt nach Akteuren** (H3):
     - **Signierer:** schreibt nur in den Bucket `heads`. Ein Kopf ist unveränderlich unter
       `<site>/<epoch>/<seq>`; überschrieben wird nur der Zeiger `latest`.
-    - **Worker:** schreibt nur in den Bucket `blobs` und darf nicht löschen. Lässt sich
-      Überschreiben in SeaweedFS nicht von Schreiben trennen, wird es nach Möglichkeit
-      verhindert (`If-None-Match: *` oder Object Lock, zu prüfen); sonst bleibt es ein benanntes
-      Restrisiko.
-    - **Aufräumen und Takedown:** ein eigener Akteur mit eigenem Schlüssel, der nur löschen
-      darf.
-    - **Trennung über Buckets:** Die Rechte werden je Bucket getrennt, nicht über Präfixe, weil
-      Rechte je Bucket in SeaweedFS sicher vorhanden sind.
-    - **Restrisiko, offen benannt:** Ein übernommener Worker kann Blobs aller Sites mit Müll
-      überschreiben und das Volume füllen. Er kann damit Sites unverfügbar machen, aber keine
-      fälschen und keine Köpfe ändern.
+    - **Worker:** schreibt nur in den Bucket `blobs` (`Write:blobs`).
+    - **Aufräumen und Takedown:** ein eigener Akteur mit eigenem Schlüssel, ebenfalls nur
+      `Write:blobs`.
+    - **Trennung über Buckets:** Die Rechte werden je Bucket getrennt, nicht über Präfixe. In
+      SeaweedFS gibt es die Rechte `Read`, `Write`, `List`, `Tagging` und `Admin`, jeweils je
+      Bucket. Das reicht, um Köpfe vor Worker und Aufräumen zu schützen.
+    - **Was sich nicht trennen lässt** (Recherche Dezember 2026):
+      - In SeaweedFS schließt `Write` das Löschen ein. Worker und Aufräumen können also in
+        `blobs` beide schreiben, überschreiben und löschen.
+      - Ein `Deny` auf `s3:DeleteObject` per Bucket-Policy für den Worker ist nicht
+        dokumentiert. Es wird bei der Umsetzung getestet und nur genutzt, wenn der Test es
+        belegt.
+      - `If-None-Match: *` gegen Überschreiben gibt es. Es hat aber offene Fehler, bei denen
+        zwei gleichzeitige Schreibvorgänge beide gelingen; darauf bauen wir nicht.
+      - Integrität hängt nicht daran: Ein überschriebener Blob passt nicht mehr zu seinem Hash
+        und ergibt 503, nie einen falschen Inhalt.
+    - **Restrisiko, offen benannt:** Ein übernommener Worker kann Blobs und Manifeste aller
+      Sites überschreiben oder löschen und das Volume füllen. Er kann damit Sites unverfügbar
+      machen, aber keine fälschen und keine Köpfe ändern. Laufende Pods mit Snapshots im
+      Speicher liefern weiter.
 
     **Reihenfolge und Vollständigkeit ohne Transaktion** (M1, M2):
     - **Hochladen:** Der Worker lädt Blobs und Manifest hoch. Er lädt jeden Blob hoch, den der
@@ -365,6 +378,9 @@ Speicher.
     **Platz** (M3):
     - Köpfe liegen in einem eigenen Bucket mit reserviertem Platz, oder `blobs` bekommt ein
       Kontingent. Ein volles Volume hält damit den Signierer nicht auf.
+    - Die Compaction braucht freien Platz für eine Kopie der lebenden Daten eines Volumes. Ohne
+      diesen Platz wird gelöschter Speicher nie frei. Der Alarm greift deshalb früh, Vorschlag
+      bei 60 %.
     - Volume-Größe und ein Alarm bei Füllstand sind Pflichtwerte im Chart.
     - Die Größe berechnet sich aus Sites × Seiten × Bytes je Seite × volle Änderungen je 24 h.
       Beispiel: eine Site mit 100.000 Seiten und 20 Navigationsänderungen am Tag braucht rund
@@ -378,16 +394,30 @@ Speicher.
         Signierer und Aufräumen (schreiben bzw. löschen);
       - ausgehend nur DNS. Ob `weed server` intern über die Pod-IP spricht, ist zu prüfen.
     - **Interne Ports nicht nur per Policy geschützt** (H1): Die internen HTTP-APIs von
-      SeaweedFS (Master, Volume, Filer) sind ohne eigene Konfiguration vermutlich ohne Anmeldung
-      erreichbar (zu prüfen). Deshalb:
-      - Die internen Ports lauschen nur auf `127.0.0.1`; nur der S3-Port lauscht auf der Pod-IP.
-      - Volume- und Filer-Zugriffe verlangen JWT aus `security.toml`, die Schlüssel kommen aus
-        Secret-Dateien.
+      SeaweedFS (Master, Volume, Filer) verlangen ohne eigene Konfiguration keine Anmeldung.
+      Deshalb:
+      - **Bind:** `weed server -ip.bind=127.0.0.1` bindet Master, Volume und Filer nur an
+        Loopback. `-s3.ip.bind` legt den S3-Port getrennt auf die Pod-IP. Das Verhalten der
+        Bind-Optionen hat sich 2026 geändert (zusätzlicher Loopback-Listener entfallen); die
+        Version wird festgeschrieben und der Bind im Cluster-Test geprüft.
+      - **JWT aus `security.toml`:**
+        - `jwt.signing.key` und `jwt.signing.read.key` für Master und Volume (Schreiben und
+          Lesen);
+        - `jwt.filer_signing.key` und `jwt.filer_signing.read.key` für den Filer.
+
+        Die Schlüssel kommen aus Secret-Dateien bzw. den Umgebungsvariablen `WEED_JWT_*`. Ob
+        das Lesen per JWT am Filer mit dem S3-Gateway zusammenspielt, war in älteren Versionen
+        ein Fehler; das wird mit der festgeschriebenen Version getestet.
       - Ohne beides wird das mitgelieferte SeaweedFS nicht ausgeliefert.
     - **Image und Pod Security:**
-      - Das Image wird wie Valkey mit festem Digest eingebunden.
-      - Der Pod läuft unter Pod Security `restricted`, mit nur lesbarem Root-Dateisystem;
-        beschreibbar sind nur das Datenverzeichnis und `/tmp` (zu prüfen).
+      - Das Image wird wie Valkey mit festem Digest eingebunden. Die Manifeste schreiben wir
+        selbst, nicht über das offizielle SeaweedFS-Chart: Dort sind die Security Contexts
+        standardmäßig leer.
+      - Der Pod läuft unter Pod Security `restricted`: `runAsNonRoot` mit festem Nutzer,
+        `fsGroup` für das Volume, keine Rechteausweitung, keine Capabilities.
+      - Das Root-Dateisystem ist nur lesbar. SeaweedFS braucht `/tmp` (Sockets, temporäre
+        Uploads), das bekommt ein `emptyDir`; beschreibbar sind nur das Datenverzeichnis und
+        `/tmp`.
     - **Verfügbarkeit:** Ein einzelner Knoten reicht als Standard. Fällt er aus, liefern
       laufende Pods weiter (24 h), neue Pods bleiben not-ready (Nr. 8).
     - **Einordnung zu ADR 0006:** SeaweedFS ist die erste zustandsbehaftete Komponente im
@@ -459,15 +489,16 @@ Speicher.
       - mit abgeschalteter Policy verweigern die internen Ports die Verbindung, und der Filer
         lehnt Schreiben, Löschen und Auflisten ohne JWT ab.
     - **SeaweedFS-Rechte:**
-      - der Worker kann in `heads` weder schreiben noch löschen und in `blobs` nicht löschen;
-      - der Schlüssel fürs Aufräumen kann nicht schreiben;
+      - Worker und Aufräumen können in `heads` weder schreiben noch löschen;
+      - der Snapshot-Dienst kann nirgends schreiben und nicht auflisten;
       - anonym geht nichts;
-      - `UNSIGNED-PAYLOAD` beim Schreiben wird abgelehnt.
+      - Schreiben ohne TLS wird abgelehnt;
+      - falls genutzt: das `Deny` auf `s3:DeleteObject` für den Worker greift.
     - **Platz:** Mit vollem Kontingent für `blobs` schreibt der Signierer weiter Köpfe; der
       Worker bekommt einen Fehler und alarmiert.
     - **Inhalte:**
-      - Takedown: danach liefert GET 404, es gibt keine Objektversion, und der Audit-Eintrag ist
-        vorhanden;
+      - Takedown: danach liefert GET 404, es gibt keine Objektversion, die Compaction ist
+        gelaufen, und der Audit-Eintrag ist vorhanden;
       - vor der Startzeit eines zeitgesteuerten Inhalts liegt kein Blob im Speicher.
 
 ## Sicherheitsfolgen
@@ -562,12 +593,15 @@ Speicher.
 - **Neue Abhängigkeiten, Freigabe nötig:**
   - ein HTTP-Client für Gatehouse und den Snapshot-Dienst, ohne Weiterleitungen (z. B. der
     Client von `hyper`);
-  - S3-Signaturen (SigV4) für Worker, Signierer, Aufräumen und Snapshot-Dienst, am besten als
-    eigene schmale Implementierung über `sha2` und HMAC statt eines SDK;
-  - ein TLS-Backend.
+  - S3-Signaturen (SigV4) für Worker, Signierer, Aufräumen und Snapshot-Dienst, als eigene
+    schmale Implementierung über `sha2` und HMAC;
+  - ein TLS-Backend für die Schreibvorgänge.
 
-  Ein SDK mit C-Abhängigkeit ist ausgeschlossen (`check-no-c-deps.sh`). Ob `aws-sdk-s3` heute
-  noch C-Code mitbringt, ist zu prüfen.
+  `aws-sdk-s3` scheidet aus (Recherche Dezember 2026):
+  - Seit 2025 nutzt sein Standard-Client `aws-lc-rs`, also C-Code (`check-no-c-deps.sh`).
+  - Der Client ohne C, mit `ring`, ist für den Standard-HTTP-Client des SDK nicht verfügbar;
+    das ist ein offenes Ticket.
+  - Das SDK wäre ohnehin weit mehr, als wir brauchen (vier Operationen).
 
 ### AEM als Beleg (Recherche `docs/recherche/aem-und-shopify-functions.md`)
 
@@ -629,12 +663,22 @@ AEM trennt Redaktion (Author) und Auslieferung (Publish) und verteilt Inhalte in
    Standard, externes S3 als Option, Lesen immer über den Snapshot-Dienst.
    - **Offen:** Bekommt das mitgelieferte SeaweedFS mehrere Replikas (nur mit synchroner
      Replikation), damit neue Pods auch bei seinem Ausfall starten?
-   - **Vor der Umsetzung zu prüfen; scheitert ein Punkt, wird Garage geprüft:**
-     - Bind der internen Ports an Loopback;
-     - JWT für Volume und Filer;
-     - Trennung von Schreiben, Überschreiben und Löschen;
-     - physisches Löschen;
-     - Pod Security `restricted`.
+   - **Recherche (Dezember 2026):**
+     - **Belegt:**
+       - Bind der internen Ports an Loopback, S3-Port getrennt;
+       - JWT für Volume und Filer;
+       - Rechte je Bucket;
+       - Pod Security `restricted`, mit eigenen Manifesten.
+     - **Belegt, aber nur mit Folgen:**
+       - Löschen wird erst mit der Compaction physisch, der Takedown stößt sie an.
+       - `Write` schließt Löschen ein; das bleibt ein benanntes Restrisiko (Nr. 12).
+     - **Nicht belegt, bei der Umsetzung zu testen:**
+       - Deny auf `s3:DeleteObject` per Bucket-Policy;
+       - Ablehnen von `UNSIGNED-PAYLOAD`;
+       - Lesen per JWT am Filer zusammen mit dem S3-Gateway.
+
+     Keiner dieser Punkte ist ein Ausschlussgrund. Garage bleibt Ersatz, falls die Tests mit
+     der festgeschriebenen Version scheitern.
 2. **Frische und Takedown:** angenommen sind 24 h Weiterliefern und 5 min „frisch beim
    Annehmen“ (Nr. 7). Offen ist nur, ob der Takedown über die Konfiguration reicht oder einen
    schnelleren Weg ohne Steuerendpunkt braucht.
