@@ -124,6 +124,9 @@ pub enum TemplateError {
     /// A script URL (`javascript:`, `vbscript:`, `data:`) or an encoded character in a URL
     /// attribute.
     ScriptUrl,
+    /// A character reference in an attribute value other than those the escaping writes
+    /// (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&#x27;`, `&#x2f;`); write the character itself.
+    CharacterReference,
     /// An expression or template construct where escaping does not protect: inside a tag,
     /// in an unquoted value, a URL attribute, an event handler or `style`.
     UnsafePosition,
@@ -639,11 +642,13 @@ enum Html5 {
     AfterAttrName(String),
     /// After `name=`, waiting for the value.
     BeforeValue(String),
-    /// Inside a quoted value.
+    /// Inside a quoted value. `values` holds every text the value can print: the literal text
+    /// with each combination of what the string literals of its expressions print (review
+    /// P0-24, M-A); values from the context are no text of the template.
     Quoted {
         quote: char,
         attr: String,
-        value: String,
+        values: Vec<String>,
     },
     /// Inside an unquoted value.
     Unquoted { attr: String, value: String },
@@ -680,6 +685,10 @@ pub fn check_source(source: &str) -> Result<(), TemplateError> {
     // The literal text since the last whitespace or `>`, to keep expressions out of end tags
     // in RCDATA.
     let mut rcdata_word = String::new();
+    // Whether the literal text ends in an unfinished character reference (`&`, `&#x`, `&am`):
+    // an expression there would complete it, and the browser would show another character
+    // than the value holds (review P0-24, L5, and the differential test).
+    let mut open_reference = false;
     let mut rest = source;
     while let Some(c) = rest.chars().next() {
         let construct = ["{#", "{{", "{%"]
@@ -702,13 +711,16 @@ pub fn check_source(source: &str) -> Result<(), TemplateError> {
                 split_block(after, close)?
             };
             check_no_whitespace_control(inner)?;
-            let in_clean_text = html == Html5::Text && !joins_markup(&recent);
+            let in_clean_text = html == Html5::Text && !joins_markup(&recent) && !open_reference;
             match open {
                 "{#" if !in_clean_text => return Err(TemplateError::UnsafePosition),
                 "{#" => {}
                 "{{" => {
                     let expression = inner.trim();
                     check_expression(expression, false)?;
+                    if open_reference {
+                        return Err(TemplateError::UnsafePosition);
+                    }
                     let allowed = match &html {
                         Html5::Text => in_clean_text,
                         // `</ti{{ 'tle' }}` would complete the end tag (review P0-12)
@@ -722,6 +734,12 @@ pub fn check_source(source: &str) -> Result<(), TemplateError> {
                     };
                     if !allowed {
                         return Err(TemplateError::UnsafePosition);
+                    }
+                    // What a literal prints is text of the value like the text around it; the
+                    // value check at the closing quote sees every combination (review P0-24,
+                    // M1 and M-A).
+                    if let Html5::Quoted { values, .. } = &mut html {
+                        *values = combine(values, &literal_options(expression)?)?;
                     }
                 }
                 _ => {
@@ -742,6 +760,7 @@ pub fn check_source(source: &str) -> Result<(), TemplateError> {
         } else {
             recent.clear();
         }
+        open_reference = c == '&' || (open_reference && (c == '#' || c.is_ascii_alphanumeric()));
         if c.is_ascii_whitespace() || c == '>' {
             rcdata_word.clear();
         } else {
@@ -757,11 +776,63 @@ pub fn check_source(source: &str) -> Result<(), TemplateError> {
         .strip_suffix("\r\n")
         .or_else(|| recent.strip_suffix('\n'))
         .unwrap_or(&recent);
-    if html == Html5::Text && !joins_markup(tail) {
+    if html == Html5::Text && !joins_markup(tail) && !open_reference {
         Ok(())
     } else {
         Err(TemplateError::UnsafePosition)
     }
+}
+
+/// At most this many texts are checked for one attribute value; more are refused.
+const MAX_VALUE_VARIANTS: usize = 64;
+
+/// What an expression can print of template text: nothing (a value from the context, an empty
+/// branch) or one of its string literals, each escaped as the engine escapes it. Escapes inside
+/// a literal (`'\u006a'`) could spell anything and are refused.
+fn literal_options(expression: &str) -> Result<Vec<String>, TemplateError> {
+    let mut options = vec![String::new()];
+    let mut quote: Option<char> = None;
+    let mut text = String::new();
+    for c in expression.chars() {
+        match quote {
+            Some(q) if c == q => {
+                quote = None;
+                if !options.contains(&text) {
+                    options.push(core::mem::take(&mut text));
+                }
+                text.clear();
+            }
+            Some(_) if c == '\\' => return Err(TemplateError::UnsafePosition),
+            Some(_) => match c {
+                '<' => text.push_str("&lt;"),
+                '>' => text.push_str("&gt;"),
+                '&' => text.push_str("&amp;"),
+                '"' => text.push_str("&quot;"),
+                '\'' => text.push_str("&#x27;"),
+                '/' => text.push_str("&#x2f;"),
+                other => text.push(other),
+            },
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None => {}
+        }
+    }
+    Ok(options)
+}
+
+/// Every text so far followed by every option; refused above [`MAX_VALUE_VARIANTS`].
+fn combine(values: &[String], options: &[String]) -> Result<Vec<String>, TemplateError> {
+    let count = values
+        .len()
+        .checked_mul(options.len())
+        .filter(|count| *count <= MAX_VALUE_VARIANTS)
+        .ok_or(TemplateError::UnsafePosition)?;
+    let mut combined = Vec::with_capacity(count);
+    for value in values {
+        for option in options {
+            combined.push(format!("{value}{option}"));
+        }
+    }
+    Ok(combined)
 }
 
 /// Whether the literal text before a construct ends in `<` or `<!`: the construct vanishes
@@ -926,15 +997,39 @@ fn check_attribute_value(attr: &str, value: &str) -> Result<(), TemplateError> {
     {
         return Err(TemplateError::ScriptUrl);
     }
-    if !is_url_attribute(attr) {
-        return Ok(());
+    if is_url_attribute(attr) {
+        // Character references could hide a scheme (`javascript&colon;`, `&#58;`).
+        return if compact.contains("data:") || compact.contains('&') {
+            Err(TemplateError::ScriptUrl)
+        } else {
+            Ok(())
+        };
     }
-    // Character references could hide a scheme (`javascript&colon;`, `&#58;`).
-    if compact.contains("data:") || compact.contains('&') {
-        Err(TemplateError::ScriptUrl)
-    } else {
+    // The browser decodes character references in every value before anything reads it, so
+    // the check above only holds if no reference could spell a scheme (differential test
+    // P0-24). Outside URLs only the references the engine's escaping writes stay allowed.
+    if only_plain_references(value) {
         Ok(())
+    } else {
+        Err(TemplateError::CharacterReference)
     }
+}
+
+/// Whether every `&` in an attribute value either starts no character reference (it is not
+/// followed by `#` or a letter or digit) or starts one of the references the escaping of the
+/// engine writes (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&#x27;`, `&#x2f;`, exactly so). None of
+/// them decodes to a letter, `:` or whitespace. All other references are refused (allowlist,
+/// I5).
+fn only_plain_references(value: &str) -> bool {
+    const ALLOWED: [&str; 6] = ["&amp;", "&lt;", "&gt;", "&quot;", "&#x27;", "&#x2f;"];
+    value.match_indices('&').all(|(index, _)| {
+        let tail = value.get(index..).unwrap_or("");
+        let starts_reference = tail
+            .chars()
+            .nth(1)
+            .is_some_and(|c| c == '#' || c.is_ascii_alphanumeric());
+        !starts_reference || ALLOWED.iter().any(|allowed| tail.starts_with(allowed))
+    })
 }
 
 fn is_attr_end(c: char) -> bool {
@@ -1079,7 +1174,7 @@ fn step_attribute(state: Html5, c: char, element: &str) -> Result<Html5, Templat
                 Html5::Quoted {
                     quote: c,
                     attr,
-                    value: String::new(),
+                    values: vec![String::new()],
                 }
             } else if c.is_ascii_whitespace() {
                 Html5::BeforeValue(attr)
@@ -1095,14 +1190,22 @@ fn step_attribute(state: Html5, c: char, element: &str) -> Result<Html5, Templat
         Html5::Quoted {
             quote,
             attr,
-            mut value,
+            mut values,
         } => {
             if c == quote {
-                check_attribute_value(&attr, &value)?;
+                for value in &values {
+                    check_attribute_value(&attr, value)?;
+                }
                 Html5::InTag
             } else {
-                value.push(c);
-                Html5::Quoted { quote, attr, value }
+                for value in &mut values {
+                    value.push(c);
+                }
+                Html5::Quoted {
+                    quote,
+                    attr,
+                    values,
+                }
             }
         }
         Html5::Unquoted { attr, mut value } => {

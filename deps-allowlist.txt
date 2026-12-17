@@ -17,6 +17,7 @@ tracing                 # strukturierte Logs (P0-13), 2026-11-29, Freigabe durch
 tracing-subscriber      # Log-Ausgabe als JSON, ohne env-filter (P0-13), 2026-11-29, Freigabe durch Maintainer
 tower                   # nur dev-dependency: Router-Tests ohne Socket (P0-13), 2026-11-29, Freigabe durch Maintainer
 wasmparser              # nur Lesen der Canonical-Optionen von Extension-Komponenten (nur UTF-8), Version wie wasmtime (P0-27), 2026-12-18, Freigabe durch Maintainer
+html5ever               # nur dev-dependency: Differenztest des Template-Linters gegen einen HTML5-Parser (P0-24), 2026-12-17, Freigabe durch Maintainer
 # Nur im separaten Workspace test-extensions/ (WASM-Gaeste, laufen nur in der Sandbox):
 wit-bindgen             # Bindings der Test-Extensions (P0-09), 2026-11-29, Freigabe durch Maintainer
 dlmalloc                # Allocator der no_std-Test-Extension, kein eigenes unsafe (P0-09), 2026-11-29, Freigabe durch Maintainer

@@ -934,6 +934,180 @@ fn second_re_review_bypasses_are_refused() {
 }
 
 #[test]
+fn character_references_cannot_hide_a_script_scheme_in_any_attribute() {
+    // Differential test P0-24: the browser decodes character references in every attribute
+    // value; the rule "no script scheme in any attribute value" was checked on the raw text, and
+    // references were refused only in URL attributes.
+    for source in [
+        "<a h=ref=\"&#x6A;avascript:alert(1)\">x</a>",
+        "<p title=\"&#106;avascript:x\">x</p>",
+        "<p class=\"java&#x73;cript:x\">x</p>",
+        "<p title=\"javascript&colon;x\">x</p>",
+        "<p data-x=\"vbscript&#58;x\">x</p>",
+        "<p title=&#x6A;avascript:x>x</p>",
+        "<p title=\"&#X6a;\">x</p>",
+        "<p title=\"&amp\">x</p>",
+        "<p title=\"&#X27;\">x</p>",
+        "<p title=\"&#39;\">x</p>",
+        "<p title=\"Q&A\">x</p>",
+        "<p alt=\"&copy; 2026\">x</p>",
+    ] {
+        assert_eq!(
+            check_source(source),
+            Err(TemplateError::CharacterReference),
+            "{source:?}"
+        );
+    }
+    assert_eq!(
+        check_source("<p title='&Tab;javascript:x'>x</p>"),
+        Err(TemplateError::ScriptUrl)
+    );
+    // the references the escaping writes, `&` that starts no reference, and the characters
+    // themselves stay allowed
+    for source in [
+        "<p title=\"a &amp; b\">x</p>",
+        "<p title=\"&quot;x&quot; &lt;y&gt;\">x</p>",
+        "<p title=\"&#x27;a&#x2f;b\">x</p>",
+        "<p title=\"a & b\">x</p>",
+        "<p title=\"a &\">x</p>",
+        "<p alt=\"© 2026 – Q & A …\">x</p>",
+        "<p>&#106;avascript:x</p>",
+    ] {
+        assert_eq!(check_source(source), Ok(()), "{source:?}");
+    }
+}
+
+#[test]
+fn string_literals_count_as_text_of_the_attribute_value() {
+    // Review P0-24, M1: a literal in an expression writes its text into the value; the check
+    // of the value saw only the text outside `{{ }}`.
+    for source in [
+        "<p data-x=\"{{ 'javascript:alert(1)' }}\">x</p>",
+        "<p title=\"{{ 'vbscript:x' }}\">x</p>",
+        "<p title=\"j{{ 'ava' }}script:x\">x</p>",
+        "<p title=\"{{ \"java\" }}{{ 'script:x' }}\">x</p>",
+        "<p class=\"{{ 'javascript:' if a else 'b' }}\">x</p>",
+        // re-review P0-24, M-A: an expression prints one of its literals, not all of them
+        "<p class=\"java{{ 'x' if a else 'script' }}:alert(1)\">x</p>",
+        "<p title=\"{{ 'x' and 'javascript:' }}\">x</p>",
+        "<p title=\"{{ 'java' if a }}{{ 'x' if b else 'script:' }}\">x</p>",
+    ] {
+        assert_eq!(
+            check_source(source),
+            Err(TemplateError::ScriptUrl),
+            "{source:?}"
+        );
+    }
+    // escapes in a literal could spell anything; in attribute values they are refused
+    assert_eq!(
+        check_source("<p title=\"{{ '\\u006aavascript:x' }}\">x</p>"),
+        Err(TemplateError::UnsafePosition)
+    );
+    // more combinations than are checked are refused
+    let many = format!("<p title=\"{}\">x</p>", "{{ 'a' if x else 'b' }}".repeat(7));
+    assert_eq!(check_source(&many), Err(TemplateError::UnsafePosition));
+    for source in [
+        "<p class=\"{{ 'active' if a else '' }}\">x</p>",
+        "<p class=\"nav {{ 'a' if x else 'b' }} {{ 'c' if y else 'd' }}\">x</p>",
+        "<p title=\"{{ 'Q&A' }}\">x</p>",
+        "<p>{{ 'javascript:x' }}</p>",
+    ] {
+        assert_eq!(check_source(source), Ok(()), "{source:?}");
+    }
+}
+
+#[test]
+fn includes_after_a_reference_do_not_load() {
+    // re-review P0-24, L-A: each template on its own passed; together `&` + `lt;` = `<`
+    assert!(
+        theme(&[
+            ("v.html", "{{ v }}"),
+            ("page.html", "<p>&{% include \"v.html\" %}</p>"),
+        ])
+        .is_err()
+    );
+    assert!(
+        theme(&[
+            ("amp.html", "x &"),
+            ("page.html", "{% include \"amp.html\" %}{{ v }}")
+        ])
+        .is_err()
+    );
+}
+
+#[test]
+fn literal_options_are_escaped_like_the_engine_escapes() {
+    // what the value check sees of a literal must be what the engine writes
+    assert_eq!(
+        literal_options("\"<a href='/x'>&\" if a else '\"'").unwrap(),
+        ["", "&lt;a href=&#x27;&#x2f;x&#x27;&gt;&amp;", "&quot;"]
+    );
+    assert_eq!(literal_options("a.b == c").unwrap(), [""]);
+    assert_eq!(literal_options("'x' if a else 'x'").unwrap(), ["", "x"]);
+    assert_eq!(
+        literal_options("'a\\'b'"),
+        Err(TemplateError::UnsafePosition)
+    );
+    assert_eq!(
+        check_source("<p title=\"{{ '<b> & \"x\" /' }}\">x</p>"),
+        Ok(())
+    );
+    let two = combine(
+        &["a".to_owned(), "b".to_owned()],
+        &[String::new(), "c".to_owned()],
+    );
+    assert_eq!(two.unwrap(), ["a", "ac", "b", "bc"]);
+    let options: Vec<String> = (0..8).map(|n| n.to_string()).collect();
+    let values: Vec<String> = (0..8).map(|n| n.to_string()).collect();
+    assert_eq!(combine(&values, &options).unwrap().len(), 64);
+    assert_eq!(
+        combine(&values, &[options, vec!["x".to_owned()]].concat()),
+        Err(TemplateError::UnsafePosition)
+    );
+}
+
+#[test]
+fn an_expression_cannot_complete_a_character_reference() {
+    // Review P0-24, L5: after a literal `&` the value would decide which character the browser
+    // shows (`&{{ v }}` with `v = "lt;"`), escaping no longer reproduces it.
+    for source in [
+        "<p title=\"&{{ v }}\">x</p>",
+        "<p>&{{ v }}</p>",
+        "<title>&{{ v }}</title>",
+        "<p>&{# c #}{{ v }}</p>",
+        "<p>&{% if a %}{{ v }}{% endif %}</p>",
+        // the differential test: an unfinished reference before the expression (`&#xarea`
+        // with `v = "area"` reads as a line break and `rea`)
+        "&#x{{ v }}",
+        "<p>&#{{ v }}</p>",
+        "<p>&am{{ v }}</p>",
+        "<p title=\"&#x{{ v }}\">x</p>",
+        "<title>&#X1{{ v }}</title>",
+        // re-review P0-24, L-A: includes and blocks after or at the end of a reference
+        "<p>&{% include \"v.html\" %}</p>",
+        "&#x{% block b %}{% endblock %}",
+        "<p>&{# c #}</p>",
+        "x &am",
+        "x &#x",
+    ] {
+        assert_eq!(
+            check_source(source),
+            Err(TemplateError::UnsafePosition),
+            "{source:?}"
+        );
+    }
+    for source in [
+        "<p>& {{ v }}</p>",
+        "<p>&amp;{{ v }}</p>",
+        "<p>{{ v }}&</p>",
+        "<p>&#38;{{ v }}</p>",
+        "<p>a&-{{ v }}</p>",
+    ] {
+        assert_eq!(check_source(source), Ok(()), "{source:?}");
+    }
+}
+
+#[test]
 fn recursion_limit_only_tightens_and_applies() {
     let limits = ThemeLimits::default().tighten_recursion(5);
     assert_eq!(limits.tighten_recursion(1000).recursion, 5);
