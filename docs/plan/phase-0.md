@@ -921,6 +921,103 @@ eine konstante Abfrage über `sqlx::raw_sql` (einfaches Protokoll, Abweichung vo
 oder ein `ROLLBACK` bei jeder Rückgabe (Warnung im PostgreSQL-Log je Anfrage).
 P0-15 bleibt offen, bis P0-16 und P0-17 abgeschlossen sind.
 
+## Nachträge aus den externen Einschätzungen (2026-12-17)
+
+Zwei externe Einschätzungen des Konzepts (Stand des Repositorys 2026-12-08) und die Recherche
+`docs/recherche/aem-und-shopify-functions.md` ergeben neue Aufgaben, die noch in Phase 0
+gehören, weil sie P0-16, P0-17 und das Ergebnis von P0-18 verändern können.
+
+| Punkt | Entscheidung |
+|---|---|
+| Signierte Snapshots statt Valkey-Cache | ADR-Entwurf und Messung in Phase 0 (P0-20); bis zur Entscheidung TLS und Datenbank im Cluster (P0-16) nur für die Redaktionsseite planen, Gatehouse-Anteile von P0-16 ruhen |
+| ADR 0010 (Hooks in der Transaktion) | jetzt neu bewerten (P0-21), vor jedem Binary, das Extensions einbindet |
+| Gatehouse härten | ja (P0-22) |
+| Speichern bei großen Seitenbäumen messen | ja (P0-23) |
+| Differenztest des Template-Linters | ja (P0-24); die Dev-Abhängigkeit wird vorher zur Freigabe vorgelegt |
+| Flächenregister | ja als Vorschlag (P0-25); Guardrail, Umsetzung durch den Menschen |
+
+Reihenfolge: P0-22 → P0-23 → P0-21 → P0-20 → P0-24 → P0-25, danach der Rest von P0-16, P0-17
+und P0-15. Die Nummern der ADR-Vorschläge aus den Einschätzungen (0010–0016) sind hier schon
+anders belegt; neue ADRs bekommen die nächste freie Nummer.
+
+### ☐ P0-20 Signierte Snapshots: ADR-Entwurf und Messung
+
+**Ziel:** ADR-Entwurf „Auslieferung aus signierten Snapshots“ (würde ADR 0003 ersetzen): Ein
+Worker rendert beim Veröffentlichen die ganze Site, signiert Kopf und Manifest (Ed25519,
+eigenes Domänen-Präfix, Folgenummer), Gatehouse prüft und liefert nur daraus aus, ohne
+Datenbank und ohne Geheimnis. Vorher messen, ob das trägt. Der Entwurf behandelt ausdrücklich:
+Schutz vor alten Ständen (Folgenummer, Alter des Kopfs), Verfügbarkeit bei Ausfall des Workers,
+Speicherbedarf in Gatehouse, dass die CSP von Gatehouse unabhängig vom Snapshot gesetzt wird
+(wer den Snapshot-Schlüssel hat, kann sonst Skripte ausliefern), AEM als Beleg für Nutzen und
+Kosten der Trennung.
+
+**Abnahme:** Messung mit dem vorhandenen `Theme`: Rendern einer ganzen Site mit 1.000 und
+100.000 Seiten (Zeit, Spitzenspeicher, Größe des Ergebnisses) gegen das Ziel von 5 s bis zur
+Sichtbarkeit (ADR 0002); ADR-Entwurf mit Messwerten, Sicherheitsfolgen und verworfenen
+Alternativen; keine Änderung am Verhalten von Gatehouse.
+
+### ☐ P0-21 Hooks außerhalb der Schreibtransaktion (Neubewertung ADR 0010)
+
+**Ziel:** Zuerst messen, dann entscheiden. Test, wie lange ein Hook an seiner Frist andere
+Schreibvorgänge derselben Site blockiert (heute hält die Sperre `FOR NO KEY UPDATE` über die
+Hook-Laufzeit). ADR-Entwurf, der ADR 0010 Nr. 3 und 4 ersetzt: Eingaben der Extension im
+signierten Manifest deklarieren (Vorbild Shopify Functions), in einer kurzen Prüftransaktion
+lesen, Hooks ohne offene Transaktion ausführen, in einer neuen Transaktion erneut autorisieren,
+durch die Firewall schicken und nur auf der erwarteten Revision speichern; die Host-Funktion
+`content.get` entfällt. Umbau von P0-18 erst nach Annahme des ADR.
+
+**Abnahme:** Test für die Blockade heute (Messwert im ADR); nach dem Umbau: ein Hook an seiner
+Frist blockiert keinen anderen Schreibvorgang der Site; entzogene Rechte während des Hooks
+führen zur Ablehnung; eine Änderung der Seite während des Hooks führt zu `Conflict`, nie zu
+stillem Überschreiben; eine Extension, die Eingaben außerhalb ihrer Capabilities deklariert,
+wird beim Laden abgelehnt; A7–A10 bleiben grün, in beiden Stores.
+
+### ☐ P0-22 Gatehouse härten
+
+**Ziel:** Health-Endpunkte auf einen eigenen Listener (`health_listen`), am öffentlichen Port
+nur Seiten; der Health-Listener hat eigene, kleine Grenzen und teilt das Verbindungslimit nicht
+mit den Seiten (Befund M1 aus P0-16). CSP: `script-src` entfällt zugunsten von `default-src
+'none'`, `form-action 'none'`.
+
+**Abnahme:** `/_health/ready` am öffentlichen Port wird wie jeder unbekannte Pfad abgelehnt;
+ausgeschöpftes Verbindungslimit am öffentlichen Port lässt die Health-Probes weiter antworten;
+jede Antwort trägt die neue CSP, der Test prüft jede Direktive einzeln; Helm-Chart und
+`check-helm.sh` nutzen den neuen Port.
+
+### ☐ P0-23 Speichern bei großen Seitenbäumen messen
+
+**Ziel:** Jede Schreibtransaktion lädt den ganzen Seitenbaum der Site; erlaubt sind bis zu
+100.000 Seiten. Messen, was Speichern und Anlegen einer Seite bei 1.000 und 100.000 Seiten
+kosten (PostgreSQL-Store, p50/p99, Speicher), gegen das Ziel aus ADR 0002.
+
+**Abnahme:** Messwerte im Plan; verfehlt ein Wert das Ziel, ein ADR-Entwurf für den Umbau
+(z. B. Baum nur teilweise laden), sonst kein Umbau.
+
+### ☐ P0-24 Differenztest des Template-Linters
+
+**Ziel:** Ein Fuzz- oder Property-Test vergleicht, was der Linter in einem Template als
+Kontext erkennt (Text, Attribut, URL, Skript, Stil, RCDATA), mit dem Ergebnis eines echten
+HTML5-Parsers. Abweichungen sind Befunde. Maßstab für die Kontexte ist auch Go
+`html/template`.
+
+**Abnahme:** Der Test findet eine eingebaute Abweichung (Mutationsprobe); bekannte Umgehungen
+aus P0-12 sind als Seeds enthalten.
+
+**Neue Abhängigkeiten:** ein HTML5-Parser als Dev-Abhängigkeit (Vorschlag mit Angaben nach
+`CLAUDE.md` vor dem Start).
+
+### ☐ P0-25 Flächenregister (Vorschlag)
+
+**Ziel:** Vorschlag für ein Register `surface/` mit Wächter, wie in der Einschätzung
+beschrieben: fremde Crates je Binary, Build-Skripte und Proc-Makros, Routen je Binary,
+Host-Funktionen aus der WIT-Datei, Rechte der Datenbankrollen. Die CI bricht bei jedem Zuwachs,
+der nicht im Register steht. Dazu der Wechsel von der Sperrliste zur Freigabeliste in
+`check-delivery-deps.sh`.
+
+**Abnahme:** Vorschlag mit Dateiformaten, Skriptentwurf und Fällen für
+`scripts/test-guards.sh` im Chat; der heutige Stand als Inhalt des Registers. Umsetzung durch
+den Menschen (Guardrail).
+
 ---
 
 ## Abnahme: die Negativtest-Suite der Phase
