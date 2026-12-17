@@ -990,7 +990,117 @@ mod properties {
             && p(a.variation_selectors, b.variation_selectors)
     }
 
+    /// Characters the firewall normalises, refuses or keeps: decomposed accents, joiners,
+    /// white space, bidi controls, letters of several scripts.
+    fn tricky_text() -> impl Strategy<Value = String> {
+        // mostly characters that pass (some only after normalisation), now and then one the
+        // firewall refuses, so that both outcomes occur
+        let passing = prop::sample::select(vec![
+            "a",
+            "Z",
+            "e\u{301}",
+            "\u{e9}",
+            "\u{212b}",
+            "A\u{30a}",
+            " ",
+            "  ",
+            "\u{a0}",
+            "-",
+            "\u{df}",
+            "\u{65e5}",
+            "\u{1f600}",
+            "<",
+            "&",
+            "\u{fb01}",
+        ]);
+        let refused = prop::sample::select(vec![
+            "\t", "\n", "\r\n", "\u{200d}", "\u{fe0f}", "\u{202e}", "\u{3000}", "\u{0}",
+        ]);
+        let piece = prop_oneof![12 => passing, 1 => refused];
+        prop::collection::vec(piece, 0..12).prop_map(|pieces| pieces.concat())
+    }
+
+    fn any_link() -> impl Strategy<Value = Option<String>> {
+        prop::sample::select(vec![
+            None,
+            Some("page:42"),
+            Some("page:042"),
+            Some(" page:42 "),
+            Some("https://example.org/a"),
+            Some("HTTPS://Example.ORG/a?b=c#d"),
+            Some("https://b\u{fc}cher.example/"),
+            Some("https://example.org/e\u{301}"),
+            Some("mailto:someone@example.org"),
+            Some("javascript:alert(1)"),
+        ])
+        .prop_map(|link| link.map(str::to_owned))
+    }
+
+    /// The fields of a record as hooks see them and as they are stored, as raw input again
+    /// (links as in Keep: the URL or `page:<id>`).
+    fn as_input(record: &PageRecord) -> PageInput {
+        PageInput {
+            title: record.title().as_str().to_owned(),
+            slug: record.slug().as_str().to_owned(),
+            teaser: record.teaser().map(|teaser| teaser.as_str().to_owned()),
+            link: record.link().map(|link| match link.target() {
+                crate::LinkTarget::External(url) => url.as_str().to_owned(),
+                crate::LinkTarget::Internal { page, .. } => format!("page:{}", page.get()),
+            }),
+            layout: record.layout().to_owned(),
+        }
+    }
+
+    fn idempotence_schema() -> PageSchema {
+        PageSchema::new(
+            &DeploymentBase::new(TextLimits::hard_maximum(), 2048, 64),
+            SchemaVersion::new(1),
+            PageSchemaSpec {
+                title: TextLimits::default(),
+                teaser: TextLimits {
+                    newlines: Policy::Allow,
+                    empty: Policy::Allow,
+                    ..TextLimits::default()
+                },
+                max_slug_len: 64,
+                max_link_bytes: 2048,
+                layouts: vec!["standard".to_owned()],
+            },
+        )
+    }
+
     proptest! {
+        /// The firewall is idempotent on the fields of a record (ADR 0014): hooks judge the
+        /// checked fields, and step 3 checks input plus patches again; a field that passed
+        /// once passes again unchanged, so what a hook judged is what is stored.
+        #[test]
+        fn validation_is_idempotent_on_the_fields_of_a_record(
+            title in tricky_text(),
+            slug in prop_oneof![tricky_text(), Just("ein-slug".to_owned())],
+            teaser in prop::option::of(tricky_text()),
+            link in any_link(),
+        ) {
+            let mut tree = bastioncms_domain::PageTree::new(SiteId::new(1), bastioncms_domain::PageId::new(1));
+            tree.insert(bastioncms_domain::PageId::new(42), bastioncms_domain::PageId::new(1)).unwrap();
+            let schema = idempotence_schema();
+            let input = PageInput { title, slug, teaser, link, layout: "standard".to_owned() };
+            if let Ok(first) = validate_page(Untrusted::new(input), &schema, &tree) {
+                let first = first.into_inner();
+                let again = validate_page(Untrusted::new(as_input(&first)), &schema, &tree);
+                prop_assert!(again.is_ok(), "a checked record must pass again");
+                let again = again.unwrap().into_inner();
+                prop_assert_eq!(as_input(&again), as_input(&first));
+            }
+        }
+
+        /// Enough generated inputs pass for the property above to mean something.
+        #[test]
+        fn ordinary_records_pass(title in "[a-z]{1,12}", slug in "[a-z]{1,12}") {
+            let tree = bastioncms_domain::PageTree::new(SiteId::new(1), bastioncms_domain::PageId::new(1));
+            let input = PageInput { title, slug, teaser: None, link: None, layout: "standard".to_owned() };
+            prop_assert!(validate_page(Untrusted::new(input), &idempotence_schema(), &tree).is_ok());
+        }
+
         /// `tighten` is the greatest lower bound: never looser than either side,
         /// commutative and idempotent.
         #[test]
