@@ -1021,8 +1021,10 @@ mit `TreeRefused` ab, wie vorgesehen. Die Kosten wachsen linear (rund 0,4 µs je
 ganz durch das Laden des Baums. ADR 0002 nennt für das Speichern kein Ziel; die Werte sind für
 eine einzelne Redakteurin unkritisch. Folge ist aber der Durchsatz: Schreibvorgänge einer Site
 laufen nacheinander (Sperre der Site-Zeile), bei 100.000 Seiten also höchstens rund 25 je
-Sekunde, mit Hooks in der Transaktion (ADR 0010) weniger. **Offen, Entscheidung nötig:** ein
-Ziel für das Speichern in ADR 0002 (Vorschlag: p99 < 100 ms bei 100.000 Seiten ohne Hooks).
+Sekunde, mit Hooks in der Transaktion (ADR 0010) weniger. **Entschieden (2026-12-17):** kein
+Ziel für das Speichern in ADR 0002; die Messwerte hier sind die Referenz. Eine Obergrenze für
+die Sperrdauer je Site gehört ins ADR aus P0-21, ein Latenzziel für das Backend nach Phase 1
+(Chancery).
 Möglicher Umbau, falls nötig: Baum je Prozess zwischenspeichern und unter der Sperre nur
 `tree_version` lesen; neu laden nur, wenn sich die Version geändert hat. Kein Umbau in Phase 0.
 
