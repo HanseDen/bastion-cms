@@ -14,12 +14,13 @@
 //!   security returns nothing without it (fail closed).
 //! - Until TLS is built in (P0-16), only connections to the local machine are accepted
 //!   ([`check_local`]).
-//! - SQL only through the `sqlx` macros, always parameterized (invariant I7).
+//! - SQL only through the `sqlx` macros, always parameterized (invariant I7). One exception:
+//!   the constant release check of the pool, see `RELEASE_CHECK`.
 
 use bastioncms_domain::{MAX_TREE_DEPTH, PageId, SiteId};
 pub use sqlx::postgres::PgConnectOptions;
 use sqlx::postgres::{PgPool, PgPoolOptions};
-use sqlx::{Postgres, Transaction};
+use sqlx::{Postgres, Row, Transaction};
 
 /// Why a read failed. Details go to the log only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,20 +118,11 @@ impl LocalPool {
                     }
                 })
             })
-            // A connection that comes back with a site context set for the session (by code
-            // that used the pool directly) is closed instead of reused (final review P0-15,
-            // M2); a failed check also closes it (fail closed). Not detected: a transaction
-            // block left open by such code (open decision, docs/plan/phase-0.md, P0-15).
-            .after_release(|connection, _| {
-                Box::pin(async move {
-                    let clean = sqlx::query_scalar!(
-                        r#"SELECT coalesce(current_setting('bastion.site', true), '') = '' AS "clean!""#
-                    )
-                    .fetch_one(&mut *connection)
-                    .await;
-                    Ok(matches!(clean, Ok(true)))
-                })
-            })
+            // A connection that comes back with a site context set for the session, or inside
+            // a transaction block (by code that used the pool directly), is closed instead of
+            // reused (final review P0-15, M2 and open decision); a failed check, e.g. in an
+            // aborted transaction, also closes it (fail closed).
+            .after_release(|connection, _| Box::pin(released_clean(connection)))
             .connect_with(options)
             .await
             .map_err(|_| ConfigError::Connect)?;
@@ -141,6 +133,46 @@ impl LocalPool {
     #[must_use]
     pub const fn pool(&self) -> &PgPool {
         &self.0
+    }
+}
+
+/// The release check, sent with the simple query protocol so it is a single statement in a
+/// transaction of its own when no block is open: then `statement_timestamp()` equals
+/// `transaction_timestamp()`; inside a block left open, the transaction started earlier.
+/// Over the extended protocol (`sqlx::query!`) the two differ even without a block, so the
+/// check cannot be a macro.
+///
+/// # Security
+///
+/// Deviates from the letter of invariant I7 (macros only), not from its purpose: the text is
+/// a compile-time constant without parameters, so no runtime value reaches it. Keep it a
+/// literal; never build or leak a string at runtime for `sqlx::raw_sql`.
+///
+/// Also checked: no transaction id assigned (leftover writes, independent of the clock), the
+/// session role unchanged (`SET ROLE`), triggers active (`session_replication_role`). Not a
+/// full session reset: other session settings, temporary tables and, once used, session-level
+/// advisory locks are not checked (review of the release check, N2; advisory locks with P0-21).
+/// `DISCARD ALL` is not an option, it drops the statements sqlx has prepared.
+const RELEASE_CHECK: &str = "SELECT coalesce(current_setting('bastion.site', true), '') = '' \
+     AND statement_timestamp() = transaction_timestamp() \
+     AND pg_catalog.pg_current_xact_id_if_assigned() IS NULL \
+     AND current_user = session_user \
+     AND current_setting('session_replication_role') = 'origin'";
+
+/// Whether a returned connection may be reused: no site context, no open transaction, no
+/// changed session role. A database error or `false` closes it gracefully; a broken
+/// connection is passed on as an error, so sqlx drops it without a goodbye (fail closed
+/// either way).
+async fn released_clean(connection: &mut sqlx::PgConnection) -> Result<bool, sqlx::Error> {
+    match sqlx::raw_sql(RELEASE_CHECK)
+        .fetch_one(&mut *connection)
+        .await
+        .and_then(|row| row.try_get::<bool, _>(0))
+    {
+        Ok(clean) => Ok(clean),
+        Err(sqlx::Error::Io(error)) => Err(sqlx::Error::Io(error)),
+        Err(sqlx::Error::Protocol(error)) => Err(sqlx::Error::Protocol(error)),
+        Err(_) => Ok(false),
     }
 }
 

@@ -912,13 +912,21 @@ erkennt leere `matchLabels` nicht, A17 ohne Versionsbindung und Schlüsselwiderr
 Re-Review der Fixes: ADR 0012 korrigiert (sieben überzogene oder falsche Aussagen);
 Migration 0005 bricht ab, wenn `INSERT` auf `id`/`recorded_at` über einen anderen Grantor
 bestehen bleibt (Test mit Gegenprobe); Positivtest, dass saubere Verbindungen wiederverwendet
-werden. **Offen, Entscheidung nötig:** Eine Verbindung, die roher Code mitten in einer
-Transaktion zurückgibt, wird wiederverwendet; das nächste `begin_for_site` würde die
-liegengebliebenen Schreibvorgänge mit committen. Über `sqlx::query!` (erweitertes Protokoll)
-lässt sich das nicht zuverlässig erkennen (`statement_timestamp()` und
-`transaction_timestamp()` unterscheiden sich schon zwischen Bind und Execute). Möglich wären
-eine konstante Abfrage über `sqlx::raw_sql` (einfaches Protokoll, Abweichung vom Wortlaut von I7)
-oder ein `ROLLBACK` bei jeder Rückgabe (Warnung im PostgreSQL-Log je Anfrage).
+werden. **Entschieden (2026-12-17): `raw_sql` mit konstanter Abfrage.** Eine Verbindung, die
+roher Code mitten in einer Transaktion zurückgab, wurde wiederverwendet; das nächste
+`begin_for_site` hätte die liegengebliebenen Schreibvorgänge mit committet (Test zeigte das).
+Über `sqlx::query!` (erweitertes Protokoll) ist das nicht erkennbar (`statement_timestamp()` und
+`transaction_timestamp()` unterscheiden sich schon zwischen Bind und Execute). Die
+Rückgabeprüfung in `keep-read` läuft jetzt als konstante Abfrage ohne Parameter über
+`sqlx::raw_sql` (einfaches Protokoll) und schließt die Verbindung bei offenem oder
+abgebrochenem Transaktionsblock. Abweichung vom Wortlaut von I7, nicht vom Zweck: `raw_sql`
+nimmt ohne `AssertSqlSafe` nur `&'static str`, die Abfrage ist ein Literal. Nach dem Review
+prüft sie zusätzlich: keine Transaktions-ID vergeben, Sitzungsrolle unverändert (`SET ROLE`),
+Trigger aktiv (`session_replication_role`); Datenbankfehler schließen die Verbindung, I/O- und
+Protokollfehler verwerfen sie hart. Tests (jede Bedingung mit Gegenprobe): offene, offene nur
+lesende und abgebrochene Transaktion, geänderte Rolle, abgeschaltete Trigger kommen nicht
+zurück; untätige und saubere Verbindungen werden wiederverwendet. Nicht geprüft (dokumentiert):
+übrige Sitzungseinstellungen, temporäre Tabellen, Advisory Locks (relevant ab P0-21).
 P0-15 bleibt offen, bis P0-16 und P0-17 abgeschlossen sind.
 
 ## Nachträge aus den externen Einschätzungen (2026-12-17)
@@ -958,6 +966,10 @@ Sichtbarkeit (ADR 0002); ADR-Entwurf mit Messwerten, Sicherheitsfolgen und verwo
 Alternativen; keine Änderung am Verhalten von Gatehouse.
 
 ### ☐ P0-21 Hooks außerhalb der Schreibtransaktion (Neubewertung ADR 0010)
+
+**Randbedingung (Review der Rückgabeprüfung, 2026-12-17):** Falls Sperren über Advisory Locks
+gebaut werden, nur auf Transaktionsebene (`pg_advisory_xact_lock`), oder die Rückgabeprüfung in
+`keep-read` muss liegengebliebene Sitzungssperren erkennen (`pg_locks`).
 
 **Ziel:** Zuerst messen, dann entscheiden. Test, wie lange ein Hook an seiner Frist andere
 Schreibvorgänge derselben Site blockiert (heute hält die Sperre `FOR NO KEY UPDATE` über die

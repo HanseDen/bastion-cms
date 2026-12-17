@@ -628,12 +628,130 @@ async fn clean_connections_are_reused_after_a_site_transaction() {
     assert_eq!(backend_pid(&delivery).await, before);
 }
 
+/// Does page `page` of `site` exist? Read as superuser, past RLS.
+async fn page_exists(site: SiteId, page: PageId) -> bool {
+    let admin = pool(&setup().await.admin, 1).await;
+    sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM bastion.pages WHERE site_id = $1 AND page_id = $2) AS "exists!""#,
+        i64::try_from(site.get()).unwrap(),
+        i64::try_from(page.get()).unwrap()
+    )
+    .fetch_one(&admin)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn an_open_transaction_never_returns_to_the_pool() {
+    // P0-15, open decision: code with the pool leaves a transaction block open; the next user
+    // of the connection must not commit the writes left behind
+    let site = new_site().await;
+    let backend = local(&setup().await.backend, 1).await;
+    let before = backend_pid(&backend).await;
+    let mut conn = backend.pool().acquire().await.unwrap();
+    sqlx::raw_sql("BEGIN").execute(&mut *conn).await.unwrap();
+    sqlx::query!(
+        "SELECT set_config('bastion.site', $1, true) AS set",
+        site.get().to_string()
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    sqlx::query!(
+        "INSERT INTO bastion.pages (site_id, page_id, parent_id) VALUES ($1, 40, 1)",
+        i64::try_from(site.get()).unwrap()
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    // the context check alone would catch it; cleared, only the open block remains
+    sqlx::query!("SELECT set_config('bastion.site', '', true) AS cleared")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+
+    let tx = begin_for_site(backend.pool(), site).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(!page_exists(site, PageId::new(40)).await);
+    assert_ne!(backend_pid(&backend).await, before);
+}
+
+#[tokio::test]
+async fn an_aborted_transaction_never_returns_to_the_pool() {
+    let backend = local(&setup().await.backend, 1).await;
+    let before = backend_pid(&backend).await;
+    let mut conn = backend.pool().acquire().await.unwrap();
+    sqlx::raw_sql("BEGIN").execute(&mut *conn).await.unwrap();
+    assert!(
+        sqlx::raw_sql("SELECT 1 / 0")
+            .execute(&mut *conn)
+            .await
+            .is_err()
+    );
+    drop(conn);
+    assert_ne!(backend_pid(&backend).await, before);
+}
+
+#[tokio::test]
+async fn an_open_read_only_transaction_never_returns_to_the_pool() {
+    // no transaction id is assigned; only the timestamps reveal the block (old snapshot)
+    let delivery = local(&setup().await.delivery, 1).await;
+    let before = backend_pid(&delivery).await;
+    let mut conn = delivery.pool().acquire().await.unwrap();
+    sqlx::raw_sql("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    assert_ne!(backend_pid(&delivery).await, before);
+}
+
+#[tokio::test]
+async fn a_changed_session_role_never_returns_to_the_pool() {
+    // superuser only for the setup: an application role cannot switch roles
+    let admin = local(&setup().await.admin, 1).await;
+    let before = backend_pid(&admin).await;
+    let mut conn = admin.pool().acquire().await.unwrap();
+    sqlx::raw_sql("SET ROLE bastion_delivery")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    assert_ne!(backend_pid(&admin).await, before);
+}
+
+#[tokio::test]
+async fn disabled_triggers_never_return_to_the_pool() {
+    // `replica` would switch off the audit and tree triggers for the next user
+    let admin = local(&setup().await.admin, 1).await;
+    let before = backend_pid(&admin).await;
+    let mut conn = admin.pool().acquire().await.unwrap();
+    sqlx::raw_sql("SET session_replication_role = replica")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    assert_ne!(backend_pid(&admin).await, before);
+}
+
+#[tokio::test]
+async fn an_idle_connection_is_reused() {
+    // the release check must not mistake its own implicit transaction for an open one
+    let backend = local(&setup().await.backend, 1).await;
+    let before = backend_pid(&backend).await;
+    for _ in 0..20 {
+        assert_eq!(backend_pid(&backend).await, before);
+    }
+}
+
 #[tokio::test]
 async fn a_session_wide_site_context_never_returns_to_the_pool() {
     // Final review P0-15, M2: code with the pool could set the context for the session; the
     // connection must not come back with it
     let site = new_site().await;
     let delivery = local(&setup().await.delivery, 1).await;
+    let before = backend_pid(&delivery).await;
     let mut conn = delivery.pool().acquire().await.unwrap();
     sqlx::query!(
         "SELECT set_config('bastion.site', $1, false) AS set",
@@ -643,6 +761,7 @@ async fn a_session_wide_site_context_never_returns_to_the_pool() {
     .await
     .unwrap();
     drop(conn);
+    assert_ne!(backend_pid(&delivery).await, before);
     let visible = sqlx::query_scalar!(r#"SELECT count(*) AS "count!" FROM bastion.sites"#)
         .fetch_one(delivery.pool())
         .await
