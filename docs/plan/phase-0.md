@@ -999,12 +999,14 @@ Gatehouse ist unverändert. Security-Review des Entwurfs eingearbeitet (H1–H3,
 Rückmeldung (2026-12-17):
 
 - **Frische:** 24 h Weiterliefern und 5 min „frisch beim Annehmen“ angenommen.
-- **Speicher:** konfigurierbar, Standard PostgreSQL, Option S3 (extern oder mitgeliefert,
-  Vorschlag SeaweedFS, nicht standardmäßig aktiv). Gatehouse liest in jedem Fall nur über den
-  Snapshot-Dienst.
+- **Speicher:** nur S3. Standard ist ein mitgeliefertes SeaweedFS, nur im Cluster
+  erreichbar, mit eigener NetworkPolicy und anonymem Lesen ohne Auflisten; Gatehouse liest
+  direkt.
+  - Option: externes S3 über einen kleinen Snapshot-Dienst, der den Lese-Schlüssel hält.
+  - Das Register bleibt in PostgreSQL.
 
 Offen (siehe ADR): Signierer, Komprimierung (Abhängigkeit), Laden bei Bedarf, Abfrageintervall,
-Assets, Rückfall-Variante, Schwelle für S3 (Messung).
+Assets, Rückfall-Variante, Replikas des mitgelieferten Speichers.
 
 ### ☑ P0-21 Hooks außerhalb der Schreibtransaktion (Neubewertung ADR 0010)
 

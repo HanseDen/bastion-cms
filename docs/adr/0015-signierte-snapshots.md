@@ -216,10 +216,10 @@ Speicher.
 9. **Speicher der Snapshots und Laden** (Review M2, M3, M4):
    - **Nur Pull:** Gatehouse holt neue Köpfe selbst. Es gibt keinen Steuerendpunkt, über den
      jemand Gatehouse etwas schicken könnte; der signierte Kopf ist der Zeiger.
-   - **Zugriff auf den Speicher:** kein Listing; lesen nur aus Gatehouse (NetworkPolicy),
-     schreiben nur aus Worker und Signierer.
-   - **Aufräumen:** Blobs werden frühestens 24 h, nachdem kein Stand mehr auf sie verweist, gelöscht. Bei einem
-     Takedown wird der Blob sofort gelöscht, auch aus alten Ständen.
+   - **Zugriff auf den Speicher:** kein Auflisten; lesen nur aus Gatehouse (NetworkPolicy),
+     schreiben nur aus Worker und Signierer (Nr. 12).
+   - **Aufräumen:** Blobs werden frühestens 24 h, nachdem kein Stand mehr auf sie verweist,
+     gelöscht. Bei einem Takedown wird der Blob sofort gelöscht, auch aus alten Ständen.
    - **Nur Öffentliches:** In einen Snapshot kommt nur, was anonym sichtbar ist. Seiten mit
      Login-Pflicht oder Frontend-Gruppen lehnt der Worker ab (fail closed). Snapshots sind
      nichts für Intranet-Inhalte.
@@ -249,58 +249,86 @@ Speicher.
     - **Formular-Token über eine Fragment-Lücke** (ADR 0004 Nr. 3): Das entfällt; Formulare
       laufen über eigene, kleine Dienste.
 
-12. **Speicher konfigurierbar, Gatehouse liest immer über den Snapshot-Dienst**
-    (Rückmeldung 2026-12-17):
-    - **Eine Schnittstelle für Gatehouse:** Gatehouse spricht nur mit dem Snapshot-Dienst im
-      Cluster, per einfachem HTTP-GET auf feste Pfade (Kopf, Manifest und Blob je Site, Blob
-      nur über geprüftes Hex) und nur per NetworkPolicy. Gatehouse kennt weder Datenbank noch
-      S3 und hat in keiner Variante ein Geheimnis. Der Speicher lässt sich wechseln, ohne
-      Gatehouse zu ändern.
-    - **Snapshot-Dienst:** klein, nur lesend, mindestens zwei Replikas. Er liest je nach
-      Konfiguration `snapshot_store = database | s3` aus PostgreSQL oder aus S3 und hält
-      dafür die Zugangsdaten (Datenbankrolle nur mit Lesezugriff auf die Snapshot-Tabellen,
-      bzw. ein S3-Schlüssel nur zum Lesen). Geschrieben wird nur aus Worker und Signierer.
-    - **Standard PostgreSQL:**
-      - Kein zusätzliches System.
-      - Register und Blobs lassen sich in einer Transaktion schreiben: Ein Kopf wird erst
-        sichtbar, wenn alle Blobs liegen, und Aufräumen ist einfach.
-      - Kosten: Jeder neue Blob geht durch WAL, Replikas und Backup. Ändert sich die
-        Navigation einer Site mit 100.000 Seiten, sind das rund 670 MiB unkomprimiert
-        (Komprimierung, offene Frage 4).
-    - **Option S3**, extern (Cloud-Anbieter) oder mitgeliefert:
-      - Gebaut für Blobs; belastet die Datenbank nicht.
-      - Keine Transaktion mit dem Register. Deshalb gilt eine feste Schreibreihenfolge
-        (Blobs, dann Manifest, dann Kopf), und Aufräumen erst 24 h, nachdem kein Stand mehr auf
-        einen Blob verweist.
-      - Snapshots sind abgeleitete Daten: Gehen sie verloren, rendert der Worker neu. Ein
-        mitgelieferter S3-Speicher braucht daher kein Backup und darf ein einzelner Knoten
-        sein. Fällt er aus, liefern laufende Pods weiter (24 h), neue Pods starten nicht.
-    - **Wann S3 besser passt:** Geschätzt, nicht gemessen, ab Sites mit mehr als rund 10.000
-      Seiten oder vielen Sites mit häufigen vollen Änderungen. Kleine Installationen kommen
-      mit PostgreSQL ohne weiteres System aus. Die Schwelle wird mit der Messung beim Lesen
-      aus PostgreSQL bestimmt.
-    - **Helm-Chart:**
-      - `snapshots.store: database` ist der Standard.
-      - `snapshots.store: s3` mit `snapshots.s3.endpoint`, Bucket und Secret für einen externen
-        Speicher.
-      - Oder `snapshots.s3.bundled.enabled: true` für einen kleinen, mitgelieferten Speicher.
-        Er ist nicht standardmäßig aktiv, weil er eine zustandsbehaftete Komponente mehr ist.
-    - **Mitgelieferter S3-Speicher (Stand der Recherche Dezember 2026):**
-      - **SeaweedFS:** Apache-2.0, lange im Einsatz, ein Prozess für einen Knoten, Rechte je
-        Bucket und Schlüssel. Vorschlag.
-      - **Garage:** Rust, sehr leicht, AGPL-3.0; Rechte nur je Schlüssel und Bucket, keine
-        Bucket-Policies. Brauchbar, aber schmaler.
+12. **Speicher: nur S3, mitgeliefertes SeaweedFS als Standard** (Rückmeldung 2026-12-17):
+    - **Was wo liegt:**
+      - Kopf, Manifest und Blobs liegen nur in S3.
+      - Das Register (Nr. 3) bleibt in PostgreSQL, weil die Vergabe der Folgenummer
+        transaktional zur Veröffentlichung gehört.
+      - Eine Speicher-Variante in PostgreSQL gibt es nicht: weniger Code und keine
+        Datenbank-Zugangsdaten im Lesepfad. Außerdem gehen keine Seiteninhalte durch WAL,
+        Replikas und Backup (bei einer Navigationsänderung einer Site mit 100.000 Seiten rund
+        670 MiB).
+    - **Abgeleitete Daten:** Snapshots lassen sich jederzeit aus der Datenbank neu rendern.
+      - Der Speicher braucht kein Backup und darf ein einzelner Knoten sein.
+      - Fällt er aus, liefern laufende Pods weiter (24 h, Nr. 7), neue Pods starten nicht.
+      - Wer das nicht hinnehmen will, betreibt mehrere Replikas oder ein externes S3.
+    - **Schreiben ohne Transaktion:**
+      - Feste Reihenfolge: Blobs, dann Manifest, dann Kopf. Ein Kopf verweist damit nie auf
+        etwas, das noch fehlt.
+      - Aufräumen frühestens 24 h, nachdem kein Stand mehr auf einen Blob verweist (Nr. 9).
+    - **Standard: mitgeliefertes SeaweedFS** (`snapshots.store: bundled`):
+      - **Erreichbar nur im Cluster:** nur ein Service vom Typ `ClusterIP`, kein Ingress, kein
+        `LoadBalancer`.
+      - **Eigene NetworkPolicy** zusätzlich zu `default-deny`:
+        - eingehend nur der S3-Port, und nur von Gatehouse (lesen) sowie von Worker und
+          Signierer (schreiben);
+        - die internen Ports von SeaweedFS (Master, Volume, Filer, Admin) sind von außerhalb des
+          Pods nicht erreichbar;
+        - ausgehend nur DNS.
+      - **Rechte in SeaweedFS als zweite Schicht:**
+        - Schreiben nur mit Schlüssel; Worker (Blobs, Manifeste) und Signierer (Köpfe) haben
+          getrennte Schlüssel, soweit SeaweedFS das je Präfix erlaubt (bei der Umsetzung zu
+          prüfen).
+        - Anonym nur Lesen, nur im Snapshot-Bucket, ohne Auflisten. Alles andere ist anonym
+          gesperrt.
+      - **Gatehouse liest direkt:** einfaches HTTP-GET auf feste Pfade, Blob-Adressen nur aus
+        geprüftem Hex, ohne Schlüssel und ohne Geheimnis.
+        - Die Echtheit sichert die Signatur, nicht der Speicher.
+        - Ein eigener Snapshot-Dienst entfällt in diesem Fall.
+      - **Image** wie Valkey mit festem Digest; Ressourcen und ein Volume im Chart.
+    - **Option: externes S3** (`snapshots.store: s3` mit Endpoint, Bucket und Secret):
+      - Ein externer Speicher steht nicht unter unserer Kontrolle und ist meist aus dem Internet
+        erreichbar. Ein öffentlicher Bucket ist ausgeschlossen, weil dort auch ältere und per
+        Takedown entfernte Fassungen abrufbar wären.
+      - Gatehouse liest deshalb über einen kleinen, nur lesenden Snapshot-Dienst im Cluster
+        (mindestens zwei Replikas, gleiche feste Pfade, NetworkPolicy). Nur dieser Dienst hält
+        einen Schlüssel, der nur lesen darf.
+      - Gatehouse ist in beiden Fällen gleich; es kennt nur eine Basis-URL.
+    - **Annahme zum Netzwerk-Plugin:**
+      - Die Abschottung setzt voraus, dass das Netzwerk-Plugin des Clusters NetworkPolicies
+        durchsetzt (bei k3s/k3d kube-router; Flannel allein tut es nicht).
+      - Ohne Durchsetzung könnte jeder Pod im Cluster lesen, aber nicht schreiben. Sichtbar wären
+        nur veröffentlichte Inhalte, bis zu ihrer Löschung auch ältere Fassungen. Fälschen ginge
+        nicht, weil Gatehouse jede Signatur prüft.
+      - Die Betriebsdoku nennt die Annahme als Voraussetzung.
+    - **Auswahl des mitgelieferten Speichers (Recherche Dezember 2026):**
+      - **SeaweedFS:**
+        - Apache-2.0, lange im Einsatz.
+        - Anonymes Lesen je Bucket ohne Auflisten, Bucket-Policies.
+        - Als ein Prozess startbar.
+        - Nachteil: mehr Funktionen und damit mehr Angriffsfläche als nötig; daher die
+          NetworkPolicy auf den S3-Port.
+      - **Garage:** Rust, schlank, aber AGPL-3.0; Rechte nur je Schlüssel und Bucket, anonymes
+        Lesen erst in der Beta von v3. Zweite Wahl, falls SeaweedFS ausfällt.
       - **RustFS:** erst seit September 2026 stabil, daher noch zu jung.
       - **MinIO:** ausgeschlossen. Die Community-Ausgabe wird nicht mehr gepflegt, das Archiv
         ist schreibgeschützt, Images werden nicht mehr veröffentlicht.
-
-      Ein Image wird wie Valkey mit festem Digest eingebunden. Unauthentifizierte Schreib- oder
-      Lesezugriffe werden ausdrücklich abgeschaltet (Test im Chart wie `check-helm.sh`).
-    - **Tests, wenn umgesetzt:** derselbe Vertragstest für beide Speicher (Datenbank und S3):
-      - ein Kopf ist nie sichtbar, bevor alle Blobs liegen;
-      - Aufräumen löscht nichts, worauf ein Stand der letzten 24 h verweist;
-      - Gatehouse ist mit beiden Speichern gleich;
-      - der mitgelieferte S3-Speicher lehnt anonymes Schreiben und Lesen ab.
+    - **Tests, wenn umgesetzt:**
+      - **Vertragstest**, gleich für mitgeliefertes und externes S3 (Gatehouse verhält sich
+        gleich):
+        - ein Kopf ist nie sichtbar, bevor Manifest und Blobs liegen;
+        - Aufräumen löscht nichts, worauf ein Stand der letzten 24 h verweist.
+      - **Chart-Test:**
+        - kein Ingress und kein `LoadBalancer` für SeaweedFS;
+        - die NetworkPolicy lässt nur Gatehouse, Worker und Signierer auf den S3-Port.
+      - **Cluster-Test** (k3d):
+        - ein fremder Pod erreicht SeaweedFS nicht;
+        - Gatehouse erreicht die internen Ports nicht.
+      - **SeaweedFS** lehnt ab:
+        - anonymes Schreiben;
+        - anonymes Auflisten;
+        - anonymes Lesen außerhalb des Snapshot-Buckets;
+        - Schreiben des Workers auf Köpfe.
 
 ## Sicherheitsfolgen
 
@@ -309,7 +337,8 @@ Speicher.
   - I7 und I8 sind in Delivery trivial erfüllt.
   - Die Template-Sandbox (I2) läuft nur noch im Worker.
   - Es gibt keinen geteilten Cache mehr, den man vergiften könnte.
-  - Ein übernommener Gatehouse-Pod sieht, was im Speicher der Snapshots liegt. Das sind
+  - Ein übernommener Gatehouse-Pod sieht, was im Speicher der Snapshots liegt (anonym lesbar,
+    nicht auflistbar). Das sind
     veröffentlichte Inhalte, bis zu ihrer Löschung (Nr. 9) auch ältere Fassungen, aber nie
     Entwürfe.
 - **Neue Vertrauensgrenze, der Signierer:** Wer signieren kann, bestimmt den Inhalt der Sites
@@ -425,15 +454,23 @@ AEM trennt Redaktion (Author) und Auslieferung (Publish) und verteilt Inhalte in
 - **Ein einziges langes Gültigkeitsfenster für Annehmen und Weiterliefern:** Ein neuer Pod
   würde dann jeden Stand aus 24 h annehmen (Rückrollen, Review H2). Getrennte Grenzen (Nr. 7)
   geben dieselbe Verfügbarkeit ohne dieses Risiko.
+- **Snapshots in PostgreSQL (über einen Snapshot-Dienst):** kein zusätzliches System und
+  Schreiben in einer Transaktion. Dafür gehen alle Seiteninhalte durch WAL, Replikas und
+  Backup, und der Lesepfad hält Datenbank-Zugangsdaten. Eine zweite Speicher-Variante neben S3
+  wäre zudem mehr Code (Rückmeldung 2026-12-17).
+- **Snapshots in Valkey:** ohne Persistenz (ADR 0003) nach jedem Neustart verloren, kostet RAM,
+  Gatehouse bräuchte ein Passwort; Valkey entfiele sonst ganz.
+- **Externes S3 direkt aus Gatehouse über einen öffentlichen Bucket:** ältere und per Takedown
+  entfernte Fassungen wären aus dem Internet abrufbar.
 - **Push an Gatehouse:** braucht einen Steuerendpunkt, also neue Angriffsfläche in Delivery.
 - **Snapshot im Image oder in einer ConfigMap:** Eine ConfigMap ist auf 1 MiB begrenzt, und
   ein Image je Veröffentlichung verfehlt das Ziel von 5 s.
 
 ## Offene Fragen (Entscheidung durch den Menschen)
 
-1. **Speicher der Snapshots:** entschieden als konfigurierbar, Standard PostgreSQL, S3 als
-   Option (Nr. 12). Offen ist nur, ob der mitgelieferte S3-Speicher SeaweedFS wird und ab
-   welcher Größe der Betrieb S3 empfiehlt (Messung).
+1. **Speicher der Snapshots:** entschieden (Nr. 12): nur S3, mitgeliefertes SeaweedFS als
+   Standard, externes S3 als Option. Offen ist nur, ob der mitgelieferte Speicher mehrere
+   Replikas bekommt, damit neue Pods auch bei seinem Ausfall starten.
 2. **Frische und Takedown:** angenommen sind 24 h Weiterliefern und 5 min „frisch beim
    Annehmen“ (Nr. 7). Offen ist nur, ob der Takedown über die Konfiguration reicht oder einen
    schnelleren Weg ohne Steuerendpunkt braucht.
