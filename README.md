@@ -1,70 +1,101 @@
 # BastionCMS
 
-Ein CMS in Rust mit dem Ziel, die Angriffsfläche so klein wie möglich zu halten.
-Extensions laufen ausschließlich als WebAssembly-Komponenten in einer Sandbox.
-Status: Phase 0 (Beweis der These), nicht für den Produktivbetrieb.
+BastionCMS is a thought experiment and feasibility study: can a content management system in
+the style of TYPO3, Drupal or WordPress be built so that its attack surface stays small by
+architecture, not by convention? It is written in Rust; extensions run only as sandboxed
+WebAssembly components with explicit capabilities.
 
-BastionCMS ist Open Source unter **Apache-2.0 OR MIT**. Beiträge sind willkommen,
-siehe [`CONTRIBUTING.md`](CONTRIBUTING.md).
+This is a personal side project, worked on alongside a regular job. It is **not** a product,
+makes no claim to be more secure than other systems, and is not meant for production use.
 
-> *English:* BastionCMS is an open-source CMS written in Rust that aims to rule out whole
-> classes of vulnerabilities by design. Extensions run only as sandboxed WebAssembly
-> components with explicit capabilities. Project documentation is in German; code and
-> API docs are in English. Licensed under Apache-2.0 OR MIT.
+**Status:** Phase 0 (testing the core idea). Interfaces, data model and documentation change
+without notice.
 
-## Einstieg
+## How this project is built
+
+- **Planning** is done by a human with the help of AI: architecture, plans and decisions
+  (ADRs) are discussed with an AI assistant and decided by the maintainer.
+- **Implementation** is done entirely by AI (Claude Code). The maintainer sets the tasks,
+  makes the security decisions and reviews the results.
+- To keep this honest, the rules the AI must follow are part of the repository
+  ([`CLAUDE.md`](CLAUDE.md)) and are enforced by guardrails: compiler lints, tests, scripts
+  and hooks (see below). Security reviews during implementation are done by an AI subagent;
+  an independent human review has not happened yet.
+
+Treat the code accordingly: it is an experiment in how far such guardrails carry, not audited
+software.
+
+## Core ideas
+
+- Security guarantees live in the type system: an `Authorized<P>` token can only be issued by
+  the policy crate, `Validated<T>` only by the content firewall, `Html` only by the renderer.
+- Extensions are signed WebAssembly components without file system, network or database
+  access; they only see host functions that check capabilities.
+- The delivery binary contains no write code and runs as a single static binary in an image
+  `FROM scratch`.
+- PostgreSQL roles and row-level security act as a second line of defence between sites.
+
+Details: [`docs/architecture.md`](docs/architecture.md), decisions in [`docs/adr/`](docs/adr/).
+Project documentation is written in German; code, identifiers and API docs are in English.
+
+## Getting started
+
+Requirements: Rust (version pinned in `rust-toolchain.toml`), Docker (test database) and
+`wasm-tools` (test extensions).
 
 ```bash
-cargo install --locked cargo-deny     # einmalig, Pflicht für verify.sh
-rustup component add llvm-tools && cargo install --locked cargo-llvm-cov   # einmalig, für die Abdeckung
-scripts/verify.sh                     # muss gruen sein
-scripts/check-coverage.sh             # Testabdeckung darf nicht sinken
+cargo install --locked cargo-deny     # once, required by verify.sh
+rustup component add llvm-tools && cargo install --locked cargo-llvm-cov   # once, for coverage
+scripts/verify.sh                     # must be green
+scripts/check-coverage.sh             # test coverage must not drop
+eval "$(scripts/test-db.sh start)"    # throwaway database, needed by the sqlx macros when building
+scripts/dev-env.sh up                 # local environment (PostgreSQL, Valkey, demo site)
 ```
 
-Dann in Claude Code mit der ersten offenen Aufgabe aus `docs/plan/phase-0.md` beginnen.
+## Repository layout
 
-## Aufbau
-
-| Pfad | Inhalt |
+| Path | Content |
 |---|---|
-| `CLAUDE.md` | Regeln und Invarianten für Claude Code |
-| `docs/architecture.md` | Architekturkonzept |
-| `docs/plan/phase-0.md` | Aufgaben der ersten Phase mit Abnahmekriterien |
-| `docs/adr/` | Architekturentscheidungen |
-| `docs/testing.md` | Teststrategie, Testabdeckung, CI |
-| `.github/workflows/ci.yml` | CI: `verify.sh` und Prüfung der Testabdeckung |
-| `coverage-baseline.txt` | Testabdeckung, unter die die CI nicht fallen darf |
-| `crates/` | Rust-Crates (Warden, Portcullis, Keep, Casemate, Render, Domain) |
-| `scripts/` | Prüfskripte; `verify.sh` fasst alles zusammen |
-| `.claude/settings.json` | Berechtigungen und Hooks für Claude Code |
-| `.claude/agents/` | Subagents `security-reviewer` und `threat-test-author` |
-| `deps-allowlist.txt`, `c-deps-allowlist.txt` | freigegebene Abhängigkeiten |
-| `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md` | Regeln für Beiträge (DCO), Verhaltenskodex |
-| `LICENSE-APACHE`, `LICENSE-MIT` | Lizenztexte |
+| `CLAUDE.md` | Rules and invariants for the AI doing the implementation |
+| `docs/architecture.md` | Architecture |
+| `docs/plan/` | Tasks per phase with acceptance criteria |
+| `docs/adr/` | Architecture decision records |
+| `docs/testing.md` | Test strategy, coverage, CI |
+| `crates/` | Rust crates: domain, warden (policy), portcullis (content firewall), keep and keep-read (storage), casemate (WebAssembly host), render (templates), gatehouse (delivery), mason (CLI) |
+| `fuzz/` | Fuzz targets with oracles (separate workspace) |
+| `test-extensions/` | Extensions used in tests (separate workspace) |
+| `deploy/` | Container image, Compose file, Helm chart |
+| `scripts/` | Checks; `verify.sh` runs all of them |
+| `.claude/` | Permissions, hooks and subagents for Claude Code |
+| `deps-allowlist.txt`, `c-deps-allowlist.txt` | Approved dependencies |
+| `coverage-baseline.txt` | Coverage the CI must not fall below |
 
-## Was die Guardrails erzwingen
+## What the guardrails enforce
 
-- **Beim Kompilieren:** kein `unsafe`; kein `unwrap`/`expect`/`panic` im Produktivcode;
-  `Authorized<P>` und `Validated<T>` lassen sich nicht fälschen (`compile_fail`-Doctests).
-- **Vor jeder Dateiänderung durch Claude Code** (PreToolUse-Hook): keine abgeschwächten Lints,
-  kein `unsafe`, keine `#[ignore]`-Tests.
-- **Bevor Claude Code eine Aufgabe beendet** (Stop-Hook): `scripts/verify.sh` muss grün sein;
-  nach drei erfolglosen Versuchen geht die Kontrolle an dich zurück.
-- **Berechtigungen:** Neue Abhängigkeiten und Änderungen an Guardrails fragen immer nach.
+- **At compile time:** no `unsafe`; no `unwrap`/`expect`/`panic` in production code; the
+  security types cannot be forged (`compile_fail` doctests).
+- **Before every file change by the AI** (pre-tool hook): no weakened lints, no `unsafe`, no
+  ignored tests.
+- **Before the AI finishes a task** (stop hook): `scripts/verify.sh` must be green.
+- **Permissions:** new dependencies and changes to the guardrails always need the maintainer.
 
-Hinweis: Hooks und Berechtigungen sind eine Schutzschicht gegen Versehen, keine harte
-Sicherheitsgrenze. Die eigentliche Absicherung bleiben Compiler, Tests und dein Review.
+Hooks and permissions protect against mistakes; they are not a hard security boundary. The
+actual safeguards are the compiler, the tests and human review.
 
-## Sicherheitslücken melden
+## Contributing and reporting vulnerabilities
 
-Bitte vertraulich über GitHub Private Vulnerability Reporting, siehe [`SECURITY.md`](SECURITY.md).
+Contributions are welcome, see [`CONTRIBUTING.md`](CONTRIBUTING.md) (DCO sign-off required).
+Please report vulnerabilities privately via GitHub Private Vulnerability Reporting, see
+[`SECURITY.md`](SECURITY.md).
 
-## Lizenz
+## License
 
-Lizenziert unter einer der folgenden Lizenzen, nach deiner Wahl:
+Licensed under either of
 
 - Apache License, Version 2.0 ([`LICENSE-APACHE`](LICENSE-APACHE))
 - MIT License ([`LICENSE-MIT`](LICENSE-MIT))
+
+at your option.
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion
 in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above,
