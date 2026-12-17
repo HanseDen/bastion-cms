@@ -937,8 +937,8 @@ gehören, weil sie P0-16, P0-17 und das Ergebnis von P0-18 verändern können.
 | Differenztest des Template-Linters | ja (P0-24); die Dev-Abhängigkeit wird vorher zur Freigabe vorgelegt |
 | Flächenregister | ja als Vorschlag (P0-25); Guardrail, Umsetzung durch den Menschen |
 
-Reihenfolge: P0-22 → P0-23 → P0-21 → P0-20 → P0-24 → P0-25, danach der Rest von P0-16, P0-17
-und P0-15. P0-26 und P0-27 (2026-12-17) warten auf Entscheidungen, siehe dort. Die Nummern der ADR-Vorschläge aus den Einschätzungen (0010–0016) sind hier schon
+Reihenfolge: P0-22 → P0-23 → P0-21 → P0-20 → P0-24 → P0-25 → P0-26 → P0-27, danach der Rest
+von P0-16, P0-17 und P0-15. Die Nummern der ADR-Vorschläge aus den Einschätzungen (0010–0016) sind hier schon
 anders belegt; neue ADRs bekommen die nächste freie Nummer.
 
 ### ☐ P0-20 Signierte Snapshots: ADR-Entwurf und Messung
@@ -1067,6 +1067,23 @@ und liefert `charset=utf-8`. Offen:
 **Abnahme:** Datenbank mit anderer Kodierung: Start und Migration brechen ab (Test); Komponente
 mit `string-encoding=utf16` bzw. `latin1+utf16` wird beim Laden abgelehnt, mit UTF-8 geladen
 (Test-Extensions für beide Fälle).
+
+**Neue Abhängigkeit (zur Freigabe, Stand 2026-12-17):** `wasmparser` 0.263.0, nur in
+`bastioncms-casemate`.
+- Zweck: den Canonical-Abschnitt der Komponente lesen (`CanonicalOption::UTF8`, `UTF16`,
+  `CompactUTF16`) und alles außer UTF-8 ablehnen. Geprüft wird nach Signatur und Kompilieren,
+  also nur an signierten, von wasmtime schon validierten Komponenten.
+- Maintainer: Bytecode Alliance (Repository `bytecodealliance/wasm-tools`, auf crates.io
+  veröffentlicht über das Konto `wasmtime-publish`, wie wasmtime selbst).
+- Downloads: 353.369.286 gesamt, 119.645.638 in 90 Tagen; Version 0.263.0 vom 2026-10-30
+  (3.368.763 Downloads), neueste 0.264.0.
+- C-Code: keiner, kein Build-Skript, kein `unsafe` in `src/` (Mustersuche).
+- Lizenz: `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT`.
+- Lieferkette: kein neuer Code im Build; dieselbe Version steckt schon über wasmtime 51 im
+  `Cargo.lock` (Version muss mit wasmtime mitziehen, sonst zwei Kopien).
+- Alternative ohne Abhängigkeit: eigener Leser für das Binärformat (Abschnitt 8, LEB128); mehr
+  eigener Parser-Code an einer Vertrauensgrenze, daher nicht empfohlen. Zweite Alternative: auf
+  eine Prüfung verzichten und nur dokumentieren, dass wasmtime umwandelt.
 
 ---
 
