@@ -1,6 +1,6 @@
 # ADR 0013: Allocator für das Delivery-Binary
 
-- **Status:** vorgeschlagen
+- **Status:** angenommen
 - **Datum:** 2026-12-17
 
 ## Kontext

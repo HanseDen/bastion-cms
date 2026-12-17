@@ -880,7 +880,7 @@ Compose-Umgebung (Lastgenerator auf demselben Rechner, ohne Cache, Demo-Seite). 
 ADR 0002 (Cache-Miss p99 < 50 ms) bei allen Stufen erfüllt: p99 bei 256 parallelen
 Verbindungen 14,9 ms (glibc) bzw. 17,1 ms (musl); Durchsatz ab 16 Verbindungen konstant bei
 rund 18.500 (glibc) bzw. 16.700 req/s (musl), keine Fehlerantworten. musl ist rund 10 %
-langsamer. Allocator-Entscheidung: ADR 0013 (vorgeschlagen, musl-Standard bleibt).
+langsamer. Allocator-Entscheidung: ADR 0013 (angenommen, musl-Standard bleibt).
 Offen: Messung im lokalen Cluster (hängt an P0-16) und Ursache des Plateaus ab 16 Verbindungen.
 
 ### ◐ P0-15 Abschluss-Review der Phase
