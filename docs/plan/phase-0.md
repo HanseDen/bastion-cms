@@ -998,7 +998,7 @@ CNI (Cilium mit Host-Firewall) – im k3d-Cluster prüfen (P0-16). Hinweis: Read
 Sättigung des Seiten-Ports und keine Datenbankstörung mehr; ohne offene Verbindungen endet der
 Drain sofort, ein `preStop`-Aufschub fehlt noch (P0-16).
 
-### ☐ P0-23 Speichern bei großen Seitenbäumen messen
+### ☑ P0-23 Speichern bei großen Seitenbäumen messen
 
 **Ziel:** Jede Schreibtransaktion lädt den ganzen Seitenbaum der Site; erlaubt sind bis zu
 100.000 Seiten. Messen, was Speichern und Anlegen einer Seite bei 1.000 und 100.000 Seiten
@@ -1006,6 +1006,25 @@ kosten (PostgreSQL-Store, p50/p99, Speicher), gegen das Ziel aus ADR 0002.
 
 **Abnahme:** Messwerte im Plan; verfehlt ein Wert das Ziel, ein ADR-Entwurf für den Umbau
 (z. B. Baum nur teilweise laden), sonst kein Umbau.
+
+**Ergebnis (2026-12-17):** `cargo run --release -p bastioncms-keep --example measure_tree`
+(Wegwerf-PostgreSQL, Baum mit 10 Kindern je Seite, Schreiben über den echten Store mit Rolle
+`bastion_backend`, RLS, Token und Firewall; ein Schreiber, keine Konkurrenz; i7-12700K):
+
+| Seiten | Speichern p50 / p99 | Anlegen p50 / p99 | Spitzenspeicher Prozess |
+|---|---|---|---|
+| 1.000 | 0,67 / 0,97 ms | 0,85 / 1,60 ms | 4,9 MB |
+| 99.900 | 40,3 / 43,4 ms | 40,5 / 44,0 ms | 12,0 MB |
+
+Gemessen bei 99.900 statt 100.000 Seiten: Ein voller Baum (`MAX_TREE_PAGES`) lehnt neue Seiten
+mit `TreeRefused` ab, wie vorgesehen. Die Kosten wachsen linear (rund 0,4 µs je Seite), fast
+ganz durch das Laden des Baums. ADR 0002 nennt für das Speichern kein Ziel; die Werte sind für
+eine einzelne Redakteurin unkritisch. Folge ist aber der Durchsatz: Schreibvorgänge einer Site
+laufen nacheinander (Sperre der Site-Zeile), bei 100.000 Seiten also höchstens rund 25 je
+Sekunde, mit Hooks in der Transaktion (ADR 0010) weniger. **Offen, Entscheidung nötig:** ein
+Ziel für das Speichern in ADR 0002 (Vorschlag: p99 < 100 ms bei 100.000 Seiten ohne Hooks).
+Möglicher Umbau, falls nötig: Baum je Prozess zwischenspeichern und unter der Sperre nur
+`tree_version` lesen; neu laden nur, wenn sich die Version geändert hat. Kein Umbau in Phase 0.
 
 ### ☐ P0-24 Differenztest des Template-Linters
 
