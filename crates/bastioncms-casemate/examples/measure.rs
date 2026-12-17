@@ -14,8 +14,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bastioncms_casemate::{
-    Capabilities, ContentItem, ContentReader, ExtensionHost, ExtensionId, ExtensionManifest,
-    HookChain, HostLimits, KeyId, PublisherKey, SaveRequest, component_sha256,
+    Capabilities, ContentKind, ExtensionHost, ExtensionId, ExtensionManifest, HookChain,
+    HostLimits, InputField, Inputs, KeyId, PublisherKey, SaveRequest, component_sha256,
     save_page_with_hooks_in_memory, signing_message,
 };
 use bastioncms_domain::{PageId, PageTree, PrincipalId, SiteId};
@@ -23,46 +23,38 @@ use bastioncms_keep::InMemoryContentStore;
 use bastioncms_portcullis::{
     DeploymentBase, PageInput, PageSchema, PageSchemaSpec, SchemaVersion, TextLimits,
 };
-use bastioncms_warden::{
-    Authorized, EditContent, Grant, PolicyEngine, PolicyVersion, ReadDraft, Scope,
-};
+use bastioncms_warden::{EditContent, Grant, PolicyEngine, PolicyVersion, Scope};
 use ed25519_dalek::{Signer, SigningKey};
-
-/// The measured hook reads nothing.
-struct NoContent;
-
-impl ContentReader for NoContent {
-    fn read(&self, _auth: &Authorized<'_, ReadDraft>) -> Option<ContentItem> {
-        None
-    }
-}
 
 /// Test-only key material for the measurement; not a secret.
 const TEST_ONLY_SEED: [u8; 32] = [0x5a; 32];
 const CALLS: u32 = 2000;
 
-fn main() -> Result<(), Box<dyn Error>> {
-    let dir = std::env::args_os().nth(1).map_or_else(
-        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-extensions"),
-        PathBuf::from,
-    );
-    let signer = SigningKey::from_bytes(&TEST_ONLY_SEED);
-    let key = PublisherKey::from_bytes(KeyId::new("test")?, &signer.verifying_key().to_bytes())?;
-    let mut host = ExtensionHost::new(HostLimits::default(), vec![key])?;
-    let mut out = std::io::stdout().lock();
-
+/// Loads the measured extensions and reports the time per component. Every hook declares the
+/// fields as entered, like a typical checking hook.
+fn load_extensions(
+    host: &mut ExtensionHost,
+    signer: &SigningKey,
+    dir: &std::path::Path,
+    out: &mut impl Write,
+) -> Result<(), Box<dyn Error>> {
     for name in ["harmless", "endless-loop", "memory-bomb"] {
         let bytes = std::fs::read(dir.join(format!("{name}.wasm")))?;
         let id = ExtensionId::new(name)?;
         let sha256 = component_sha256(&bytes);
-        let capabilities = Capabilities::none();
+        let capabilities = Capabilities::none().allow_read(ContentKind::new("page")?);
+        let inputs = Inputs::none()
+            .with(InputField::NewTitle)
+            .with(InputField::NewSlug)
+            .with(InputField::NewTeaser);
         let manifest = ExtensionManifest {
             signature: signer
-                .sign(&signing_message(&id, &sha256, &capabilities))
+                .sign(&signing_message(&id, &sha256, &capabilities, &inputs))
                 .to_bytes(),
             id,
             sha256,
             capabilities,
+            inputs,
             key: KeyId::new("test")?,
         };
         let start = Instant::now();
@@ -74,6 +66,20 @@ fn main() -> Result<(), Box<dyn Error>> {
             bytes.len()
         )?;
     }
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let dir = std::env::args_os().nth(1).map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-extensions"),
+        PathBuf::from,
+    );
+    let signer = SigningKey::from_bytes(&TEST_ONLY_SEED);
+    let key = PublisherKey::from_bytes(KeyId::new("test")?, &signer.verifying_key().to_bytes())?;
+    let mut host = ExtensionHost::new(HostLimits::default(), vec![key])?;
+    let mut out = std::io::stdout().lock();
+
+    load_extensions(&mut host, &signer, &dir, &mut out)?;
 
     let host = Arc::new(host);
     let site = SiteId::new(1);
@@ -89,7 +95,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("save without hooks           ", vec![]),
         ("save with one hook (harmless)", vec![harmless.clone()]),
     ] {
-        let chain = HookChain::new(Arc::clone(&host), hooks, Arc::new(NoContent))?;
+        let chain = HookChain::new(Arc::clone(&host), hooks)?;
         let mut save = || {
             let page = PageId::new(2);
             let expected = store.revision(site, page);

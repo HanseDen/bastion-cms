@@ -20,15 +20,12 @@ wit_bindgen::generate!({
     path: "../../crates/bastioncms-casemate/wit",
 });
 
-
-
 struct Extension;
 
 impl Guest for Extension {
     fn before_save(
-        _title: alloc::string::String,
-        _slug: alloc::string::String,
-        _teaser: Option<alloc::string::String>,
+        _new: PageFields,
+        _stored: Option<PageFields>,
     ) -> Result<(), alloc::string::String> {
         let mut hoard: Vec<Box<[u8; 65536]>> = Vec::new();
         loop {

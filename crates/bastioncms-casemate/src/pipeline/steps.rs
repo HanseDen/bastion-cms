@@ -8,12 +8,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use bastioncms_domain::{PageId, PrincipalId, ResourceRef, SiteId};
 use bastioncms_keep::{AuditSource, PageCheck, PageTransaction, Revision, StoreError};
 use bastioncms_portcullis::{PageInput, PageSchema, Untrusted, validate_page};
-use bastioncms_warden::EditContent;
+use bastioncms_warden::{EditContent, ReadDraft};
 use tokio::runtime::Handle;
 
 use super::{HookChain, SaveError, SaveRequest};
 use crate::admission::{ChainPermit, Refused};
-use crate::host::{CallError, ExtensionHost, FieldPatch, HookContext, HookOutcome, PageDraft};
+use crate::host::{
+    CallError, ExtensionHost, FieldPatch, HookOutcome, PageDraft, PageFields, StoredFields,
+};
 use crate::manifest::ExtensionId;
 
 /// The Tokio runtime the hooks will run on; outside one nothing runs at all (I12).
@@ -30,7 +32,6 @@ pub(crate) struct Prepared {
     permit: ChainPermit,
     request: SaveRequest,
     draft: PageDraft,
-    context: HookContext,
 }
 
 /// Step 1, in a check transaction: the right to edit, a place among the running chains, the
@@ -65,36 +66,53 @@ pub(crate) async fn prepare<'b, C: PageCheck<'b>>(
             Refused::PageBusy => SaveError::PageBusy,
             Refused::Busy => SaveError::Busy,
         })?;
-    let tree = rx.site_tree(site).ok_or(SaveError::NotPermitted)?.clone();
+    let tree = rx.site_tree(site).ok_or(SaveError::NotPermitted)?;
     // The hooks judge what would be stored: the checked, normalised fields (review P0-21,
     // M1). Invalid input stops here, before any extension runs.
-    let checked = validate_page(Untrusted::new(input.clone()), schema, &tree)
+    let checked = validate_page(Untrusted::new(input.clone()), schema, tree)
         .map_err(SaveError::Firewall)?
         .into_inner();
     // The hooks decide on exactly the revision the editor started from.
     if rx.revision(&auth).await? != expected {
         return Err(SaveError::Store(StoreError::Conflict));
     }
-    let draft = PageDraft {
+    let new = PageFields {
         title: checked.title().as_str().to_owned(),
         slug: checked.slug().as_str().to_owned(),
         teaser: checked.teaser().map(|teaser| teaser.as_str().to_owned()),
+        link: checked.link().map(bastioncms_keep::link_text),
     };
-    // Copies, because a call's state must be 'static; both are the store's own state.
-    let context = HookContext::new(
-        principal,
-        Arc::new(tree),
-        Arc::new(rx.policy().clone()),
-        Arc::clone(&chain.reader),
-    );
+    // The stored state only if a hook declares it, and only if the user may read it: no hook
+    // runs with less than it declared (ADR 0014, I12). Same snapshot as the revision above.
+    let stored = if chain.host.needs_stored(&chain.hooks) {
+        let read = rx
+            .authorize::<ReadDraft>(principal, ResourceRef::Page(site, page))
+            .map_err(|_| SaveError::InputUnavailable)?;
+        match rx.stored_page(&read).await? {
+            None if expected.is_none() => StoredFields::NeverSaved,
+            // Same snapshot as the revision check: anything else is a broken guarantee, and
+            // the hooks must not decide on it (defence in depth).
+            None => return Err(SaveError::Store(StoreError::Conflict)),
+            Some(stored) if Some(stored.revision) != expected.map(Revision::get) => {
+                return Err(SaveError::Store(StoreError::Conflict));
+            }
+            Some(stored) => StoredFields::Saved(PageFields {
+                title: stored.title,
+                slug: stored.slug,
+                teaser: stored.teaser,
+                link: stored.link,
+            }),
+        }
+    } else {
+        StoredFields::NotRead
+    };
     Ok(Prepared {
         host: Arc::clone(&chain.host),
         hooks: Arc::clone(&chain.hooks),
         runtime,
         permit,
         request,
-        draft,
-        context,
+        draft: PageDraft { new, stored },
     })
 }
 
@@ -122,7 +140,6 @@ impl Prepared {
             permit,
             request,
             draft,
-            context,
         } = self;
         let SaveRequest {
             principal,
@@ -136,8 +153,7 @@ impl Prepared {
         let (input, sources) = runtime
             .spawn_blocking(move || {
                 let _permit = permit;
-                run_hooks(&host, &hooks, &context, &draft, &mut input, &flag)
-                    .map(|sources| (input, sources))
+                run_hooks(&host, &hooks, &draft, &mut input, &flag).map(|sources| (input, sources))
             })
             .await
             .map_err(|_| SaveError::Runtime)??;
@@ -216,7 +232,6 @@ impl Drop for Abandoned {
 pub(crate) fn run_hooks(
     host: &ExtensionHost,
     hooks: &[ExtensionId],
-    context: &HookContext,
     draft: &PageDraft,
     input: &mut PageInput,
     abandoned: &AtomicBool,
@@ -227,10 +242,7 @@ pub(crate) fn run_hooks(
         if abandoned.load(Ordering::Acquire) {
             return Err(SaveError::Runtime);
         }
-        match host
-            .before_save(hook, draft, context)
-            .map_err(SaveError::Hook)?
-        {
+        match host.before_save(hook, draft).map_err(SaveError::Hook)? {
             HookOutcome::Accept => {}
             HookOutcome::Reject(reason) => return Err(SaveError::Rejected(reason)),
             HookOutcome::Enrich(proposed) => {

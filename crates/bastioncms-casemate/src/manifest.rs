@@ -4,11 +4,12 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 use crate::capabilities::Capabilities;
+use crate::inputs::Inputs;
 
 /// Prefix of every signed message. Binds signatures to this purpose and format version, so a
-/// signature made for anything else never verifies here. Version 1 includes the
-/// capabilities (review P0-09, N1).
-pub const SIGNING_DOMAIN: &[u8] = b"bastioncms-extension-component-v1\n";
+/// signature made for anything else never verifies here. Version 1 included the
+/// capabilities (review P0-09, N1); version 2 adds the declared inputs (ADR 0014, Nr. 4).
+pub const SIGNING_DOMAIN: &[u8] = b"bastioncms-extension-component-v2\n";
 
 /// Longest extension or key identifier.
 pub const MAX_ID_LEN: usize = 64;
@@ -137,24 +138,32 @@ impl PublisherKey {
     /// malleable or small-order signatures).
     pub(crate) fn verifies(&self, manifest: &ExtensionManifest) -> bool {
         let signature = Signature::from_bytes(&manifest.signature);
-        let message = signing_message(&manifest.id, &manifest.sha256, &manifest.capabilities);
+        let message = signing_message(
+            &manifest.id,
+            &manifest.sha256,
+            &manifest.capabilities,
+            &manifest.inputs,
+        );
         self.key.verify_strict(&message, &signature).is_ok()
     }
 }
 
 /// What the publisher signs: [`SIGNING_DOMAIN`], the extension name, a newline, the SHA-256
-/// of the component (32 bytes), a newline and the canonical form of the capabilities.
+/// of the component (32 bytes), a newline, the canonical form of the capabilities (two lines)
+/// and the canonical form of the declared inputs (one line, also when empty).
 ///
 /// # Security
 ///
-/// The name cannot contain a newline and the hash has a fixed length, so no two different
-/// manifests share a message. The capabilities are signed, so a manifest cannot claim more
-/// rights than the publisher granted.
+/// The name cannot contain a newline, the hash has a fixed length, and capability and input
+/// names come from closed lists without newlines or commas, so no two different manifests
+/// share a message. Capabilities and inputs are signed, so a manifest cannot claim more
+/// rights or see more than the publisher granted.
 #[must_use]
 pub fn signing_message(
     id: &ExtensionId,
     sha256: &[u8; 32],
     capabilities: &Capabilities,
+    inputs: &Inputs,
 ) -> Vec<u8> {
     let mut message = Vec::new();
     message.extend_from_slice(SIGNING_DOMAIN);
@@ -163,6 +172,7 @@ pub fn signing_message(
     message.extend_from_slice(sha256);
     message.push(b'\n');
     message.extend_from_slice(capabilities.canonical().as_bytes());
+    message.extend_from_slice(inputs.canonical().as_bytes());
     message
 }
 
@@ -182,6 +192,8 @@ pub struct ExtensionManifest {
     pub sha256: [u8; 32],
     /// What the extension may do at most (signed).
     pub capabilities: Capabilities,
+    /// What the extension sees of a save (signed, ADR 0014).
+    pub inputs: Inputs,
     /// Key that made the signature.
     pub key: KeyId,
     /// Ed25519 signature over [`signing_message`].
@@ -192,6 +204,7 @@ pub struct ExtensionManifest {
 mod tests {
     use super::*;
     use crate::capabilities::{ContentKind, PatchField};
+    use crate::inputs::InputField;
     use ed25519_dalek::{Signer, SigningKey};
 
     #[test]
@@ -248,15 +261,20 @@ mod tests {
         let id = ExtensionId::new(id).unwrap();
         let sha256 = component_sha256(component);
         let signature = signer
-            .sign(&signing_message(&id, &sha256, &caps))
+            .sign(&signing_message(&id, &sha256, &caps, &inputs()))
             .to_bytes();
         ExtensionManifest {
             id,
             sha256,
             capabilities: caps,
+            inputs: inputs(),
             key: KeyId::new("test").unwrap(),
             signature,
         }
+    }
+
+    fn inputs() -> Inputs {
+        Inputs::none().with(InputField::NewTitle)
     }
 
     #[test]
@@ -306,6 +324,29 @@ mod tests {
         let mut old = good.clone();
         old.signature = signer.sign(&v0).to_bytes();
         assert!(!key.verifies(&old), "old format is refused");
+        // a signature in format v1 (without declared inputs) is refused (ADR 0014, Nr. 4)
+        let mut v1 = b"bastioncms-extension-component-v1\n".to_vec();
+        v1.extend_from_slice(b"seo\n");
+        v1.extend_from_slice(&good.sha256);
+        v1.push(b'\n');
+        v1.extend_from_slice(good.capabilities.canonical().as_bytes());
+        let mut old = good.clone();
+        old.signature = signer.sign(&v1).to_bytes();
+        assert!(!key.verifies(&old), "format v1 is refused");
+        // the declared inputs are bound: more, fewer, other
+        for changed in [
+            inputs().with(InputField::StoredTitle),
+            Inputs::none(),
+            Inputs::none().with(InputField::NewSlug),
+        ] {
+            let mut other = good.clone();
+            other.inputs = changed;
+            assert!(
+                !key.verifies(&other),
+                "inputs are bound: {:?}",
+                other.inputs
+            );
+        }
         let mut flipped = good;
         flipped.signature[0] ^= 1;
         assert!(!key.verifies(&flipped));
@@ -316,12 +357,12 @@ mod tests {
         // "ab" + hash and "a" + "b..." must not collide: the newline separates them
         let id = ExtensionId::new("ab").unwrap();
         let caps = Capabilities::none();
-        let message = signing_message(&id, &[7; 32], &caps);
+        let message = signing_message(&id, &[7; 32], &caps, &Inputs::none());
         assert!(message.starts_with(SIGNING_DOMAIN));
-        assert!(message.ends_with(caps.canonical().as_bytes()));
+        assert!(message.ends_with(b"content.write=\ninputs=\n"));
         assert_eq!(
             message.len(),
-            SIGNING_DOMAIN.len() + 2 + 1 + 32 + 1 + caps.canonical().len()
+            SIGNING_DOMAIN.len() + 2 + 1 + 32 + 1 + caps.canonical().len() + "inputs=\n".len()
         );
         assert_eq!(component_sha256(b"").len(), 32);
     }

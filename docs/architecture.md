@@ -247,19 +247,17 @@ interface content {
   record content-ref { site: u64, id: u64, kind: string }
   record patch-op { field: string, value: field-value }
   variant field-value { text(string), number(f64), flag(bool), reference(content-ref), rich(rich-text-ast) }
-
-  /// nur verfügbar mit Capability content.read:<kind>
-  get: func(ref: content-ref) -> result<content-record, error>;
 }
 
 interface hooks {
   use content.{content-record, patch-op};
   variant verdict { accept, reject(string), enrich(list<patch-op>) }
-  before-save: func(record: content-record) -> verdict;
+  /// bekommt nur die im signierten Manifest deklarierten Eingaben (ADR 0014);
+  /// eine freie Lesefunktion gibt es nicht
+  before-save: func(inputs: declared-inputs) -> verdict;
 }
 
 world hook-extension {
-  import content;
   import log;
   export hooks;
 }

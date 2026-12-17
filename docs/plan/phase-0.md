@@ -714,7 +714,7 @@ der Speicher-Store nicht mehr still überschreibt; Benchmark der Pipeline gegen 
 
 Offen (Phase 1, Chancery):
 
-- `ContentReader` auf PostgreSQL (ADR 0010, Punkt 3).
+- ~~`ContentReader` auf PostgreSQL (ADR 0010, Punkt 3).~~ Entfällt mit `content.get` (ADR 0014).
 - Gleichzeitige Pipelines vor dem Öffnen der Transaktion begrenzen (Review P0-18, L2).
 - Audit-Quellen über PostgreSQL in der Pipeline prüfen; der Weg ist in Keep getestet
   (`created_pages_carry_audit_sources…`), in Casemate fehlt ein Audit-Leser ohne SQL.
@@ -977,7 +977,7 @@ Kosten der Trennung.
 Sichtbarkeit (ADR 0002); ADR-Entwurf mit Messwerten, Sicherheitsfolgen und verworfenen
 Alternativen; keine Änderung am Verhalten von Gatehouse.
 
-### ◐ P0-21 Hooks außerhalb der Schreibtransaktion (Neubewertung ADR 0010)
+### ☑ P0-21 Hooks außerhalb der Schreibtransaktion (Neubewertung ADR 0010)
 
 **Randbedingung (Review der Rückgabeprüfung, 2026-12-17):** Falls Sperren über Advisory Locks
 gebaut werden, nur auf Transaktionsebene (`pg_advisory_xact_lock`), oder die Rückgabeprüfung in
@@ -1014,8 +1014,12 @@ geprüften Stand, Patches nach dem letzten Hook, zwei Patches auf dasselbe Feld 
 (`PageCheck`, nur lesend, ein Snapshot, ohne Sperre der Site-Zeile; Basisrevision im Audit,
 Migration 0006) und Pipeline als Typestate in Casemate (Platz je Seite und Anteil je Site,
 erst nach dem Recht genommen; keine Verbindung und keine Sperre während der Hooks).
-**Offen, Teil 3:** WIT `@0.2.0` ohne `content.get`, deklarierte Eingaben im Manifest (mit
-`link`), Signaturformat v2, Test-Extensions; Test „Verschieben während der Hooks“.
+**Teil 3 erledigt:** WIT `@0.2.0` ohne `content.get`; deklarierte Eingaben im signierten
+Manifest (Felder der Seite, neu und gespeichert, mit `link`), Signaturformat v2; gespeicherte
+Felder nur mit `ReadDraft` aus dem Snapshot von Schritt 1, sonst `InputUnavailable`;
+Test-Extensions neu gebaut (`old-world`, `content-import` werden abgelehnt); Tests
+„Verschieben während der Hooks“ und Idempotenz der Firewall (Property-Test). Details im
+Nachtrag zu ADR 0014.
 
 ### ☑ P0-22 Gatehouse härten
 

@@ -4,7 +4,7 @@ use core::future::Future;
 
 use bastioncms_domain::{PageId, PageTree, PrincipalId, ResourceRef, SiteId};
 use bastioncms_portcullis::{PageRecord, Validated};
-use bastioncms_warden::{Authorized, CreatePage, Denied, EditContent, Permission, PolicyEngine};
+use bastioncms_warden::{Authorized, CreatePage, Denied, EditContent, Permission};
 
 use crate::{AuditSource, PgTransaction, Revision, StoreError, Transaction};
 
@@ -31,7 +31,6 @@ mod sealed {
 /// impl<'b> PageTransaction<'b> for Fake {
 ///     # fn authorize<P: bastioncms_warden::Permission>(&self, _: bastioncms_domain::PrincipalId, _: bastioncms_domain::ResourceRef) -> Result<bastioncms_warden::Authorized<'b, P>, bastioncms_warden::Denied> { todo!() }
 ///     # fn site_tree(&self, _: bastioncms_domain::SiteId) -> Option<&bastioncms_domain::PageTree> { todo!() }
-///     # fn policy(&self) -> &bastioncms_warden::PolicyEngine { todo!() }
 ///     # async fn save(&mut self, _: &bastioncms_warden::Authorized<'b, bastioncms_warden::EditContent>, _: bastioncms_portcullis::Validated<bastioncms_portcullis::PageRecord>, _: Option<bastioncms_keep::Revision>, _: &[bastioncms_keep::AuditSource]) -> Result<bastioncms_keep::Revision, bastioncms_keep::StoreError> { todo!() }
 ///     # async fn create(&mut self, _: &bastioncms_warden::Authorized<'b, bastioncms_warden::CreatePage>, _: bastioncms_domain::PageId, _: &[bastioncms_keep::AuditSource]) -> Result<bastioncms_keep::Revision, bastioncms_keep::StoreError> { todo!() }
 /// }
@@ -60,9 +59,6 @@ pub trait PageTransaction<'b>: sealed::Sealed + Send {
     /// The authoritative tree of `site` as seen by this transaction; `None` for a site the
     /// transaction does not cover.
     fn site_tree(&self, site: SiteId) -> Option<&PageTree>;
-
-    /// The authoritative policy.
-    fn policy(&self) -> &PolicyEngine;
 
     /// Saves the record of the token's page; `expected` is the revision the editor started
     /// from (`None` for a page never saved), `sources` go into the audit entry.
@@ -96,10 +92,6 @@ impl<'b> PageTransaction<'b> for Transaction<'b, '_> {
 
     fn site_tree(&self, site: SiteId) -> Option<&PageTree> {
         self.tree(site)
-    }
-
-    fn policy(&self) -> &PolicyEngine {
-        Transaction::policy(self)
     }
 
     // Written when awaited, as in PostgreSQL (security review P0-18, L1).
@@ -137,10 +129,6 @@ impl<'b> PageTransaction<'b> for PgTransaction<'b, '_> {
     fn site_tree(&self, site: SiteId) -> Option<&PageTree> {
         let tree = self.tree();
         (tree.site() == site).then_some(tree)
-    }
-
-    fn policy(&self) -> &PolicyEngine {
-        PgTransaction::policy(self)
     }
 
     fn save(

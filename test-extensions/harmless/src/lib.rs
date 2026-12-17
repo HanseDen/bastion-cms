@@ -1,4 +1,5 @@
-//! Harmless test extension: decides on the page draft without side effects.
+//! Harmless test extension: decides on the page fields as entered (it declares `new.title`,
+//! `new.slug`, `new.teaser`), without side effects. An undeclared field counts as empty.
 //!
 //! Special titles let the host tests exercise limits and isolation:
 //! - `""`      -> err("title must not be empty")
@@ -58,7 +59,10 @@ struct Extension;
 use bastioncms::extension::outcome::add_patch;
 
 impl Guest for Extension {
-    fn before_save(title: String, slug: String, teaser: Option<String>) -> Result<(), String> {
+    fn before_save(new: PageFields, _stored: Option<PageFields>) -> Result<(), String> {
+        let (title, slug, teaser, _link) = new;
+        let title = title.unwrap_or_default();
+        let slug = slug.unwrap_or_default();
         let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
         if teaser.as_deref() == Some("patch-title") {
             add_patch("title", "Gepatcht");

@@ -1,12 +1,12 @@
-//! Structural check of a component against the WIT world `hook-extension` v0
+//! Structural check of a component against the WIT world `hook-extension` v0.2
 //! (`wit/hook-extension.wit`).
 //!
 //! # Security
 //!
-//! The host offers exactly two interfaces, `outcome` with the function `add-patch` and
-//! `content` with the function `get`; a component may import either or both. Any other import
-//! (WASI, sockets, clocks, other functions, other versions) refuses the component when it is
-//! loaded. Exports must match the world exactly.
+//! The host offers exactly one interface, `outcome` with the function `add-patch`; a component
+//! may import it or nothing. Any other import (WASI, sockets, clocks, other functions, the
+//! `content` interface of v0.1, other versions) refuses the component when it is loaded.
+//! Exports must match the world exactly (ADR 0014).
 
 use wasmtime::Engine;
 use wasmtime::component::types::{self, ComponentItem};
@@ -15,13 +15,9 @@ use wasmtime::component::{Component, Type};
 /// The hook function the host calls.
 pub(crate) const BEFORE_SAVE: &str = "before-save";
 /// The interface the host offers.
-pub(crate) const OUTCOME_INTERFACE: &str = "bastioncms:extension/outcome@0.1.0";
+pub(crate) const OUTCOME_INTERFACE: &str = "bastioncms:extension/outcome@0.2.0";
 /// The only function of [`OUTCOME_INTERFACE`].
 pub(crate) const ADD_PATCH: &str = "add-patch";
-/// The read interface the host offers.
-pub(crate) const CONTENT_INTERFACE: &str = "bastioncms:extension/content@0.1.0";
-/// The only function of [`CONTENT_INTERFACE`].
-pub(crate) const GET: &str = "get";
 
 /// Why a component does not fit the world.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +33,6 @@ pub(crate) fn check(engine: &Engine, component: &Component) -> Result<(), WorldM
     for (name, import) in ty.imports(engine) {
         let expected: Option<(&str, TypeCheck)> = match name {
             OUTCOME_INTERFACE => Some((ADD_PATCH, add_patch_fits)),
-            CONTENT_INTERFACE => Some((GET, get_fits)),
             _ => None,
         };
         let offered = expected.is_some_and(|(function_name, fits)| {
@@ -72,28 +67,6 @@ pub(crate) fn check(engine: &Engine, component: &Component) -> Result<(), WorldM
 /// Structural check of one host function.
 type TypeCheck = fn(&types::ComponentFunc) -> bool;
 
-/// `func(page: u64) -> option<tuple<string, string, string, option<string>>>`, synchronous.
-fn get_fits(func: &types::ComponentFunc) -> bool {
-    let params: Vec<(&str, Type)> = func.params().collect();
-    let mut results = func.results();
-    let result_fits = match (results.next(), results.next()) {
-        (Some(Type::Option(option)), None) => match option.ty() {
-            Type::Tuple(tuple) => {
-                let fields: Vec<Type> = tuple.types().collect();
-                matches!(
-                    fields.as_slice(),
-                    [kind, title, slug, teaser]
-                        if is_string(kind) && is_string(title) && is_string(slug)
-                            && is_option_string(teaser)
-                )
-            }
-            _ => false,
-        },
-        _ => false,
-    };
-    !func.async_() && matches!(params.as_slice(), [("page", Type::U64)]) && result_fits
-}
-
 /// `func(field: string, value: string)`, synchronous, no result.
 fn add_patch_fits(func: &types::ComponentFunc) -> bool {
     let params: Vec<(&str, Type)> = func.params().collect();
@@ -105,14 +78,14 @@ fn add_patch_fits(func: &types::ComponentFunc) -> bool {
         )
 }
 
-/// `func(title: string, slug: string, teaser: option<string>) -> result<_, string>`,
-/// synchronous.
+/// `func(new: page-fields, stored: option<page-fields>) -> result<_, string>`, synchronous,
+/// with `page-fields = tuple<option<string>, option<string>, option<string>, option<string>>`.
 fn before_save_fits(func: &types::ComponentFunc) -> bool {
     let params: Vec<(&str, Type)> = func.params().collect();
     let params_fit = matches!(
         params.as_slice(),
-        [("title", title), ("slug", slug), ("teaser", teaser)]
-            if is_string(title) && is_string(slug) && is_option_string(teaser)
+        [("new", new), ("stored", Type::Option(stored))]
+            if is_page_fields(new) && is_page_fields(&stored.ty())
     );
     let mut results = func.results();
     let results_fit = match (results.next(), results.next()) {
@@ -120,6 +93,16 @@ fn before_save_fits(func: &types::ComponentFunc) -> bool {
         _ => false,
     };
     !func.async_() && params_fit && results_fit
+}
+
+fn is_page_fields(ty: &Type) -> bool {
+    match ty {
+        Type::Tuple(tuple) => {
+            let fields: Vec<Type> = tuple.types().collect();
+            fields.len() == 4 && fields.iter().all(is_option_string)
+        }
+        _ => false,
+    }
 }
 
 fn is_string(ty: &Type) -> bool {

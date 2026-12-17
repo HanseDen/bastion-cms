@@ -47,7 +47,7 @@ use bastioncms_domain::{PageId, PrincipalId, SiteId};
 use bastioncms_keep::{InMemoryContentStore, PgContentStore, Revision, StoreError};
 use bastioncms_portcullis::{PageInput, PageRejection, PageSchema};
 
-use crate::host::{CallError, ContentReader, ExtensionHost, ExtensionText};
+use crate::host::{CallError, ExtensionHost, ExtensionText};
 use crate::manifest::ExtensionId;
 
 pub(crate) mod steps;
@@ -79,11 +79,10 @@ impl core::fmt::Display for ChainError {
 
 impl core::error::Error for ChainError {}
 
-/// The hooks that run before a page is saved, and what they may read.
+/// The hooks that run before a page is saved.
 pub struct HookChain {
     host: Arc<ExtensionHost>,
     hooks: Arc<[ExtensionId]>,
-    reader: Arc<dyn ContentReader>,
 }
 
 impl core::fmt::Debug for HookChain {
@@ -95,23 +94,18 @@ impl core::fmt::Debug for HookChain {
 }
 
 impl HookChain {
-    /// Runs `hooks` in this order on `host`; `reader` serves `content.get`.
+    /// Runs `hooks` in this order on `host`.
     ///
     /// # Security
     ///
-    /// What the extensions may read for the user is decided with the store's own policy and
-    /// page tree, taken from the check transaction (review P0-10, M1); the chain carries no
-    /// policy.
+    /// What the extensions see is what they declared, read in the check transaction with the
+    /// store's own policy (ADR 0014); the chain carries no policy and no data source.
     ///
     /// # Errors
     ///
     /// [`ChainError::TooManyHooks`] for more than [`MAX_HOOKS`] hooks,
     /// [`ChainError::DuplicateHook`] if an extension is listed twice.
-    pub fn new(
-        host: Arc<ExtensionHost>,
-        hooks: Vec<ExtensionId>,
-        reader: Arc<dyn ContentReader>,
-    ) -> Result<Self, ChainError> {
+    pub fn new(host: Arc<ExtensionHost>, hooks: Vec<ExtensionId>) -> Result<Self, ChainError> {
         if hooks.len() > MAX_HOOKS {
             return Err(ChainError::TooManyHooks);
         }
@@ -122,7 +116,6 @@ impl HookChain {
         Ok(Self {
             host,
             hooks: hooks.into(),
-            reader,
         })
     }
 }
@@ -166,6 +159,9 @@ pub enum SaveError {
     Busy,
     /// The hooks of another save of this page are running; nothing ran (ADR 0014).
     PageBusy,
+    /// A hook declares the stored state, but the user may not read the page's drafts; no
+    /// hook ran with less than it declared (ADR 0014, I12).
+    InputUnavailable,
     /// Two hooks proposed a change of the same field; neither applies (review P0-21, M1).
     ConflictingPatches,
 }

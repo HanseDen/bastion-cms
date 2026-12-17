@@ -233,3 +233,39 @@ Tests (beide Stores, wo möglich):
   Reihenfolge ausführen. Dass `Decided` nicht `Clone` ist, prüft der Compiler.
 - **Basisrevision im Audit:** Spalte `base_revision` (Migration 0006), nur bei `save_page`
   und nur kleiner als die neue Revision (Prüfregel in der Datenbank).
+
+## Nachtrag (2026-12-17, Umsetzung Teil 3)
+
+- **WIT `@0.2.0`:** `before-save(new: page-fields, stored: option<page-fields>)`, dabei ist
+  `page-fields` ein Tupel aus vier `option<string>` (Titel, Slug, Teaser, Link; Link als URL
+  oder `page:<id>`). Tupel statt Record, damit der Host keine abgeleiteten Komponententypen
+  braucht; die Form prüft `world.rs` beim Laden. Ein nicht deklariertes Feld ist `none`, ebenso
+  ein leerer Teaser oder Link; `stored` ist `none`, wenn die Kette kein gespeichertes Feld
+  deklariert hat oder die Seite nie gespeichert wurde. Die Welt importiert nur noch `outcome`.
+- **Manifest:** Feld `inputs` aus der geschlossenen Liste `new.title`, `new.slug`,
+  `new.teaser`, `new.link`, `stored.title`, `stored.slug`, `stored.teaser`, `stored.link`.
+  Signaturformat 2: Domäne `bastioncms-extension-component-v2`, danach wie Format 1 und immer
+  die Zeile `inputs=<Namen in der Reihenfolge von InputField::ALL, durch Komma getrennt>`
+  (nicht alphabetisch). Ein unbekannter Name ist im
+  Manifest-Typ nicht darstellbar (Enum); `InputField::parse` lehnt ihn ab und ist der Weg,
+  sobald Manifeste aus Dateien gelesen werden (Phase 1).
+- **Laden:** Deklarierte Eingaben ohne `content.read:page` → `LoadError::InputsNotPermitted`;
+  der Aufruf prüft es erneut (`CallError::NotPermitted`). Komponenten der Welt `@0.1.0` und
+  Komponenten mit Import `content` werden als `UnknownImport` abgelehnt.
+- **Schritt 1** liest den gespeicherten Stand nur, wenn ein Hook der Kette `stored.*`
+  deklariert, im selben Snapshot und mit einem `ReadDraft`-Token für den Benutzer. Ohne das
+  Recht `SaveError::InputUnavailable`, es läuft kein Hook und es wird nichts geschrieben. Hat
+  ein Hook gespeicherte Felder deklariert, die nicht gelesen wurden, scheitert sein Aufruf
+  (`CallError::InputUnavailable`, fail closed).
+- **`max_input_bytes`** begrenzt die Summe der übergebenen Felder, neu und gespeichert
+  zusammen; nicht deklarierte Felder zählen nicht.
+- **Entfallen:** `content.get`, `MAX_READS`, `ContentReader`, `ContentItem`, `HookContext`
+  und `policy()` an `PageCheck` und `PageTransaction`. Baum und Policy werden je
+  Speichervorgang nicht mehr kopiert.
+- **Test-Extensions:** alle auf `@0.2.0`; `reader` meldet genau, was er bekommt. Neu sind
+  `old-world` (Welt `@0.1.0` mit `content.get`) und `content-import` (`@0.2.0` plus
+  `content`); beide werden abgelehnt.
+- **Property-Test** in Portcullis: Die Firewall ist auf den Feldern eines `PageRecord`
+  idempotent (Link in der Form, in der Keep ihn speichert).
+- **Messung** (Release, ein Kern, 1000 Seiten): Speichern ohne Hook p50 0,03 ms, mit einem Hook
+  (`harmless`, drei deklarierte Felder) p50 0,10 ms, p99 0,23 ms; Ziel unter 1 ms je Hook.

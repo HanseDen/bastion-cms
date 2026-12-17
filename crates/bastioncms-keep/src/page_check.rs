@@ -3,7 +3,7 @@
 use core::future::Future;
 
 use bastioncms_domain::{PageTree, PrincipalId, ResourceRef, SiteId};
-use bastioncms_warden::{Authorized, Denied, EditContent, Permission, PolicyEngine, ReadDraft};
+use bastioncms_warden::{Authorized, Denied, EditContent, Permission, ReadDraft};
 
 use crate::{Check, PgCheck, Revision, StoreError, StoredPage};
 
@@ -29,7 +29,6 @@ mod sealed {
 /// impl<'b> PageCheck<'b> for Fake {
 ///     # fn authorize<P: bastioncms_warden::Permission>(&self, _: bastioncms_domain::PrincipalId, _: bastioncms_domain::ResourceRef) -> Result<bastioncms_warden::Authorized<'b, P>, bastioncms_warden::Denied> { todo!() }
 ///     # fn site_tree(&self, _: bastioncms_domain::SiteId) -> Option<&bastioncms_domain::PageTree> { todo!() }
-///     # fn policy(&self) -> &bastioncms_warden::PolicyEngine { todo!() }
 ///     # async fn revision(&mut self, _: &bastioncms_warden::Authorized<'b, bastioncms_warden::EditContent>) -> Result<Option<bastioncms_keep::Revision>, bastioncms_keep::StoreError> { todo!() }
 ///     # async fn stored_page(&mut self, _: &bastioncms_warden::Authorized<'b, bastioncms_warden::ReadDraft>) -> Result<Option<bastioncms_keep::StoredPage>, bastioncms_keep::StoreError> { todo!() }
 /// }
@@ -53,9 +52,6 @@ pub trait PageCheck<'b>: sealed::Sealed + Send {
 
     /// The tree of `site` as seen by this check; `None` for a site it does not cover.
     fn site_tree(&self, site: SiteId) -> Option<&PageTree>;
-
-    /// The authoritative policy.
-    fn policy(&self) -> &PolicyEngine;
 
     /// The revision of the stored state of the token's page; `None` if it was never saved.
     fn revision(
@@ -84,10 +80,6 @@ impl<'b> PageCheck<'b> for Check<'b, '_> {
 
     fn site_tree(&self, site: SiteId) -> Option<&PageTree> {
         self.tree(site)
-    }
-
-    fn policy(&self) -> &PolicyEngine {
-        Check::policy(self)
     }
 
     async fn revision(
@@ -119,10 +111,6 @@ impl<'b> PageCheck<'b> for PgCheck<'b, '_> {
     fn site_tree(&self, site: SiteId) -> Option<&PageTree> {
         let tree = self.tree();
         (tree.site() == site).then_some(tree)
-    }
-
-    fn policy(&self) -> &PolicyEngine {
-        PgCheck::policy(self)
     }
 
     fn revision(

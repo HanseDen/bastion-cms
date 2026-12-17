@@ -13,8 +13,6 @@ pub const MAX_PATCHES: usize = 64;
 pub const MAX_FIELD_NAME_BYTES: usize = 64;
 /// Longest accepted patch value in bytes.
 pub const MAX_PATCH_VALUE_BYTES: usize = 64 * 1024;
-/// Most `content.get` calls per hook call.
-pub const MAX_READS: usize = 16;
 
 /// Limits for loading and running extensions.
 ///
@@ -127,7 +125,7 @@ impl HostLimits {
         self.max_table_elements
     }
 
-    /// Size of the data handed to one call, in bytes.
+    /// Size of all inputs handed to one call together (new and stored fields), in bytes.
     #[must_use]
     pub const fn max_input_bytes(&self) -> usize {
         self.max_input_bytes

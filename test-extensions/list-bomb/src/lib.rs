@@ -23,7 +23,7 @@ wit_bindgen::generate!({
 struct Extension;
 
 impl Guest for Extension {
-    fn before_save(_title: String, _slug: String, _teaser: Option<String>) -> Result<(), String> {
+    fn before_save(_new: PageFields, _stored: Option<PageFields>) -> Result<(), String> {
         // one string in guest memory, proposed a million times
         let value = "x".repeat(1024);
         for _ in 0..1_000_000 {

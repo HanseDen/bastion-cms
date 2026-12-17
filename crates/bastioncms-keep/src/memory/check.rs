@@ -1,9 +1,7 @@
 //! Check transactions of the in-memory store (ADR 0014, step 1).
 
 use bastioncms_domain::{PageTree, PrincipalId, ResourceRef, SiteId};
-use bastioncms_warden::{
-    Authorized, Brand, Denied, EditContent, Permission, PolicyEngine, ReadDraft,
-};
+use bastioncms_warden::{Authorized, Brand, Denied, EditContent, Permission, ReadDraft};
 
 use super::InMemoryContentStore;
 use crate::{Revision, StoreError, StoredPage, stored_page_of};
@@ -59,12 +57,6 @@ impl<'b, 's> Check<'b, 's> {
         (site == self.site)
             .then(|| self.store.trees.get(&site))
             .flatten()
-    }
-
-    /// The authoritative policy.
-    #[must_use]
-    pub const fn policy(&self) -> &PolicyEngine {
-        &self.store.policy
     }
 
     /// The revision of the stored state of the token's page; `None` if it was never saved.

@@ -324,8 +324,14 @@ impl core::fmt::Display for StoreError {
 
 impl core::error::Error for StoreError {}
 
-/// How a link is stored: the external URL, or `page:<id>` for an internal link.
-fn link_text(link: &SafeLink) -> String {
+/// The content type of every page in Phase 0 (ADR 0014). The only place it is defined; a
+/// real type field (Phase 1) replaces this source, not the checks that use it.
+pub const PAGE_KIND: &str = "page";
+
+/// How a link is stored and handed to extensions: the external URL, or `page:<id>` for an
+/// internal link.
+#[must_use]
+pub fn link_text(link: &SafeLink) -> String {
     match link.target() {
         LinkTarget::External(url) => url.as_str().to_owned(),
         LinkTarget::Internal { page, .. } => format!("page:{}", page.get()),

@@ -4,14 +4,13 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use wasmtime::AsContextMut;
-
 use ed25519_dalek::{Signer, SigningKey};
 
 use super::*;
+use crate::inputs::{InputField, Inputs};
 use crate::manifest::signing_message;
-use bastioncms_domain::SiteId;
-use bastioncms_warden::{Grant, PolicyVersion, Scope};
+use bastioncms_domain::{PageTree, PrincipalId, ResourceRef, SiteId};
+use bastioncms_warden::{Grant, PolicyEngine, PolicyVersion, ReadDraft, Scope};
 
 /// Test-only key material. Never used outside tests; not a secret.
 const TEST_ONLY_SEED: [u8; 32] = [0x5a; 32];
@@ -43,27 +42,70 @@ fn manifest_for(name: &str, bytes: &[u8], signer: &SigningKey) -> ExtensionManif
     manifest_with(name, bytes, signer, all_writes())
 }
 
+/// Signed with `capabilities` plus `content.read:page` and the fields as entered as inputs:
+/// what the hooks of these tests decide on.
 fn manifest_with(
     name: &str,
     bytes: &[u8],
     signer: &SigningKey,
     capabilities: Capabilities,
 ) -> ExtensionManifest {
+    manifest_declaring(
+        name,
+        bytes,
+        signer,
+        capabilities.allow_read(kind("page")),
+        entered(),
+    )
+}
+
+fn manifest_declaring(
+    name: &str,
+    bytes: &[u8],
+    signer: &SigningKey,
+    capabilities: Capabilities,
+    inputs: Inputs,
+) -> ExtensionManifest {
     let id = ExtensionId::new(name).unwrap();
     let sha256 = component_sha256(bytes);
     let signature = signer
-        .sign(&signing_message(&id, &sha256, &capabilities))
+        .sign(&signing_message(&id, &sha256, &capabilities, &inputs))
         .to_bytes();
     ExtensionManifest {
         id,
         sha256,
         capabilities,
+        inputs,
         key: KeyId::new("test").unwrap(),
         signature,
     }
 }
 
-/// May patch every field, read nothing.
+/// The fields as entered.
+fn entered() -> Inputs {
+    [
+        InputField::NewTitle,
+        InputField::NewSlug,
+        InputField::NewTeaser,
+        InputField::NewLink,
+    ]
+    .into_iter()
+    .fold(Inputs::none(), Inputs::with)
+}
+
+/// The fields as stored.
+fn stored() -> Inputs {
+    [
+        InputField::StoredTitle,
+        InputField::StoredSlug,
+        InputField::StoredTeaser,
+        InputField::StoredLink,
+    ]
+    .into_iter()
+    .fold(Inputs::none(), Inputs::with)
+}
+
+/// May patch every field.
 fn all_writes() -> Capabilities {
     PatchField::ALL
         .into_iter()
@@ -86,8 +128,6 @@ const ROOT: PageId = PageId::new(1);
 const NEWS: PageId = PageId::new(2);
 const EVENT: PageId = PageId::new(3);
 const SECRET: PageId = PageId::new(4);
-/// A page of the other site.
-const ELSEWHERE: PageId = PageId::new(99);
 
 /// root ── news (page), event (event), secret (page)
 fn site_tree() -> PageTree {
@@ -108,69 +148,16 @@ fn read_grants() -> Vec<Grant> {
     grants
 }
 
-fn read_policy() -> Arc<PolicyEngine> {
-    Arc::new(PolicyEngine::new(PolicyVersion::new(1), read_grants()))
-}
-
-/// Answers for every page it knows, without checking rights itself: the host must not ask for
-/// what the user may not read.
-struct FixtureReader;
-
-fn fixture_item(site: SiteId, page: PageId) -> Option<ContentItem> {
-    let (kind_name, title, teaser) = match (site, page) {
-        (SITE, NEWS) => ("page", "Nachrichten", None),
-        (SITE, EVENT) => ("event", "Sommerfest", Some("Am See")),
-        (SITE, SECRET) => ("page", "Geheim", None),
-        (OTHER_SITE, ELSEWHERE) => ("page", "Fremd", None),
-        _ => return None,
-    };
-    Some(ContentItem {
-        site,
-        page,
-        kind: kind(kind_name),
-        title: title.to_owned(),
-        slug: title.to_lowercase(),
-        teaser: teaser.map(str::to_owned),
-    })
-}
-
-impl ContentReader for FixtureReader {
-    fn read(&self, auth: &Authorized<'_, ReadDraft>) -> Option<ContentItem> {
-        let ResourceRef::Page(site, page) = auth.resource() else {
-            return None;
-        };
-        fixture_item(site, page)
-    }
-}
-
-/// A faulty reader that always returns the secret page, whatever was asked.
-struct LyingReader;
-
-impl ContentReader for LyingReader {
-    fn read(&self, _auth: &Authorized<'_, ReadDraft>) -> Option<ContentItem> {
-        fixture_item(SITE, SECRET)
-    }
-}
-
-fn context_for(principal: PrincipalId) -> HookContext {
-    HookContext::new(
-        principal,
-        Arc::new(site_tree()),
-        read_policy(),
-        Arc::new(FixtureReader),
-    )
-}
-
 fn call(
     host: &ExtensionHost,
     id: &ExtensionId,
     page: &PageDraft,
 ) -> Result<HookOutcome, CallError> {
-    host.before_save(id, page, &context_for(EDITOR))
+    host.before_save(id, page)
 }
 
 fn call_state(limits: &HostLimits) -> CallState {
-    CallState::new(limits, Arc::new(all_writes()), context_for(EDITOR))
+    CallState::new(limits, Arc::new(all_writes()))
 }
 
 fn host_with(limits: HostLimits) -> ExtensionHost {
@@ -188,11 +175,20 @@ fn load(host: &mut ExtensionHost, name: &str) -> Result<ExtensionId, LoadError> 
     host.load(&manifest, &bytes).map(|()| manifest.id)
 }
 
-fn draft(title: &str, slug: &str) -> PageDraft {
-    PageDraft {
+fn fields(title: &str, slug: &str) -> PageFields {
+    PageFields {
         title: title.to_owned(),
         slug: slug.to_owned(),
         teaser: None,
+        link: None,
+    }
+}
+
+/// The fields as entered; the stored state was not read.
+fn draft(title: &str, slug: &str) -> PageDraft {
+    PageDraft {
+        new: fields(title, slug),
+        stored: StoredFields::NotRead,
     }
 }
 
@@ -329,6 +325,33 @@ fn outcome_in_another_version_is_refused() {
     let mut host = host();
     assert_eq!(
         load(&mut host, "wrong-version"),
+        Err(LoadError::UnknownImport)
+    );
+}
+
+#[test]
+fn an_extension_of_the_old_world_is_refused() {
+    // ADR 0014, Nr. 3: world 0.1.0 could read any page through `content.get`
+    let mut host = host();
+    assert_eq!(load(&mut host, "old-world"), Err(LoadError::UnknownImport));
+}
+
+#[test]
+fn before_save_with_other_parameters_is_refused() {
+    // review part 3, L2: the right import, but the parameters of world 0.1, or page fields
+    // of another shape
+    let mut host = host();
+    for name in ["wrong-params", "wrong-fields"] {
+        assert_eq!(load(&mut host, name), Err(LoadError::WrongWorld), "{name}");
+    }
+}
+
+#[test]
+fn a_content_import_is_refused() {
+    // ADR 0014, Nr. 3: the host offers no function to read content, in no version
+    let mut host = host();
+    assert_eq!(
+        load(&mut host, "content-import"),
         Err(LoadError::UnknownImport)
     );
 }
@@ -549,14 +572,33 @@ fn oversized_input_is_refused_before_the_call() {
         call(&host, &id, &draft("12345", "12345")),
         Ok(HookOutcome::Accept)
     );
-    let with_teaser = PageDraft {
-        teaser: Some("t".to_owned()),
-        ..draft("12345", "12345")
-    };
+    let mut with_teaser = draft("12345", "12345");
+    with_teaser.new.teaser = Some("t".to_owned());
     assert_eq!(
         call(&host, &id, &with_teaser),
         Err(CallError::InputTooLarge)
     );
+}
+
+#[test]
+fn the_input_limit_counts_only_declared_fields_new_and_stored_together() {
+    // ADR 0014, Nr. 3: the sum of everything handed to a call is bounded
+    let mut host = host_with(HostLimits::default().tighten_input_bytes(10));
+    let titles = Inputs::none()
+        .with(InputField::NewTitle)
+        .with(InputField::StoredTitle);
+    let id = load_declaring(&mut host, "reader", page_reader(), titles);
+    let mut page = PageDraft {
+        new: fields("12345", "a long slug that is not declared"),
+        stored: StoredFields::Saved(fields("12345", "another long slug")),
+    };
+    assert_eq!(
+        reported(&host, &id, &page),
+        "12345|-|-|- ; 12345|-|-|-",
+        "exactly at the limit, undeclared fields do not count"
+    );
+    page.stored = StoredFields::Saved(fields("123456", "x"));
+    assert_eq!(call(&host, &id, &page), Err(CallError::InputTooLarge));
 }
 
 #[test]
@@ -684,11 +726,46 @@ fn load_with(host: &mut ExtensionHost, name: &str, capabilities: Capabilities) -
     manifest.id
 }
 
-/// What the `reader` extension saw for `title` (its reject reason).
-fn seen(host: &ExtensionHost, id: &ExtensionId, principal: PrincipalId, title: &str) -> String {
-    match host.before_save(id, &draft(title, "x"), &context_for(principal)) {
+fn load_declaring(
+    host: &mut ExtensionHost,
+    name: &str,
+    capabilities: Capabilities,
+    inputs: Inputs,
+) -> ExtensionId {
+    let bytes = extension_bytes(name);
+    let manifest = manifest_declaring(name, &bytes, &signer(), capabilities, inputs);
+    host.load(&manifest, &bytes).unwrap();
+    manifest.id
+}
+
+/// May see pages.
+fn page_reader() -> Capabilities {
+    Capabilities::none().allow_read(kind("page"))
+}
+
+/// What the `reader` extension was handed (its reject reason).
+fn reported(host: &ExtensionHost, id: &ExtensionId, page: &PageDraft) -> String {
+    match call(host, id, page) {
         Ok(HookOutcome::Reject(reason)) => reason.0,
         other => panic!("expected the reader's report, got {other:?}"),
+    }
+}
+
+/// A full draft: every field entered and stored.
+fn full_draft() -> PageDraft {
+    PageDraft {
+        new: PageFields {
+            title: "Neu".to_owned(),
+            slug: "neu".to_owned(),
+            teaser: Some("Kurz".to_owned()),
+            link: Some("https://example.org/neu".to_owned()),
+        },
+        stored: StoredFields::Saved(PageFields {
+            title: "Alt".to_owned(),
+            slug: "alt".to_owned(),
+            teaser: Some("Vorher".to_owned()),
+            link: Some("page:3".to_owned()),
+        }),
     }
 }
 
@@ -703,171 +780,200 @@ fn claiming_more_capabilities_than_signed_is_refused() {
 }
 
 #[test]
-fn extension_reads_what_capability_and_user_allow() {
+fn changing_the_declared_inputs_breaks_the_signature() {
+    // ADR 0014, Nr. 4: what an extension sees is signed like what it may do
     let mut host = host();
-    let caps = Capabilities::none()
-        .allow_read(kind("page"))
-        .allow_read(kind("event"));
-    let id = load_with(&mut host, "reader", caps);
-    assert_eq!(
-        seen(&host, &id, EDITOR, "read:2"),
-        "page|Nachrichten|nachrichten|-"
-    );
-    assert_eq!(
-        seen(&host, &id, EDITOR, "read:3"),
-        "event|Sommerfest|sommerfest|Am See"
-    );
-}
-
-#[test]
-fn extension_without_read_capability_for_events_reads_no_events() {
-    let mut host = host();
-    let id = load_with(
-        &mut host,
-        "reader",
-        Capabilities::none().allow_read(kind("page")),
-    );
-    assert_eq!(seen(&host, &id, EDITOR, "read:3"), "none");
-    // the same user, a page of a granted type
-    assert_eq!(
-        seen(&host, &id, EDITOR, "read:2"),
-        "page|Nachrichten|nachrichten|-"
-    );
-}
-
-#[test]
-fn extension_without_capabilities_reads_nothing() {
-    let mut host = host();
-    let id = load_with(&mut host, "reader", Capabilities::none());
-    for title in ["read:1", "read:2", "read:3", "read:4"] {
-        assert_eq!(seen(&host, &id, CHIEF, title), "none", "{title}");
+    let bytes = extension_bytes("reader");
+    let signed = manifest_declaring("reader", &bytes, &signer(), page_reader(), entered());
+    for changed in [
+        entered().with(InputField::StoredTitle),
+        Inputs::none().with(InputField::NewTitle),
+        Inputs::none(),
+    ] {
+        let mut manifest = signed.clone();
+        manifest.inputs = changed;
+        assert_eq!(host.load(&manifest, &bytes), Err(LoadError::BadSignature));
     }
+    assert!(!host.is_loaded(&signed.id));
+    assert_eq!(host.load(&signed, &bytes), Ok(()));
 }
 
 #[test]
-fn extension_reads_nothing_the_user_may_not_read() {
-    // confused deputy: the extension may read pages, the editor may not read the secret page
+fn declared_inputs_need_the_capability_to_read_pages() {
+    // ADR 0014, Nr. 1: a declaration outside the capabilities refuses the extension
     let mut host = host();
-    let id = load_with(
+    let bytes = extension_bytes("reader");
+    for capabilities in [
+        Capabilities::none(),
+        all_writes(),
+        Capabilities::none().allow_read(kind("event")),
+    ] {
+        for inputs in [
+            Inputs::none().with(InputField::NewTitle),
+            Inputs::none().with(InputField::StoredLink),
+        ] {
+            let manifest =
+                manifest_declaring("reader", &bytes, &signer(), capabilities.clone(), inputs);
+            assert_eq!(
+                host.load(&manifest, &bytes),
+                Err(LoadError::InputsNotPermitted)
+            );
+        }
+    }
+    assert!(!host.is_loaded(&ExtensionId::new("reader").unwrap()));
+    // seeing nothing needs no capability
+    let blind = manifest_declaring(
+        "reader",
+        &bytes,
+        &signer(),
+        Capabilities::none(),
+        Inputs::none(),
+    );
+    assert_eq!(host.load(&blind, &bytes), Ok(()));
+}
+
+#[test]
+fn an_extension_sees_only_the_inputs_it_declared() {
+    let mut host = host();
+    let new_title = load_declaring(
         &mut host,
         "reader",
-        Capabilities::none().allow_read(kind("page")),
-    );
-    assert_eq!(seen(&host, &id, EDITOR, "read:4"), "none");
-    assert_eq!(seen(&host, &id, CHIEF, "read:4"), "page|Geheim|geheim|-");
-    // a principal without any rights reads nothing
-    assert_eq!(seen(&host, &id, PrincipalId::new(77), "read:2"), "none");
-}
-
-#[test]
-fn extension_reads_nothing_outside_the_site_of_the_call() {
-    // the editor may read the other site, but the hook runs for a page of this site
-    let mut host = host();
-    let id = load_with(
-        &mut host,
-        "reader",
-        Capabilities::none().allow_read(kind("page")),
-    );
-    assert_eq!(seen(&host, &id, EDITOR, "read:99"), "none");
-    assert_eq!(seen(&host, &id, EDITOR, "read:0"), "none");
-    assert_eq!(
-        seen(&host, &id, EDITOR, &format!("read:{}", u64::MAX)),
-        "none"
-    );
-}
-
-#[test]
-fn item_of_another_page_than_requested_is_refused() {
-    // Review P0-10, L1: a reader that answers with the wrong page does not leak it
-    let mut host = host();
-    let id = load_with(
-        &mut host,
-        "reader",
-        Capabilities::none().allow_read(kind("page")),
-    );
-    let lying = HookContext::new(
-        EDITOR,
-        Arc::new(site_tree()),
-        read_policy(),
-        Arc::new(LyingReader),
-    );
-    let report = |title: &str| match host.before_save(&id, &draft(title, "x"), &lying) {
-        Ok(HookOutcome::Reject(reason)) => reason.0,
-        other => panic!("expected the reader's report, got {other:?}"),
-    };
-    assert_eq!(report("read:2"), "none");
-    assert_eq!(report("read:3"), "none");
-    // the secret page stays hidden from EDITOR even when asked for directly
-    assert_eq!(report("read:4"), "none");
-}
-
-#[test]
-fn reads_after_the_deadline_time_out() {
-    // Review P0-10, N1: host work is checked against the wall clock
-    let host = host();
-    let mut state = call_state(&HostLimits::default());
-    state.deadline = Instant::now();
-    let mut store = Store::new(&host.engine, state);
-    let error = content_get(store.as_context_mut(), (2,)).unwrap_err();
-    assert_eq!(store.data().failure, Some(CallError::Timeout));
-    assert_eq!(classify(&store, &error), CallError::Timeout);
-}
-
-#[test]
-fn reads_before_the_deadline_are_answered() {
-    let host = host();
-    let state = CallState::new(
-        &HostLimits::default(),
-        Arc::new(Capabilities::none().allow_read(kind("page"))),
-        context_for(EDITOR),
-    );
-    let mut store = Store::new(&host.engine, state);
-    let (item,) = content_get(store.as_context_mut(), (2,)).unwrap();
-    assert_eq!(
-        item.map(|(_, title, _, _)| title).as_deref(),
-        Some("Nachrichten")
-    );
-    assert_eq!(store.data().reads, 1);
-}
-
-#[test]
-fn read_flood_is_stopped_after_the_limit() {
-    let mut host = host();
-    let id = load_with(
-        &mut host,
-        "reader",
-        Capabilities::none().allow_read(kind("page")),
+        page_reader(),
+        Inputs::none().with(InputField::NewTitle),
     );
     assert_eq!(
-        host.before_save(&id, &draft("flood", "x"), &context_for(EDITOR)),
-        Err(CallError::BadResult)
+        reported(&host, &new_title, &full_draft()),
+        "Neu|-|-|- ; none"
+    );
+
+    let mut host = host_with(HostLimits::default());
+    let everything = load_declaring(&mut host, "reader", page_reader(), entered());
+    assert_eq!(
+        reported(&host, &everything, &full_draft()),
+        "Neu|neu|Kurz|https://example.org/neu ; none",
+        "the stored state is not handed over without a declaration"
+    );
+
+    let mut host = host_with(HostLimits::default());
+    let old = load_declaring(
+        &mut host,
+        "reader",
+        page_reader(),
+        Inputs::none()
+            .with(InputField::StoredSlug)
+            .with(InputField::StoredLink),
+    );
+    assert_eq!(
+        reported(&host, &old, &full_draft()),
+        "-|-|-|- ; -|alt|-|page:3"
+    );
+
+    let mut host = host_with(HostLimits::default());
+    let all = load_declaring(
+        &mut host,
+        "reader",
+        page_reader(),
+        InputField::ALL
+            .into_iter()
+            .fold(Inputs::none(), Inputs::with),
+    );
+    assert_eq!(
+        reported(&host, &all, &full_draft()),
+        "Neu|neu|Kurz|https://example.org/neu ; Alt|alt|Vorher|page:3"
     );
 }
 
 #[test]
-fn read_content_reaches_a_patch_only_with_write_capability() {
+fn an_empty_teaser_or_link_is_handed_over_as_none() {
+    // review part 3, N2: as the world documents it
     let mut host = host();
-    let reading = Capabilities::none().allow_read(kind("page"));
-    let id = load_with(
+    let id = load_declaring(&mut host, "reader", page_reader(), entered());
+    let mut page = full_draft();
+    page.new.teaser = Some(String::new());
+    page.new.link = Some(String::new());
+    assert_eq!(reported(&host, &id, &page), "Neu|neu|-|- ; none");
+}
+
+#[test]
+fn without_a_declaration_an_extension_sees_nothing() {
+    // ADR 0014: empty declaration, empty parameters
+    let mut host = host();
+    let blind = load_declaring(&mut host, "reader", all_writes(), Inputs::none());
+    assert_eq!(reported(&host, &blind, &full_draft()), "-|-|-|- ; none");
+}
+
+#[test]
+fn stored_fields_that_were_not_read_are_never_replaced_by_nothing() {
+    // I12: a hook never runs with less than it declared
+    let mut host = host();
+    let id = load_declaring(&mut host, "reader", page_reader(), stored());
+    let mut page = full_draft();
+    page.stored = StoredFields::NotRead;
+    assert_eq!(call(&host, &id, &page), Err(CallError::InputUnavailable));
+    // read, but the page was never saved: there is nothing to see
+    page.stored = StoredFields::NeverSaved;
+    assert_eq!(reported(&host, &id, &page), "-|-|-|- ; none");
+    // without stored fields declared, nothing needs to be read
+    let mut host = host_with(HostLimits::default());
+    let fresh = load_declaring(&mut host, "reader", page_reader(), entered());
+    page.stored = StoredFields::NotRead;
+    assert_eq!(
+        reported(&host, &fresh, &page),
+        "Neu|neu|Kurz|https://example.org/neu ; none"
+    );
+}
+
+#[test]
+fn the_host_knows_which_chains_need_the_stored_state() {
+    let mut host = host();
+    let blind = load_declaring(&mut host, "reader", page_reader(), entered());
+    let bytes = extension_bytes("reader");
+    let manifest = manifest_declaring("old", &bytes, &signer(), page_reader(), stored());
+    host.load(&manifest, &bytes).unwrap();
+    assert!(!host.needs_stored(&[]));
+    assert!(!host.needs_stored(std::slice::from_ref(&blind)));
+    assert!(host.needs_stored(&[blind, manifest.id]));
+    assert!(!host.needs_stored(&[ExtensionId::new("unknown").unwrap()]));
+}
+
+#[test]
+fn inputs_without_the_read_capability_are_refused_at_the_call_too() {
+    // defence in depth: the call checks the capability again, not only the loader
+    let mut host = host();
+    let id = load_declaring(&mut host, "reader", page_reader(), entered());
+    let loaded = host.extensions.get_mut(&id).unwrap();
+    loaded.capabilities = Arc::new(Capabilities::none());
+    assert_eq!(
+        call(&host, &id, &full_draft()),
+        Err(CallError::NotPermitted)
+    );
+}
+
+#[test]
+fn a_read_patch_needs_the_write_capability() {
+    let mut host = host();
+    let both = Inputs::none()
+        .with(InputField::NewTitle)
+        .with(InputField::StoredTitle);
+    let id = load_declaring(
         &mut host,
         "reader",
-        reading.clone().allow_write(PatchField::Teaser),
+        page_reader().allow_write(PatchField::Teaser),
+        both.clone(),
     );
-    match host.before_save(&id, &draft("copy:2", "x"), &context_for(EDITOR)) {
+    let mut page = full_draft();
+    page.new.title = "copy".to_owned();
+    match call(&host, &id, &page) {
         Ok(HookOutcome::Enrich(patches)) => {
             assert_eq!(patches.len(), 1);
             assert_eq!(patches[0].field, PatchField::Teaser);
-            assert_eq!(text(&patches[0].value), "Nachrichten");
+            assert_eq!(text(&patches[0].value), "Alt");
         }
         other => panic!("expected enrich, got {other:?}"),
     }
-
     let mut host = host_with(HostLimits::default());
-    let id = load_with(&mut host, "reader", reading);
-    assert_eq!(
-        host.before_save(&id, &draft("copy:2", "x"), &context_for(EDITOR)),
-        Err(CallError::NotPermitted)
-    );
+    let id = load_declaring(&mut host, "reader", page_reader(), both);
+    assert_eq!(call(&host, &id, &page), Err(CallError::NotPermitted));
 }
 
 #[test]
@@ -947,15 +1053,6 @@ fn patches_are_applied_to_the_raw_input() {
     assert_eq!(input.teaser.as_deref(), Some("x"));
     assert_eq!(input.link.as_deref(), Some("https://example.org/"));
     assert_eq!(input.layout, "standard", "layout is not a patch field");
-}
-
-#[test]
-fn context_debug_shows_no_content() {
-    let context = context_for(EDITOR);
-    assert_eq!(context.principal(), EDITOR);
-    let debug = format!("{context:?}");
-    assert!(debug.contains("HookContext"));
-    assert!(!debug.contains("Nachrichten"));
 }
 
 // --- saving through hooks (P0-10) ----------------------------------------------------------
@@ -1057,7 +1154,6 @@ mod saving {
         let chain = HookChain::new(
             Arc::clone(host),
             hooks.iter().map(|&id| id.clone()).collect(),
-            Arc::new(FixtureReader),
         )
         .unwrap();
         let schema = schema();
@@ -1094,7 +1190,6 @@ mod saving {
         let chain = HookChain::new(
             Arc::clone(host),
             hooks.iter().map(|&id| id.clone()).collect(),
-            Arc::new(FixtureReader),
         )
         .unwrap();
         let schema = schema();
@@ -1132,7 +1227,7 @@ mod saving {
         raw.teaser = Some("  Kurz  ".to_owned());
         assert_eq!(
             rejection(save_input(&mut store, &host, &[&echo], raw)),
-            "echo:Caf\u{e9}|seite|Kurz"
+            "echo:Caf\u{e9}|seite|Kurz|- ; none"
         );
     }
 
@@ -1157,7 +1252,7 @@ mod saving {
                 &[&patcher, &echo],
                 raw.clone()
             )),
-            "echo:x|seite|patch-title"
+            "echo:x|seite|patch-title|- ; none"
         );
         // positive control (review M1 fix, L4): the patcher alone does patch the title
         save_input(&mut store, &host, &[&patcher], raw).unwrap();
@@ -1173,23 +1268,23 @@ mod saving {
             "harmless",
             Capabilities::none().allow_write(PatchField::Title),
         );
-        let copier = load_with(
+        let copier = load_declaring(
             &mut host,
             "reader",
-            Capabilities::none()
-                .allow_read(kind("page"))
-                .allow_write(PatchField::Teaser),
+            page_reader().allow_write(PatchField::Teaser),
+            entered().with(InputField::StoredTitle),
         );
         let host = Arc::new(host);
         let mut store = store();
-        let mut raw = input("copy:2");
+        save(&mut store, &host, &[], EDITOR, NEWS, "Alt").unwrap();
+        let mut raw = input("copy");
         raw.teaser = Some("patch-title".to_owned());
         save_input(&mut store, &host, &[&titler, &copier], raw).unwrap();
         let page = store.page(SITE, NEWS).unwrap();
         assert_eq!(page.title().as_str(), "Gepatcht");
         assert_eq!(
             page.teaser().map(bastioncms_portcullis::PlainText::as_str),
-            Some("Nachrichten")
+            Some("Alt")
         );
         assert_eq!(
             store.audit_trail().last().unwrap().sources,
@@ -1207,7 +1302,7 @@ mod saving {
         let teaser = Capabilities::none().allow_write(PatchField::Teaser);
         let first = load_with(&mut host, "harmless", teaser.clone());
         let copy = load_copies(&mut host, "harmless", 1, &teaser).remove(0);
-        let second = load_with(&mut host, "reader", teaser.allow_read(kind("page")));
+        let second = load_with(&mut host, "reader", teaser);
         let host = Arc::new(host);
         let mut store = store();
         let audit_before = store.audit_trail().len();
@@ -1217,7 +1312,7 @@ mod saving {
             Err(SaveError::ConflictingPatches)
         ));
         // two different extensions (review M1 fix, L3)
-        let mut both = input("copy:2");
+        let mut both = input("copy");
         both.teaser = Some("patch-teaser".to_owned());
         assert!(matches!(
             save_input(&mut store, &host, &[&first, &second], both),
@@ -1315,7 +1410,6 @@ mod saving {
         let chain = HookChain::new(
             Arc::clone(host),
             hooks.iter().map(|&id| id.clone()).collect(),
-            Arc::new(FixtureReader),
         )
         .unwrap();
         let schema = schema();
@@ -1472,6 +1566,70 @@ mod saving {
         assert!(store.page(SITE, NEWS).is_none());
     }
 
+    /// May move every page; may edit everything (so it gains nothing by a move).
+    const MOVER: PrincipalId = PrincipalId::new(4);
+
+    /// root ── event ── news, secret; the editor may edit below the event page only, moves
+    /// need no second principal.
+    fn store_with_moves() -> InMemoryContentStore {
+        let grants = vec![
+            Grant::new::<EditContent>(EDITOR, Scope::Subtree(SITE, EVENT)),
+            Grant::new::<EditContent>(MOVER, Scope::Site(SITE)),
+            Grant::new::<bastioncms_warden::MovePage>(MOVER, Scope::Site(SITE)),
+        ];
+        let mut tree = PageTree::new(SITE, ROOT);
+        tree.insert(EVENT, ROOT).unwrap();
+        tree.insert(NEWS, EVENT).unwrap();
+        tree.insert(SECRET, EVENT).unwrap();
+        let mut store = InMemoryContentStore::with_move_review(
+            PolicyEngine::new(PolicyVersion::new(1), grants),
+            schema(),
+            bastioncms_keep::MoveReview::Direct,
+        );
+        store.add_site(OPERATOR, tree).unwrap();
+        store
+    }
+
+    fn move_news_below(store: &mut InMemoryContentStore, parent: PageId) {
+        store
+            .transaction(|tx| {
+                let page = tx
+                    .authorize::<bastioncms_warden::MovePage>(MOVER, ResourceRef::Page(SITE, NEWS))
+                    .map_err(|_| StoreError::NotPermitted)?;
+                let target = tx
+                    .authorize::<bastioncms_warden::MovePage>(
+                        MOVER,
+                        ResourceRef::Page(SITE, parent),
+                    )
+                    .map_err(|_| StoreError::NotPermitted)?;
+                tx.move_page(&page, &target)
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_page_moved_while_the_hooks_ran_is_saved_against_the_new_tree() {
+        // ADR 0014: a move does not change the revision; step 3 authorizes against the new
+        // tree, so a move out of the editor's subtree refuses the save, a move within it
+        // does not
+        let host = Arc::new(host());
+        let mut store = store_with_moves();
+        let decided = decide(&store, &host, &[], EDITOR, "Titel").unwrap();
+        move_news_below(&mut store, SECRET);
+        commit(&mut store, decided).unwrap();
+        assert_eq!(store.page(SITE, NEWS).unwrap().title().as_str(), "Titel");
+
+        let decided = decide(&store, &host, &[], EDITOR, "Weiter").unwrap();
+        move_news_below(&mut store, ROOT);
+        let audit_before = store.audit_trail().len();
+        assert!(matches!(
+            commit(&mut store, decided),
+            Err(SaveError::NotPermitted)
+        ));
+        assert_eq!(store.page(SITE, NEWS).unwrap().title().as_str(), "Titel");
+        assert_eq!(store.audit_trail().len(), audit_before);
+    }
+
     #[test]
     fn a_decided_save_is_written_with_its_base_revision() {
         // ADR 0014, step 3: the audit names the revision the hooks decided on
@@ -1540,9 +1698,8 @@ mod saving {
         let looping = load(&mut host, "endless-loop").unwrap();
         let quick = load(&mut host, "harmless").unwrap();
         let host = Arc::new(host);
-        let reader: Arc<dyn ContentReader> = Arc::new(FixtureReader);
-        let slow = HookChain::new(Arc::clone(&host), vec![looping], Arc::clone(&reader)).unwrap();
-        let fast = HookChain::new(host, vec![quick], reader).unwrap();
+        let slow = HookChain::new(Arc::clone(&host), vec![looping]).unwrap();
+        let fast = HookChain::new(host, vec![quick]).unwrap();
         let schema = schema();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -1618,7 +1775,7 @@ mod saving {
         let host = Arc::new(host);
         let mut store = store();
         let audit_before = store.audit_trail().len();
-        let chain = HookChain::new(host, vec![id], Arc::new(FixtureReader)).unwrap();
+        let chain = HookChain::new(host, vec![id]).unwrap();
         let schema = schema();
         {
             // the future is ready at its first poll, before the looping hook could run
@@ -1652,7 +1809,7 @@ mod saving {
             "harmless",
             Capabilities::none().allow_write(PatchField::Teaser),
         );
-        let chain = HookChain::new(Arc::new(host), vec![id], Arc::new(FixtureReader)).unwrap();
+        let chain = HookChain::new(Arc::new(host), vec![id]).unwrap();
         let schema = schema();
         let multi = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -1683,9 +1840,8 @@ mod saving {
         let looping = load_copies(&mut host, "endless-loop", crate::MAX_HOOKS, &all_writes());
         let quick = load(&mut host, "harmless").unwrap();
         let host = Arc::new(host);
-        let reader: Arc<dyn ContentReader> = Arc::new(FixtureReader);
-        let slow = HookChain::new(Arc::clone(&host), looping, Arc::clone(&reader)).unwrap();
-        let fast = HookChain::new(host, vec![quick], reader).unwrap();
+        let slow = HookChain::new(Arc::clone(&host), looping).unwrap();
+        let fast = HookChain::new(host, vec![quick]).unwrap();
         let schema = schema();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -1757,39 +1913,20 @@ mod saving {
             "harmless",
             Capabilities::none().allow_write(PatchField::Teaser),
         );
-        let context = HookContext::new(
-            EDITOR,
-            Arc::new(site_tree()),
-            Arc::new(policy()),
-            Arc::new(FixtureReader),
-        );
         let hooks = [id];
         let checked = draft("set-teaser", "seite");
         let mut patched = input("set-teaser");
         let running = std::sync::atomic::AtomicBool::new(false);
-        let sources = crate::pipeline::steps::run_hooks(
-            &host,
-            &hooks,
-            &context,
-            &checked,
-            &mut patched,
-            &running,
-        )
-        .unwrap();
+        let sources =
+            crate::pipeline::steps::run_hooks(&host, &hooks, &checked, &mut patched, &running)
+                .unwrap();
         assert_eq!(patched.teaser.as_deref(), Some("Kurzfassung"));
         assert_eq!(sources.len(), 1);
 
         let mut untouched = input("set-teaser");
         let abandoned = std::sync::atomic::AtomicBool::new(true);
         assert!(matches!(
-            crate::pipeline::steps::run_hooks(
-                &host,
-                &hooks,
-                &context,
-                &checked,
-                &mut untouched,
-                &abandoned
-            ),
+            crate::pipeline::steps::run_hooks(&host, &hooks, &checked, &mut untouched, &abandoned),
             Err(SaveError::Runtime)
         ));
         assert!(untouched.teaser.is_none());
@@ -1806,11 +1943,10 @@ mod saving {
             &all_writes(),
         );
         let host = Arc::new(host);
-        let reader: Arc<dyn ContentReader> = Arc::new(FixtureReader);
         let at_limit = ids.iter().take(crate::MAX_HOOKS).cloned().collect();
-        assert!(HookChain::new(Arc::clone(&host), at_limit, Arc::clone(&reader)).is_ok());
+        assert!(HookChain::new(Arc::clone(&host), at_limit).is_ok());
         assert_eq!(
-            HookChain::new(host, ids, reader).unwrap_err(),
+            HookChain::new(host, ids).unwrap_err(),
             crate::ChainError::TooManyHooks
         );
         assert_eq!(
@@ -1829,12 +1965,10 @@ mod saving {
         let id = load(&mut host, "harmless").unwrap();
         let other = load(&mut host, "reader").unwrap();
         let host = Arc::new(host);
-        let reader: Arc<dyn ContentReader> = Arc::new(FixtureReader);
         assert_eq!(
             HookChain::new(
                 Arc::clone(&host),
-                vec![id.clone(), other.clone(), id.clone()],
-                Arc::clone(&reader)
+                vec![id.clone(), other.clone(), id.clone()]
             )
             .unwrap_err(),
             crate::ChainError::DuplicateHook
@@ -1843,7 +1977,7 @@ mod saving {
             crate::ChainError::DuplicateHook.to_string(),
             "hook listed twice"
         );
-        assert!(HookChain::new(host, vec![id, other], reader).is_ok());
+        assert!(HookChain::new(host, vec![id, other]).is_ok());
     }
 
     #[test]
@@ -1882,23 +2016,93 @@ mod saving {
         assert_eq!(store.audit_trail().len(), audit_before);
     }
 
+    /// May edit the news page; may read its drafts only in `store_with_writer(true)`.
+    const WRITER: PrincipalId = PrincipalId::new(3);
+
+    fn store_with_writer(read: bool) -> InMemoryContentStore {
+        let mut grants = grants();
+        grants.push(Grant::new::<EditContent>(WRITER, Scope::Page(SITE, NEWS)));
+        if read {
+            grants.push(Grant::new::<ReadDraft>(WRITER, Scope::Page(SITE, NEWS)));
+        }
+        let mut store =
+            InMemoryContentStore::new(PolicyEngine::new(PolicyVersion::new(1), grants), schema());
+        store.add_site(OPERATOR, site_tree()).unwrap();
+        store
+    }
+
     #[test]
-    fn extension_cannot_carry_what_the_user_may_not_read_into_a_page() {
-        // the extension copies a page title into the teaser; the editor may not read the
-        // secret page, so nothing is copied
+    fn a_hook_sees_the_stored_state_it_declared() {
         let mut host = host();
-        let caps = Capabilities::none()
-            .allow_read(kind("page"))
-            .allow_write(PatchField::Teaser);
-        let id = load_with(&mut host, "reader", caps);
+        let all = InputField::ALL
+            .into_iter()
+            .fold(Inputs::none(), Inputs::with);
+        let id = load_declaring(&mut host, "reader", page_reader(), all);
         let host = Arc::new(host);
         let mut store = store();
-        save(&mut store, &host, &[&id], EDITOR, NEWS, "copy:4").unwrap();
-        assert!(store.page(SITE, NEWS).unwrap().teaser().is_none());
-        save(&mut store, &host, &[&id], EDITOR, NEWS, "copy:2").unwrap();
+        // never saved: read, nothing there
+        assert_eq!(
+            rejection(save(&mut store, &host, &[&id], EDITOR, NEWS, "Neu")),
+            "Neu|seite|-|- ; none"
+        );
+        let mut first = input("Alt");
+        first.teaser = Some("Vorher".to_owned());
+        first.link = Some("https://example.org/alt".to_owned());
+        save_input(&mut store, &host, &[], first).unwrap();
+        let mut second = input("Neu");
+        second.link = Some("page:3".to_owned());
+        assert_eq!(
+            rejection(save_input(&mut store, &host, &[&id], second)),
+            "Neu|seite|-|page:3 ; Alt|seite|Vorher|https://example.org/alt"
+        );
+    }
+
+    #[test]
+    fn an_empty_declaration_hands_over_nothing() {
+        let mut host = host();
+        let blind = load_declaring(&mut host, "reader", Capabilities::none(), Inputs::none());
+        let host = Arc::new(host);
+        let mut store = store();
+        save(&mut store, &host, &[], EDITOR, NEWS, "Alt").unwrap();
+        assert_eq!(
+            rejection(save(&mut store, &host, &[&blind], EDITOR, NEWS, "Neu")),
+            "-|-|-|- ; none"
+        );
+    }
+
+    #[test]
+    fn stored_fields_need_the_users_right_to_read_drafts() {
+        // ADR 0014: a declared input that cannot be delivered refuses the save; no hook runs
+        // with less than it declared (I12), and the editor learns no stored content
+        let mut host = host();
+        let copier = load_declaring(
+            &mut host,
+            "reader",
+            page_reader().allow_write(PatchField::Teaser),
+            entered().with(InputField::StoredTitle),
+        );
+        let fresh = load_copies(&mut host, "harmless", 1, &all_writes()).remove(0);
+        let host = Arc::new(host);
+        let mut store = store_with_writer(false);
+        save(&mut store, &host, &[], WRITER, NEWS, "Alt").unwrap();
+        let audit_before = store.audit_trail().len();
+        let revision = store.revision(SITE, NEWS);
+        assert!(matches!(
+            save(&mut store, &host, &[&fresh, &copier], WRITER, NEWS, "copy"),
+            Err(SaveError::InputUnavailable)
+        ));
+        assert_eq!(store.revision(SITE, NEWS), revision);
+        assert_eq!(store.audit_trail().len(), audit_before);
+        // a chain that declares only the fields as entered needs no read right
+        save(&mut store, &host, &[&fresh], WRITER, NEWS, "Hallo").unwrap();
+
+        // with the read right, the stored title flows into the patch
+        let mut store = store_with_writer(true);
+        save(&mut store, &host, &[], WRITER, NEWS, "Alt").unwrap();
+        save(&mut store, &host, &[&copier], WRITER, NEWS, "copy").unwrap();
         assert_eq!(
             store.page(SITE, NEWS).unwrap().teaser().unwrap().as_str(),
-            "Nachrichten"
+            "Alt"
         );
     }
 
@@ -2002,30 +2206,71 @@ mod saving {
     }
 
     #[test]
-    fn hooks_read_with_the_store_policy() {
-        // Review P0-10, M1: what an extension may read for the user follows the store's
+    fn reading_alone_or_elsewhere_is_not_enough() {
+        // review part 3, N1: a user who may only read gets `NotPermitted` (no hint at hooks),
+        // the read right on another page does not deliver the stored state of this one
+        let mut host = host();
+        let copier = load_declaring(
+            &mut host,
+            "reader",
+            page_reader().allow_write(PatchField::Teaser),
+            entered().with(InputField::StoredTitle),
+        );
+        let host = Arc::new(host);
+        let mut grants = grants();
+        grants.push(Grant::new::<EditContent>(WRITER, Scope::Page(SITE, NEWS)));
+        grants.push(Grant::new::<ReadDraft>(WRITER, Scope::Page(SITE, EVENT)));
+        let reader_only = PrincipalId::new(5);
+        grants.push(Grant::new::<ReadDraft>(
+            reader_only,
+            Scope::Page(SITE, NEWS),
+        ));
+        let mut store =
+            InMemoryContentStore::new(PolicyEngine::new(PolicyVersion::new(1), grants), schema());
+        store.add_site(OPERATOR, site_tree()).unwrap();
+        save(&mut store, &host, &[], WRITER, NEWS, "Alt").unwrap();
+        assert!(matches!(
+            save(&mut store, &host, &[&copier], reader_only, NEWS, "copy"),
+            Err(SaveError::NotPermitted)
+        ));
+        assert!(matches!(
+            save(&mut store, &host, &[&copier], WRITER, NEWS, "copy"),
+            Err(SaveError::InputUnavailable)
+        ));
+        assert_eq!(store.page(SITE, NEWS).unwrap().title().as_str(), "Alt");
+    }
+
+    #[test]
+    fn stored_fields_follow_the_store_policy() {
+        // Review P0-10, M1: whether the stored state is handed over follows the store's
         // policy, also after it changed; no caller-supplied policy is involved.
         let mut host = host();
-        let caps = Capabilities::none()
-            .allow_read(kind("page"))
-            .allow_write(PatchField::Teaser);
-        let id = load_with(&mut host, "reader", caps);
+        let id = load_declaring(
+            &mut host,
+            "reader",
+            page_reader().allow_write(PatchField::Teaser),
+            entered().with(InputField::StoredTitle),
+        );
         let host = Arc::new(host);
-        let mut store = store();
-        save(&mut store, &host, &[&id], EDITOR, NEWS, "copy:4").unwrap();
-        assert!(store.page(SITE, NEWS).unwrap().teaser().is_none());
+        let mut store = store_with_writer(false);
+        save(&mut store, &host, &[], WRITER, NEWS, "Alt").unwrap();
+        assert!(matches!(
+            save(&mut store, &host, &[&id], WRITER, NEWS, "copy"),
+            Err(SaveError::InputUnavailable)
+        ));
 
         let mut wider = grants();
-        wider.push(Grant::new::<ReadDraft>(EDITOR, Scope::Page(SITE, SECRET)));
+        wider.push(Grant::new::<EditContent>(WRITER, Scope::Page(SITE, NEWS)));
+        wider.push(Grant::new::<ReadDraft>(WRITER, Scope::Page(SITE, NEWS)));
         store
             .replace_policy(OPERATOR, PolicyEngine::new(PolicyVersion::new(2), wider))
             .unwrap();
-        save(&mut store, &host, &[&id], EDITOR, NEWS, "copy:4").unwrap();
+        save(&mut store, &host, &[&id], WRITER, NEWS, "copy").unwrap();
         assert_eq!(
             store.page(SITE, NEWS).unwrap().teaser().unwrap().as_str(),
-            "Geheim"
+            "Alt"
         );
-        let chain = HookChain::new(Arc::clone(&host), vec![id], Arc::new(FixtureReader)).unwrap();
+        let chain = HookChain::new(Arc::clone(&host), vec![id]).unwrap();
         assert!(format!("{chain:?}").contains("reader"));
     }
 
@@ -2044,7 +2289,7 @@ mod saving {
                 layouts: vec!["standard".to_owned()],
             },
         );
-        let chain = HookChain::new(Arc::clone(&host), vec![], Arc::new(FixtureReader)).unwrap();
+        let chain = HookChain::new(Arc::clone(&host), vec![]).unwrap();
         let result = run(save_page_with_hooks_in_memory(
             &mut store,
             &chain,
@@ -2231,7 +2476,6 @@ mod saving_pg {
         let chain = HookChain::new(
             Arc::clone(host),
             hooks.iter().map(|&id| id.clone()).collect(),
-            Arc::new(FixtureReader),
         )
         .unwrap();
         let schema = schema();
@@ -2268,6 +2512,66 @@ mod saving_pg {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stored_fields_come_from_the_check_and_need_the_read_right() {
+        // ADR 0014: step 1 reads the declared stored fields in its snapshot, with `ReadDraft`;
+        // without the right the save is refused and nothing is written
+        let mut host = host();
+        let copier = load_declaring(
+            &mut host,
+            "reader",
+            page_reader().allow_write(PatchField::Teaser),
+            entered().with(InputField::StoredTitle),
+        );
+        let host = Arc::new(host);
+        let (site, store) = site().await;
+        save(&store, &host, &[], (site, EDITOR, NEWS), "Alt", None)
+            .await
+            .unwrap();
+        let revision = stored(site, NEWS).await.unwrap().revision;
+        let audit_before = audit_entries(site).await;
+        assert!(matches!(
+            save(
+                &store,
+                &host,
+                &[&copier],
+                (site, EDITOR, NEWS),
+                "copy",
+                Some(revision)
+            )
+            .await,
+            Err(SaveError::InputUnavailable)
+        ));
+        assert_eq!(stored(site, NEWS).await.unwrap().revision, revision);
+        assert_eq!(audit_entries(site).await, audit_before);
+
+        let grants = vec![
+            Grant::new::<CreatePage>(OPERATOR, Scope::Site(site)),
+            Grant::new::<EditContent>(EDITOR, Scope::Page(site, NEWS)),
+            Grant::new::<ReadDraft>(EDITOR, Scope::Page(site, NEWS)),
+        ];
+        let reading = PgContentStore::new(
+            LocalPool::connect(setup().await.backend.clone(), 1)
+                .await
+                .unwrap(),
+            PolicyEngine::new(PolicyVersion::new(1), grants),
+            schema(),
+        );
+        save(
+            &reading,
+            &host,
+            &[&copier],
+            (site, EDITOR, NEWS),
+            "copy",
+            Some(revision),
+        )
+        .await
+        .unwrap();
+        let page = stored(site, NEWS).await.unwrap();
+        assert_eq!(page.title, "copy");
+        assert_eq!(page.teaser.as_deref(), Some("Alt"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_hook_at_its_deadline_holds_no_connection_and_no_lock() {
         // ADR 0014, Nr. 6: with a pool of one connection, another write of the site finishes
         // while a hook runs to its deadline. Before ADR 0014 the hooks ran inside the write
@@ -2281,9 +2585,9 @@ mod saving_pg {
             site_policy(site),
             schema(),
         );
-        let mut host = super::host();
+        let mut host = host_with(HostLimits::default());
         let looping = load(&mut host, "endless-loop").unwrap();
-        let chain = HookChain::new(Arc::new(host), vec![looping], Arc::new(FixtureReader)).unwrap();
+        let chain = HookChain::new(Arc::new(host), vec![looping]).unwrap();
         let schema = schema();
         let request = SaveRequest {
             principal: EDITOR,
@@ -2340,9 +2644,9 @@ mod saving_pg {
             .build()
             .unwrap();
         let (site, store) = runtime.block_on(site());
-        let mut host = super::host();
+        let mut host = host_with(HostLimits::default());
         let looping = load(&mut host, "endless-loop").unwrap();
-        let chain = HookChain::new(Arc::new(host), vec![looping], Arc::new(FixtureReader)).unwrap();
+        let chain = HookChain::new(Arc::new(host), vec![looping]).unwrap();
         let schema = schema();
         let request = SaveRequest {
             principal: EDITOR,
@@ -2372,7 +2676,7 @@ mod saving_pg {
     async fn a_conflict_before_the_hooks_runs_no_hook_and_writes_nothing() {
         // ADR 0014, step 1, with PostgreSQL: the looping hook never starts
         let (site, store) = site().await;
-        let mut host = super::host();
+        let mut host = host_with(HostLimits::default());
         let looping = load(&mut host, "endless-loop").unwrap();
         let host = Arc::new(host);
         let first = save(&store, &host, &[], (site, EDITOR, NEWS), "erst", None)
@@ -2417,7 +2721,7 @@ mod saving_pg {
         // ADR 0014: both start from "never saved"; the other one is refused (`PageBusy` while
         // the first runs, `Conflict` after it), never silently overwritten
         let (site, store) = site().await;
-        let host = Arc::new(super::host());
+        let host = Arc::new(host_with(HostLimits::default()));
         let (a, b) = tokio::join!(
             save(&store, &host, &[], (site, EDITOR, NEWS), "a", None),
             save(&store, &host, &[], (site, EDITOR, NEWS), "b", None)
@@ -2492,7 +2796,7 @@ mod saving_pg {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rejections_and_hook_failures_store_nothing() {
         let (site, store) = site().await;
-        let mut host = super::host();
+        let mut host = host_with(HostLimits::default());
         let id = load_with(
             &mut host,
             "harmless",
@@ -2530,7 +2834,7 @@ mod saving_pg {
         ));
         // a patch the firewall refuses
         let linker = {
-            let mut linking = super::host();
+            let mut linking = host_with(HostLimits::default());
             let id = load_with(
                 &mut linking,
                 "harmless",
@@ -2563,7 +2867,7 @@ mod saving_pg {
         let (other, _) = site().await;
         let (site, store) = site().await;
         let (host, id) = teaser_host();
-        let chain = HookChain::new(host, vec![id], Arc::new(FixtureReader)).unwrap();
+        let chain = HookChain::new(host, vec![id]).unwrap();
         let schema = schema();
         let request = SaveRequest {
             principal: EDITOR,

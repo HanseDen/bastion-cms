@@ -16,7 +16,7 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 
 wit_bindgen::generate!({
     inline: "
-        package bastioncms:extension@0.1.0;
+        package bastioncms:extension@0.2.0;
 
         interface outcome {
             add-patch: func(field: string, value: string);
@@ -24,7 +24,8 @@ wit_bindgen::generate!({
 
         world hook-extension {
             import outcome;
-            export before-save: func(title: string, slug: string, teaser: option<string>)
+            type page-fields = tuple<option<string>, option<string>, option<string>, option<string>>;
+            export before-save: func(new: page-fields, stored: option<page-fields>)
                 -> result<string, string>;
         }
     ",
@@ -33,8 +34,8 @@ wit_bindgen::generate!({
 struct Extension;
 
 impl Guest for Extension {
-    fn before_save(title: String, _slug: String, _teaser: Option<String>) -> Result<String, String> {
-        Ok(title)
+    fn before_save(new: PageFields, _stored: Option<PageFields>) -> Result<String, String> {
+        Ok(new.0.unwrap_or_default())
     }
 }
 

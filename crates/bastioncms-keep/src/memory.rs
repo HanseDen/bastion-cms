@@ -344,11 +344,11 @@ impl<'b> Transaction<'b, '_> {
         self.store.trees.get(&site)
     }
 
-    /// The authoritative policy, as seen by this transaction. For decisions that must use
-    /// exactly the store's rules outside a token (for example what an extension may read for
-    /// a user, P0-10).
+    /// The authoritative policy, as seen by this transaction (tests only: decisions go
+    /// through tokens).
+    #[cfg(test)]
     #[must_use]
-    pub const fn policy(&self) -> &PolicyEngine {
+    pub(crate) const fn policy(&self) -> &PolicyEngine {
         &self.store.policy
     }
 

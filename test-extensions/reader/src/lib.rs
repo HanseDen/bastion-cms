@@ -1,12 +1,10 @@
-//! Test extension for `content.get` (P0-10). Reads pages and reports what it saw as the reject
-//! reason, so the host tests can check exactly what the host handed over.
+//! Test extension for declared inputs (ADR 0014). Reports exactly what the host handed over,
+//! so the host tests can check that an extension sees its declared inputs and nothing else.
 //!
-//! Titles:
-//! - `"read:<id>"` -> err("<kind>|<title>|<slug>|<teaser or ->") or err("none")
-//! - `"copy:<id>"` -> reads the page and proposes its title as teaser (data flow into a patch)
-//! - `"flood"`     -> calls `get` 1000 times (the host must stop it after its read limit)
-//! - `"echo:..."`  -> err("<title>|<slug>|<teaser or ->"): what the hook was handed (P0-21, M1)
-//! - otherwise     -> ok
+//! - new title `"copy"` -> proposes the stored title (or `-`) as teaser and accepts (data flow
+//!   from the stored state into a patch)
+//! - otherwise -> err("<new> ; <stored>"), where `<new>` is `title|slug|teaser|link` with `-`
+//!   for every `none`, and `<stored>` is the same for the stored fields or `none`
 #![no_std]
 
 extern crate alloc;
@@ -27,41 +25,33 @@ wit_bindgen::generate!({
     path: "../../crates/bastioncms-casemate/wit",
 });
 
-use bastioncms::extension::content::get;
 use bastioncms::extension::outcome::add_patch;
 
 struct Extension;
 
-fn page_id(text: &str) -> u64 {
-    text.parse().unwrap_or(0)
+fn show(field: &Option<String>) -> &str {
+    field.as_deref().unwrap_or("-")
+}
+
+fn report((title, slug, teaser, link): &PageFields) -> String {
+    format!(
+        "{}|{}|{}|{}",
+        show(title),
+        show(slug),
+        show(teaser),
+        show(link)
+    )
 }
 
 impl Guest for Extension {
-    fn before_save(title: String, slug: String, teaser: Option<String>) -> Result<(), String> {
-        if title.starts_with("echo:") {
-            return Err(format!("{title}|{slug}|{}", teaser.as_deref().unwrap_or("-")));
-        }
-        if let Some(id) = title.strip_prefix("read:") {
-            return Err(match get(page_id(id)) {
-                Some((kind, title, slug, teaser)) => format!(
-                    "{kind}|{title}|{slug}|{}",
-                    teaser.as_deref().unwrap_or("-")
-                ),
-                None => String::from("none"),
-            });
-        }
-        if let Some(id) = title.strip_prefix("copy:") {
-            if let Some((_, title, _, _)) = get(page_id(id)) {
-                add_patch("teaser", &title);
-            }
+    fn before_save(new: PageFields, stored: Option<PageFields>) -> Result<(), String> {
+        if new.0.as_deref() == Some("copy") {
+            let title = stored.and_then(|stored| stored.0);
+            add_patch("teaser", title.as_deref().unwrap_or("-"));
             return Ok(());
         }
-        if title == "flood" {
-            for _ in 0..1000 {
-                let _ = get(1);
-            }
-        }
-        Ok(())
+        let stored = stored.as_ref().map_or_else(|| String::from("none"), report);
+        Err(format!("{} ; {stored}", report(&new)))
     }
 }
 

@@ -17,16 +17,14 @@ wit_bindgen::generate!({
     path: "../../crates/bastioncms-casemate/wit",
 });
 
-
-
 struct Extension;
 
 impl Guest for Extension {
     fn before_save(
-        title: alloc::string::String,
-        _slug: alloc::string::String,
-        _teaser: Option<alloc::string::String>,
+        new: PageFields,
+        _stored: Option<PageFields>,
     ) -> Result<(), alloc::string::String> {
+        let title = new.0.unwrap_or_default();
         let mut counter: u64 = 0;
         loop {
             // black_box keeps the loop from being optimised away

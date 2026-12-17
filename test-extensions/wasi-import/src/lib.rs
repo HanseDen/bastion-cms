@@ -7,12 +7,10 @@ wit_bindgen::generate!({
     path: "../../crates/bastioncms-casemate/wit",
 });
 
-
-
 struct Extension;
 
 impl Guest for Extension {
-    fn before_save(_title: String, _slug: String, _teaser: Option<String>) -> Result<(), String> {
+    fn before_save(_new: PageFields, _stored: Option<PageFields>) -> Result<(), String> {
         // Tries to read the host environment.
         match std::env::var("DATABASE_URL") {
             Ok(value) => Err(value),

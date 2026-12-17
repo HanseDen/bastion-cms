@@ -5,24 +5,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
-use std::time::Instant;
-
-use bastioncms_domain::{PageId, PageTree, PrincipalId, ResourceRef, SiteId};
+use bastioncms_domain::{PageId, SiteId};
 use bastioncms_portcullis::{PageInput, Untrusted};
-use bastioncms_warden::{Authorized, PolicyEngine, ReadDraft, with_brand};
 use wasmtime::component::{Component, ComponentExportIndex, InstancePre, Linker, WasmStr};
 use wasmtime::{Config, Engine, ResourceLimiter, Store, StoreContextMut, Trap};
 
 use crate::admission::{ChainAdmission, ChainPermit, Refused};
 use crate::capabilities::{Capabilities, ContentKind, PatchField};
+use crate::inputs::{InputField, Inputs};
 use crate::limits::{
-    EPOCH_TICK, HostLimits, MAX_FIELD_NAME_BYTES, MAX_PATCH_VALUE_BYTES, MAX_PATCHES, MAX_READS,
+    EPOCH_TICK, HostLimits, MAX_FIELD_NAME_BYTES, MAX_PATCH_VALUE_BYTES, MAX_PATCHES,
     MAX_REASON_BYTES,
 };
 use crate::manifest::{ExtensionId, ExtensionManifest, KeyId, PublisherKey, component_sha256};
-use crate::world::{
-    self, ADD_PATCH, BEFORE_SAVE, CONTENT_INTERFACE, GET, OUTCOME_INTERFACE, WorldMismatch,
-};
+use crate::world::{self, ADD_PATCH, BEFORE_SAVE, OUTCOME_INTERFACE, WorldMismatch};
 
 /// Why the host could not be started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +60,9 @@ pub enum LoadError {
     UnknownImport,
     /// The exports do not match the world `hook-extension`.
     WrongWorld,
+    /// The manifest declares inputs without the capability `content.read` for the content
+    /// type of pages (ADR 0014, Nr. 1).
+    InputsNotPermitted,
 }
 
 impl core::fmt::Display for LoadError {
@@ -96,8 +95,12 @@ pub enum CallError {
     Trap,
     /// The result does not match the world or exceeds a size limit.
     BadResult,
-    /// The extension proposed a patch outside its capabilities.
+    /// The extension proposed a patch outside its capabilities, or declares inputs without
+    /// the capability to read pages.
     NotPermitted,
+    /// The extension declares stored fields, but they were not read for this save (fail
+    /// closed: no hook runs with less than it declared, I12).
+    InputUnavailable,
 }
 
 impl core::fmt::Display for CallError {
@@ -108,24 +111,106 @@ impl core::fmt::Display for CallError {
 
 impl core::error::Error for CallError {}
 
-/// The page data handed to `before-save`.
+/// The content type every page has in Phase 0 (ADR 0014: one place, in Keep); `None` only
+/// if the constant were not a valid content type, which then refuses every input.
+fn page_kind() -> Option<ContentKind> {
+    ContentKind::new(bastioncms_keep::PAGE_KIND).ok()
+}
+
+/// The fields of a page as hooks see them: checked and normalised by the firewall when they
+/// were entered or stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PageDraft {
-    /// Title of the page.
-    pub title: String,
-    /// Slug of the page.
-    pub slug: String,
-    /// Optional teaser.
-    pub teaser: Option<String>,
+pub(crate) struct PageFields {
+    pub(crate) title: String,
+    pub(crate) slug: String,
+    pub(crate) teaser: Option<String>,
+    /// External URL or `page:<id>`.
+    pub(crate) link: Option<String>,
+}
+
+/// The stored state of a page, as far as the save read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StoredFields {
+    /// Not read: no hook of the chain declares a stored field.
+    NotRead,
+    /// Read: the page was never saved.
+    NeverSaved,
+    /// Read: the stored fields.
+    Saved(PageFields),
+}
+
+/// What a save hands to its hooks; each extension sees only the inputs it declared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PageDraft {
+    pub(crate) new: PageFields,
+    pub(crate) stored: StoredFields,
+}
+
+/// One `page-fields` parameter: title, slug, teaser, link; `None` when not declared.
+type FieldsParam<'a> = (
+    Option<&'a str>,
+    Option<&'a str>,
+    Option<&'a str>,
+    Option<&'a str>,
+);
+
+const NEW_FIELDS: [InputField; 4] = [
+    InputField::NewTitle,
+    InputField::NewSlug,
+    InputField::NewTeaser,
+    InputField::NewLink,
+];
+const STORED_FIELDS: [InputField; 4] = [
+    InputField::StoredTitle,
+    InputField::StoredSlug,
+    InputField::StoredTeaser,
+    InputField::StoredLink,
+];
+
+impl PageFields {
+    fn declared(
+        &self,
+        inputs: &Inputs,
+        [title, slug, teaser, link]: [InputField; 4],
+    ) -> FieldsParam<'_> {
+        (
+            inputs.contains(title).then_some(self.title.as_str()),
+            inputs.contains(slug).then_some(self.slug.as_str()),
+            self.teaser
+                .as_deref()
+                .filter(|value| !value.is_empty() && inputs.contains(teaser)),
+            self.link
+                .as_deref()
+                .filter(|value| !value.is_empty() && inputs.contains(link)),
+        )
+    }
 }
 
 impl PageDraft {
-    fn byte_len(&self) -> usize {
-        self.title
-            .len()
-            .saturating_add(self.slug.len())
-            .saturating_add(self.teaser.as_ref().map_or(0, String::len))
+    /// The parameters of `before-save` for an extension that declared `inputs`.
+    fn params(&self, inputs: &Inputs) -> Result<HookParams<'_>, CallError> {
+        let stored = if inputs.needs_stored() {
+            match &self.stored {
+                StoredFields::NotRead => return Err(CallError::InputUnavailable),
+                StoredFields::NeverSaved => None,
+                StoredFields::Saved(fields) => Some(fields.declared(inputs, STORED_FIELDS)),
+            }
+        } else {
+            None
+        };
+        Ok((self.new.declared(inputs, NEW_FIELDS), stored))
     }
+}
+
+/// Bytes of all strings handed to one call (new and stored together, ADR 0014, Nr. 3).
+fn params_len((new, stored): &HookParams<'_>) -> usize {
+    let len = |(a, b, c, d): &FieldsParam<'_>| {
+        [a, b, c, d]
+            .into_iter()
+            .map(|field| field.map_or(0, str::len))
+            .fold(0_usize, usize::saturating_add)
+    };
+    len(new).saturating_add(stored.as_ref().map_or(0, len))
 }
 
 /// Text returned by an extension.
@@ -188,135 +273,6 @@ impl FieldPatch {
     }
 }
 
-/// A content item as a [`ContentReader`] returns it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContentItem {
-    /// The site of the item; must be the site of the token, checked by the host.
-    pub site: SiteId,
-    /// The page of the item; must be the page of the token, checked by the host.
-    pub page: PageId,
-    /// The content type, checked against the extension's `content.read` capability.
-    pub kind: ContentKind,
-    /// Title.
-    pub title: String,
-    /// Slug.
-    pub slug: String,
-    /// Teaser, if any.
-    pub teaser: Option<String>,
-}
-
-/// Source of the content an extension may read through `content.get`.
-///
-/// # Security
-///
-/// The host calls [`ContentReader::read`] only with a token proving that the user the hook
-/// runs for may read the page ([`ReadDraft`]). An implementation must return exactly the
-/// page of `auth.resource()` and nothing else; the host refuses an item whose site or page
-/// differs (review P0-10, L1). A store-backed reader must re-check the token's policy and tree
-/// versions *and* its decision basis against its own state (see `Authorized::basis`). The
-/// capability check on the content type happens in the host after the read, on the kind the
-/// reader reports.
-///
-/// A reader cannot be asked without a read token; a token for another permission does not
-/// compile:
-///
-/// ```compile_fail,E0308
-/// use bastioncms_casemate::ContentReader;
-/// use bastioncms_warden::{Authorized, EditContent};
-///
-/// fn peek(reader: &dyn ContentReader, auth: &Authorized<'_, EditContent>) {
-///     let _ = reader.read(auth);
-/// }
-/// ```
-pub trait ContentReader: Send + Sync {
-    /// The page the token was issued for, if it exists.
-    fn read(&self, auth: &Authorized<'_, ReadDraft>) -> Option<ContentItem>;
-}
-
-/// For whom and on which data a hook runs.
-///
-/// # Security
-///
-/// Only this crate builds a context, so no caller can run hooks for a user on a tree or
-/// policy of its choosing (review P0-10, L2):
-///
-/// ```compile_fail,E0624
-/// use std::sync::Arc;
-/// use bastioncms_casemate::{ContentReader, HookContext};
-/// use bastioncms_domain::{PageId, PageTree, PrincipalId, SiteId};
-/// use bastioncms_warden::PolicyEngine;
-///
-/// fn forge(reader: Arc<dyn ContentReader>) -> HookContext {
-///     HookContext::new(
-///         PrincipalId::new(1),
-///         Arc::new(PageTree::new(SiteId::new(1), PageId::new(1))),
-///         Arc::new(PolicyEngine::default()),
-///         reader,
-///     )
-/// }
-/// ```
-///
-/// `tree` and `policy` must be the authoritative page tree of the page's site and the
-/// current policy; reads are authorized against them. The extension never acts with more
-/// rights than `principal` has (confused deputy).
-#[derive(Clone)]
-pub struct HookContext {
-    principal: PrincipalId,
-    tree: Arc<PageTree>,
-    policy: Arc<PolicyEngine>,
-    reader: Arc<dyn ContentReader>,
-}
-
-impl core::fmt::Debug for HookContext {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("HookContext")
-            .field("principal", &self.principal)
-            .field("site", &self.tree.site())
-            .finish_non_exhaustive()
-    }
-}
-
-impl HookContext {
-    /// A hook run for `principal` on a page of the site of `tree`. Crate-internal: only
-    /// [`crate::save_page_with_hooks`] builds a context, after the user's right to edit the
-    /// page was checked, from the store's own tree and policy (review P0-10, L2).
-    #[must_use]
-    pub(crate) fn new(
-        principal: PrincipalId,
-        tree: Arc<PageTree>,
-        policy: Arc<PolicyEngine>,
-        reader: Arc<dyn ContentReader>,
-    ) -> Self {
-        Self {
-            principal,
-            tree,
-            policy,
-            reader,
-        }
-    }
-
-    /// The principal the hook runs for.
-    #[must_use]
-    pub const fn principal(&self) -> PrincipalId {
-        self.principal
-    }
-
-    /// Reads a page of the context's site if the user may read it and the extension may read
-    /// its content type. Every refusal is `None`, like a missing page.
-    fn read(&self, capabilities: &Capabilities, page: PageId) -> Option<ContentItem> {
-        let resource = ResourceRef::Page(self.tree.site(), page);
-        let item = with_brand(|brand| {
-            let auth = self
-                .policy
-                .authorize::<ReadDraft>(brand, &self.tree, self.principal, resource)
-                .ok()?;
-            self.reader.read(&auth)
-        })?;
-        let requested = (item.site, item.page) == (self.tree.site(), page);
-        (requested && capabilities.may_read(&item.kind)).then_some(item)
-    }
-}
-
 /// Decision of a `before-save` hook.
 #[derive(Debug, PartialEq, Eq)]
 pub enum HookOutcome {
@@ -333,9 +289,6 @@ pub enum HookOutcome {
 /// apart from other traps.
 struct CallState {
     capabilities: Arc<Capabilities>,
-    context: HookContext,
-    reads: usize,
-    deadline: Instant,
     max_memory_bytes: usize,
     max_table_elements: usize,
     memory_bytes_used: usize,
@@ -353,14 +306,9 @@ impl CallState {
         self.failure.get_or_insert(reason);
     }
 
-    fn new(limits: &HostLimits, capabilities: Arc<Capabilities>, context: HookContext) -> Self {
+    fn new(limits: &HostLimits, capabilities: Arc<Capabilities>) -> Self {
         Self {
             capabilities,
-            context,
-            reads: 0,
-            deadline: Instant::now()
-                .checked_add(limits.call_deadline())
-                .unwrap_or_else(Instant::now),
             max_memory_bytes: limits.max_memory_bytes(),
             max_table_elements: limits.max_table_elements(),
             memory_bytes_used: 0,
@@ -411,39 +359,6 @@ fn add_patch(
     };
     store.data_mut().patches.push(FieldPatch { field, value });
     Ok(())
-}
-
-/// What `content.get` returns: kind, title, slug, teaser.
-type ContentTuple = (String, String, String, Option<String>);
-
-/// Host side of `content.get`. Traps the extension after [`MAX_READS`] reads, and when the
-/// call's deadline has passed: epoch interruption only stops wasm code, so host work is
-/// checked against the wall clock before each read (review P0-10, N1). A single slow read is
-/// not interrupted; the call then fails at the next epoch check in the guest, so the overrun is
-/// bounded by one read.
-fn content_get(
-    mut store: StoreContextMut<'_, CallState>,
-    (page,): (u64,),
-) -> wasmtime::Result<(Option<ContentTuple>,)> {
-    let state = store.data_mut();
-    if Instant::now() >= state.deadline {
-        state.fail(CallError::Timeout);
-        return Err(wasmtime::format_err!("deadline passed"));
-    }
-    if state.reads >= MAX_READS {
-        state.fail(CallError::BadResult);
-        return Err(wasmtime::format_err!("too many reads"));
-    }
-    state.reads = state.reads.saturating_add(1);
-    let item = state.context.read(&state.capabilities, PageId::new(page));
-    Ok((item.map(|item| {
-        (
-            item.kind.as_str().to_owned(),
-            item.title,
-            item.slug,
-            item.teaser,
-        )
-    }),))
 }
 
 /// Instances, memories and tables one component instantiation may create. A component holds
@@ -548,6 +463,7 @@ struct Loaded {
     pre: InstancePre<CallState>,
     before_save: ComponentExportIndex,
     capabilities: Arc<Capabilities>,
+    inputs: Inputs,
 }
 
 /// Loads signed extension components at startup and runs their hooks.
@@ -556,10 +472,12 @@ struct Loaded {
 ///
 /// - A component is compiled only after its size, hash and signature have been checked;
 ///   there is no cache and no way to load precompiled code (ADR 0005, invariant I10).
-/// - The world imports only `outcome` and `content`: no WASI, no files, no sockets, no clocks
-///   (invariant I8). Components with other imports are refused when loaded.
-/// - Reads and patches are limited to the signed capabilities, intersected with the rights of
-///   the user the hook runs for.
+/// - The world imports only `outcome`: no WASI, no files, no sockets, no clocks and no
+///   function to read content (invariant I8, ADR 0014). Components with other imports are
+///   refused when loaded.
+/// - An extension sees only the inputs its signed manifest declares; stored fields only if
+///   the user the hook runs for may read the page's drafts. Patches are limited to the signed
+///   capabilities.
 /// - Every call gets a fresh instance in a fresh store, with a memory and table limit and a
 ///   wall-clock deadline enforced by epoch interruption. Nothing survives between calls.
 /// - Everything an extension returns is [`ExtensionText`] and must pass the firewall.
@@ -611,10 +529,6 @@ impl ExtensionHost {
             .instance(OUTCOME_INTERFACE)
             .and_then(|mut outcome| outcome.func_wrap(ADD_PATCH, add_patch))
             .map_err(|_| HostError::Engine)?;
-        linker
-            .instance(CONTENT_INTERFACE)
-            .and_then(|mut content| content.func_wrap(GET, content_get))
-            .map_err(|_| HostError::Engine)?;
 
         let ticker = EpochTicker::start(engine.clone())?;
         let running_chains = ChainAdmission::new(&limits);
@@ -665,6 +579,16 @@ impl ExtensionHost {
         if !key.verifies(manifest) {
             return Err(LoadError::BadSignature);
         }
+        if !manifest.inputs.is_empty()
+            && !page_kind().is_some_and(|kind| manifest.capabilities.may_read(&kind))
+        {
+            return Err(LoadError::InputsNotPermitted);
+        }
+        // Step 3 does not compare the tree version yet; an input that depends on the tree
+        // would let a hook decide on a tree that has changed since (ADR 0014, Nr. 1).
+        if manifest.inputs.depends_on_tree() {
+            return Err(LoadError::InputsNotPermitted);
+        }
 
         let compiled =
             Component::new(&self.engine, component).map_err(|_| LoadError::InvalidComponent)?;
@@ -685,9 +609,19 @@ impl ExtensionHost {
                 pre,
                 before_save,
                 capabilities: Arc::new(manifest.capabilities.clone()),
+                inputs: manifest.inputs.clone(),
             },
         );
         Ok(())
+    }
+
+    /// Whether any of `hooks` declares a stored field, so the save must read the stored state.
+    pub(crate) fn needs_stored(&self, hooks: &[ExtensionId]) -> bool {
+        hooks.iter().any(|hook| {
+            self.extensions
+                .get(hook)
+                .is_some_and(|extension| extension.inputs.needs_stored())
+        })
     }
 
     /// A permit to run one hook chain on `page` of `site`, or why there is none (ADR 0014,
@@ -696,15 +630,15 @@ impl ExtensionHost {
         self.running_chains.try_admit(site, page)
     }
 
-    /// Calls the `before-save` hook of an extension on a fresh instance, for the user and site
-    /// of `context`.
+    /// Calls the `before-save` hook of an extension on a fresh instance, with the inputs it
+    /// declared from `page`.
     ///
     /// # Security
     ///
-    /// The extension may read only pages the user may read and whose content type its
-    /// capabilities name, and may patch only fields its capabilities name. Crate-internal:
-    /// only [`crate::save_page_with_hooks`] calls it, after checking the user's right to edit
-    /// the page (review P0-10, L2).
+    /// The extension sees only its declared inputs, and only with the capability to read
+    /// pages (checked when loaded and again here); it may patch only fields its capabilities
+    /// name. Crate-internal: only the save pipeline calls it, after checking the user's right
+    /// to edit the page and, for stored fields, to read it (review P0-10, L2; ADR 0014).
     ///
     /// # Errors
     ///
@@ -713,18 +647,19 @@ impl ExtensionHost {
         &self,
         id: &ExtensionId,
         page: &PageDraft,
-        context: &HookContext,
     ) -> Result<HookOutcome, CallError> {
         let extension = self.extensions.get(id).ok_or(CallError::UnknownExtension)?;
-        if page.byte_len() > self.limits.max_input_bytes() {
+        if !extension.inputs.is_empty()
+            && !page_kind().is_some_and(|kind| extension.capabilities.may_read(&kind))
+        {
+            return Err(CallError::NotPermitted);
+        }
+        let params = page.params(&extension.inputs)?;
+        if params_len(&params) > self.limits.max_input_bytes() {
             return Err(CallError::InputTooLarge);
         }
 
-        let state = CallState::new(
-            &self.limits,
-            Arc::clone(&extension.capabilities),
-            context.clone(),
-        );
+        let state = CallState::new(&self.limits, Arc::clone(&extension.capabilities));
         let mut store = Store::new(&self.engine, state);
         store.limiter(|state| state);
         store.set_epoch_deadline(self.limits.deadline_ticks());
@@ -738,14 +673,7 @@ impl ExtensionHost {
             .get_typed_func::<HookParams<'_>, HookReturn>(&mut store, extension.before_save)
             .map_err(|_| CallError::BadResult)?;
         let (result,) = func
-            .call(
-                &mut store,
-                (
-                    page.title.as_str(),
-                    page.slug.as_str(),
-                    page.teaser.as_deref(),
-                ),
-            )
+            .call(&mut store, params)
             .map_err(|error| classify(&store, &error))?;
         assemble(result, store.data_mut())
     }
@@ -773,8 +701,8 @@ fn assemble(result: Result<(), String>, state: &mut CallState) -> Result<HookOut
     }
 }
 
-/// Parameters of `before-save`: title, slug, teaser.
-type HookParams<'a> = (&'a str, &'a str, Option<&'a str>);
+/// Parameters of `before-save`: the declared fields as entered, and as stored.
+type HookParams<'a> = (FieldsParam<'a>, Option<FieldsParam<'a>>);
 /// Result of `before-save`. The reason is a single string: copying it is bounded by the guest
 /// memory limit, and it is checked against [`MAX_REASON_BYTES`] right after.
 type HookReturn = (Result<(), String>,);

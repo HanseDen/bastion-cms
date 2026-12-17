@@ -3,7 +3,7 @@
 use bastioncms_domain::{PageTree, PrincipalId, ResourceRef, SiteId};
 use bastioncms_keep_read::begin_snapshot_for_site;
 use bastioncms_warden::{
-    Authorized, Brand, Denied, EditContent, Permission, PolicyEngine, ReadDraft, with_brand_async,
+    Authorized, Brand, Denied, EditContent, Permission, ReadDraft, with_brand_async,
 };
 use sqlx::{Postgres, Transaction};
 
@@ -149,12 +149,6 @@ impl<'b> PgCheck<'b, '_> {
     #[must_use]
     pub const fn tree(&self) -> &PageTree {
         &self.tree
-    }
-
-    /// The authoritative policy.
-    #[must_use]
-    pub const fn policy(&self) -> &PolicyEngine {
-        &self.store.policy
     }
 
     /// The revision of the stored state of the token's page; `None` if it was never saved.

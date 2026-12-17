@@ -1,11 +1,11 @@
-// WIT world v0 of BastionCMS extensions (P0-09, P0-10).
+// WIT world v0.2 of BastionCMS extensions (P0-09, P0-10, ADR 0014).
 //
 // Security:
-// - The only imports are `outcome` and `content`, implemented by the host. There is no WASI,
-//   no files, no sockets and no clocks; an extension only receives the data of the hook call
-//   and what `content.get` allows.
-// - Every proposed patch and every read is checked against the signed capabilities of the
-//   extension and the rights of the user the hook runs for (P0-10).
+// - The only import is `outcome`, implemented by the host. There is no WASI, no files, no
+//   sockets, no clocks and no function to read content: an extension receives exactly the
+//   inputs it declared in its signed manifest, as parameters of the hook call (ADR 0014).
+// - Every proposed patch is checked against the signed capabilities of the extension and the
+//   rights of the user the hook runs for (P0-10).
 // - Proposed changes go through `outcome.add-patch`, one call per patch. The host reads both
 //   strings during that call, checks their length before copying, and traps the extension after
 //   too many patches. A returned list would be copied into host memory as a whole before any
@@ -13,34 +13,36 @@
 // - The return value is a single optional string, so copying it is bounded by the guest's
 //   memory limit.
 // - Everything an extension hands over is untrusted and passes the content firewall (P0-10).
-package bastioncms:extension@0.1.0;
+// - The hook may be run and its result thrown away (a save in between is a conflict); it must
+//   decide without side effects (ADR 0014).
+package bastioncms:extension@0.2.0;
 
 interface outcome {
   /// Proposes a change of one field (`title`, `slug`, `teaser` or `link`). The extension
   /// needs `content.write` for the field; any other field fails the whole call. Only takes
-  /// effect if `before-save` returns `ok`, and only after the firewall checked it. The
+  /// effect if `before-save` returns `ok`, and only after the firewall checked it. Two
+  /// patches of the same field, from this or another extension, refuse the save. The
   /// patches of a call are all those proposed during that call, including any proposed while
   /// the instance is created (e.g. from a `start` function).
   add-patch: func(field: string, value: string);
 }
 
-interface content {
-  /// Reads a page of the current site: `(kind, title, slug, teaser)`.
-  ///
-  /// `none` if the page does not exist, the extension lacks `content.read:<kind>` for the
-  /// page's content type, or the user the hook runs for may not read the page. These cases
-  /// are deliberately indistinguishable. The number of reads per call is limited.
-  get: func(page: u64) -> option<tuple<string, string, string, option<string>>>;
-}
-
 world hook-extension {
   import outcome;
-  import content;
+
+  /// Fields of a page: title, slug, teaser, link (external URL or `page:<id>`). A field the
+  /// extension did not declare is `none`; so is an empty teaser or link.
+  type page-fields = tuple<option<string>, option<string>, option<string>, option<string>>;
 
   /// Called before a page is saved. Must decide without side effects.
   ///
+  /// `new`: the fields as entered, after the firewall checked and normalised them (declared
+  /// as `new.<field>`). `stored`: the fields as stored (declared as `stored.<field>`); `none`
+  /// if no stored field is declared or the page was never saved. Every hook of a chain sees
+  /// the same values, never the patches of other hooks.
+  ///
   /// `ok`: save, with the patches proposed via `outcome.add-patch` (none: unchanged).
   /// `err(reason)`: refuse the save, with a reason for the editor; patches are discarded.
-  export before-save: func(title: string, slug: string, teaser: option<string>)
+  export before-save: func(new: page-fields, stored: option<page-fields>)
     -> result<_, string>;
 }

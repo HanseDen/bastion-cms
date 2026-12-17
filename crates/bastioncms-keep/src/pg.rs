@@ -279,9 +279,10 @@ impl<'b> PgTransaction<'b, '_> {
         &self.tree
     }
 
-    /// The authoritative policy.
+    /// The authoritative policy (tests only: decisions go through tokens).
+    #[cfg(test)]
     #[must_use]
-    pub const fn policy(&self) -> &PolicyEngine {
+    pub(crate) const fn policy(&self) -> &PolicyEngine {
         &self.store.policy
     }
 
