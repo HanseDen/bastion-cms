@@ -870,16 +870,18 @@ Offen, mit Entscheidung durch den Menschen:
 - Deployment auf k3d, Test der NetworkPolicies im Cluster und Pod-Security-Label des
   Namespace stehen aus.
 
-### ☐ P0-17 Erste Performance-Messung
+### ◐ P0-17 Erste Performance-Messung
 
 **Ziel:** Lasttest gegen Gatehouse im lokalen Cluster, Vergleich mit den Zielen aus ADR 0002.
 Ergebnis entscheidet die Allocator-Frage (musl-Standard oder Alternative) als eigenes ADR.
 
-**Stand (2026-12-11):** `scripts/load-test.sh` misst glibc- und musl-Binary gegen die lokale
-Umgebung bei 1, 16, 64 und 256 parallelen Verbindungen (oha, Ergebnisse unter `target/load/`).
-Nicht ausgeführt: `curl` und `oha` sind in den Berechtigungen dieses Projekts nicht
-freigegeben, der Aufruf wurde abgelehnt; bitte selbst ausführen. Das Allocator-ADR folgt auf
-die Zahlen (Alternativen zu musl-`malloc` wären neue Abhängigkeiten, z. T. mit C-Code).
+**Ergebnis (2026-12-17):** Vier Läufe von `scripts/load-test.sh` gegen die lokale
+Compose-Umgebung (Lastgenerator auf demselben Rechner, ohne Cache, Demo-Seite). Ziel aus
+ADR 0002 (Cache-Miss p99 < 50 ms) bei allen Stufen erfüllt: p99 bei 256 parallelen
+Verbindungen 14,9 ms (glibc) bzw. 17,1 ms (musl); Durchsatz ab 16 Verbindungen konstant bei
+rund 18.500 (glibc) bzw. 16.700 req/s (musl), keine Fehlerantworten. musl ist rund 10 %
+langsamer. Allocator-Entscheidung: ADR 0013 (vorgeschlagen, musl-Standard bleibt).
+Offen: Messung im lokalen Cluster (hängt an P0-16) und Ursache des Plateaus ab 16 Verbindungen.
 
 ### ◐ P0-15 Abschluss-Review der Phase
 
