@@ -1111,7 +1111,7 @@ die Sperrdauer je Site gehört ins ADR aus P0-21, ein Latenzziel für das Backen
 Möglicher Umbau, falls nötig: Baum je Prozess zwischenspeichern und unter der Sperre nur
 `tree_version` lesen; neu laden nur, wenn sich die Version geändert hat. Kein Umbau in Phase 0.
 
-### ☐ P0-24 Differenztest des Template-Linters
+### ☑ P0-24 Differenztest des Template-Linters
 
 **Ziel:** Ein Fuzz- oder Property-Test vergleicht, was der Linter in einem Template als
 Kontext erkennt (Text, Attribut, URL, Skript, Stil, RCDATA), mit dem Ergebnis eines echten
@@ -1123,6 +1123,65 @@ aus P0-12 sind als Seeds enthalten.
 
 **Neue Abhängigkeiten:** ein HTML5-Parser als Dev-Abhängigkeit (Vorschlag mit Angaben nach
 `CLAUDE.md` vor dem Start).
+
+**Ergebnis (2026-12-17):** `crates/bastioncms-render/tests/linter_differential.rs` (Dev-Abhängigkeit
+`html5ever` 0.40.1 ohne Features, freigegeben 2026-12-17). Was `check_source` annimmt, wird
+gerendert und von html5ever als Dokument, in `<table>` und in `<select>` geparst. Jeder Ausdruck
+gibt dabei zunächst eine Markierung aus, danach jeden feindlichen Wert (feste Liste, alle Endstücke
+von `</title` und `</textarea` in beiden Schreibweisen, Steuerzeichen, NUL). Das Orakel verlangt:
+- Markierungen nur in Text, der kein Rohtext ist, und nur in erlaubten Attributen;
+- nur erlaubte Elemente im HTML-Namensraum, keine Kommentare;
+- kein Skript-Schema, das das Template selbst schreibt;
+- dieselbe Struktur für jeden Wert;
+- dekodierte Texte gleich dem Wert.
+
+Modelliert sind außerdem:
+- Abschnitte zwischen `{% %}`: jeder weggelassen oder verdoppelt;
+- Literale mit ihrem Text, Verzweigungen mit jedem ihrer Literale;
+- die Ausgabe der Engine, verglichen mit dem Modell (der Vergleich läuft nachweislich bei mindestens
+  25 % der angenommenen Templates).
+
+Die Umgehungen aus P0-12 sind Seeds und werden vom Orakel direkt erkannt. Die Ausnahme ist
+`<select><title>`: html5ever folgt der aktuellen Spezifikation und baut dort einen Kontext ohne
+Wirkung.
+
+Befunde im Linter, alle behoben, jeweils mit Regressionstest:
+- `<a h=ref="&#x6A;avascript:…">`: Zeichenreferenzen in Attributen ohne URL. Neue Fehlervariante
+  `CharacterReference`; erlaubt sind nur die Referenzen, die die Escaping-Funktion schreibt.
+- String-Literale schreiben ein Skript-Schema in Ausdrucksattribute (`title="j{{ 'ava' }}script:x"`,
+  `java{{ 'x' if a else 'script' }}:`). Jede Kombination der Literale wird geprüft, höchstens 64.
+- Ein Ausdruck, `{%` oder `{#` vervollständigt eine offene Zeichenreferenz (`&#x{{ v }}` zeigt bei
+  `v = "area"` einen Zeilenumbruch, `&{% include %}`). Auch ein Template, das mit einer offenen
+  Referenz endet, wird abgelehnt.
+
+Mutationsprobe: elf eingebaute Fehler im Linter. Zehn findet der Test, neun davon schon der
+Zufallstest allein:
+- `srcdoc` erlaubt;
+- `/` im Attributnamen;
+- RCDATA-Regeln entfernt;
+- `style` erlaubt;
+- Referenzprüfung aus;
+- `joins_markup` aus;
+- Tags außerhalb von sauberem Text;
+- Literale ignoriert;
+- Literale verkettet;
+- Prüfung der offenen Referenz aus.
+
+Die Referenzprüfung aus fand der Zufallstest in einem Lauf nicht, die Seeds in jedem. Nicht
+gefunden wird die offene Referenz vor `{%`: Sie wirkt nur über Include und Block, also über
+mehrere Dateien, und das Orakel sieht ein Template. Dafür gibt es einen Unit-Test. Langläufe:
+über 500.000 Fälle ohne Befund.
+
+Grenzen:
+- ein einziger Parser;
+- `select`-Altverhalten wie oben;
+- Kontexte `head`, `tr`, `colgroup`, `pre` nicht eigens als Einbettung geprüft;
+- Seeds des Zufallstests fest;
+- Include und Vererbung nicht modelliert;
+- `and`/`or` und Verzweigungen nur über ihre Literale modelliert.
+
+Offen zur Entscheidung: typografische benannte Referenzen (`&copy;`, `&hellip;`, `&nbsp;`) in
+Attributwerten. Sie werden jetzt abgelehnt; Autoren schreiben das Zeichen selbst.
 
 ### ☐ P0-25 Flächenregister (Vorschlag)
 
