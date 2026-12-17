@@ -1766,6 +1766,280 @@ impl crate::contract::Contract for PgContract {
     async fn audit_entries(&self) -> usize {
         usize::try_from(audit_count(self.site).await).unwrap()
     }
+
+    async fn inspect(&self, principal: PrincipalId, page: PageId) -> crate::contract::Inspected {
+        let site = self.site;
+        self.store
+            .check(site, async |rx| {
+                Ok(crate::contract::inspect_via(rx, (site, principal, page)).await)
+            })
+            .await?
+    }
+
+    async fn inspect_foreign(
+        &self,
+        foreign: SiteId,
+        page: PageId,
+    ) -> (crate::contract::Inspected, bool) {
+        self.store
+            .check(self.site, async |rx| {
+                let tree = crate::PageCheck::site_tree(rx, foreign).is_some();
+                Ok::<_, StoreError>((
+                    crate::contract::inspect_via(rx, (foreign, EDITOR, page)).await,
+                    tree,
+                ))
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn check_site(&self, site: SiteId) -> Result<(), StoreError> {
+        self.store
+            .check(site, async |_| Ok::<_, StoreError>(()))
+            .await
+    }
+
+    async fn save_bases(&self) -> Vec<Option<crate::Revision>> {
+        let admin = pool(&setup().await.admin, 1).await;
+        sqlx::query_scalar!(
+            "SELECT base_revision FROM bastion.audit
+             WHERE site_id = $1 AND action = 'save_page' ORDER BY id",
+            i64::try_from(self.site.get()).unwrap()
+        )
+        .fetch_all(&admin)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|base| base.map(|base| crate::Revision(u64::try_from(base).unwrap())))
+        .collect()
+    }
+}
+
+// --- check transactions (ADR 0014, step 1) -------------------------------------------------
+
+#[tokio::test]
+async fn a_check_does_not_lock_the_site() {
+    // A write of the site finishes while a check of the same site is open; with the site's
+    // lock it would wait for the check forever (the timeout turns that into a failure).
+    let site = new_site().await;
+    let store = PgContentStore::new(
+        local(&setup().await.backend, 2).await,
+        crate::contract::policy(site),
+        crate::contract::schema(),
+    );
+    let written = store
+        .check(site, async |rx| {
+            assert!(rx.tree().contains(NEWS));
+            let write = store.transaction(site, async |tx| {
+                crate::contract::create_via(tx, (site, EDITOR, NEWS), PageId::new(40)).await
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(10), write)
+                .await
+                .map_err(|_| StoreError::Database)
+        })
+        .await
+        .unwrap();
+    written.unwrap();
+}
+
+#[tokio::test]
+async fn a_check_is_read_only_in_the_database() {
+    // Beyond the API (a check has no write operation): the database refuses writes too.
+    let site = new_site().await;
+    let store = PgContentStore::new(
+        local(&setup().await.backend, 1).await,
+        crate::contract::policy(site),
+        crate::contract::schema(),
+    );
+    let refused = store
+        .check(site, async |rx| {
+            let mode = sqlx::query_scalar!(
+                r#"SELECT pg_catalog.current_setting('transaction_read_only') AS "mode!""#
+            )
+            .fetch_one(&mut *rx.tx)
+            .await
+            .unwrap();
+            assert_eq!(mode, "on");
+            let write = sqlx::query!(
+                "UPDATE bastion.pages SET title = 'x', slug = 'x', layout = 'x', revision = 1
+                 WHERE site_id = $1 AND page_id = $2",
+                i64::try_from(site.get()).unwrap(),
+                i64::try_from(NEWS.get()).unwrap()
+            )
+            .execute(&mut *rx.tx)
+            .await;
+            Ok::<_, StoreError>(write.is_err())
+        })
+        .await;
+    // the refused write aborted the transaction, so its commit fails
+    assert!(
+        matches!(refused, Ok(true) | Err(StoreError::Database)),
+        "{refused:?}"
+    );
+    assert_eq!(audit_count(site).await, 0);
+    let reader = PageReader::new(local(&setup().await.delivery, 1).await);
+    assert!(reader.page(site, NEWS).await.unwrap().is_none());
+    // the connection went back to the pool in a clean state and is usable
+    let revision = store
+        .check(site, async |rx| {
+            let auth = rx
+                .authorize::<EditContent>(EDITOR, ResourceRef::Page(site, NEWS))
+                .map_err(|_| StoreError::NotPermitted)?;
+            rx.revision(&auth).await
+        })
+        .await;
+    assert_eq!(revision, Ok(None));
+}
+
+#[tokio::test]
+async fn a_check_reads_one_snapshot() {
+    // Security review of the check, M1: what a token was decided on and what is read with it
+    // belong to the same state. A save committed while the check is open is not visible in it.
+    let site = new_site().await;
+    let store = PgContentStore::new(
+        local(&setup().await.backend, 2).await,
+        crate::contract::policy(site),
+        crate::contract::schema(),
+    );
+    let seen = store
+        .check(site, async |rx| {
+            let edit = rx
+                .authorize::<EditContent>(EDITOR, ResourceRef::Page(site, NEWS))
+                .map_err(|_| StoreError::NotPermitted)?;
+            let read = rx
+                .authorize::<bastioncms_warden::ReadDraft>(EDITOR, ResourceRef::Page(site, NEWS))
+                .map_err(|_| StoreError::NotPermitted)?;
+            let before = rx.revision(&edit).await?;
+            store
+                .transaction(site, async |tx| {
+                    crate::contract::save_via(
+                        tx,
+                        (site, EDITOR, NEWS),
+                        crate::contract::input("Neu", "neu"),
+                        None,
+                    )
+                    .await
+                })
+                .await?;
+            Ok::<_, StoreError>((
+                before,
+                rx.revision(&edit).await?,
+                rx.stored_page(&read).await?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(seen, (None, None, None));
+    // after the check, the save is there
+    let reader = PageReader::new(local(&setup().await.delivery, 1).await);
+    assert!(reader.page(site, NEWS).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn the_base_revision_of_the_audit_is_bounded_in_the_database() {
+    // Security review of the check, L2: even a compromised backend cannot attach a base
+    // revision to another action, or one that is not older than the entry
+    let site = new_site().await;
+    let backend = pool(&setup().await.backend, 1).await;
+    let id = i64::try_from(site.get()).unwrap();
+    for (action, revision, base) in [
+        ("create_page", 10_i64, 5_i64),
+        ("save_page", 10, 10),
+        ("save_page", 10, 11),
+    ] {
+        let mut tx = begin_for_site(&backend, site).await.unwrap();
+        let refused = sqlx::query!(
+            "INSERT INTO bastion.audit
+               (site_id, principal, action, permission, page_id, revision, sources, base_revision)
+             VALUES ($1, 1, $2, 'content.edit', 2, $3, '{}', $4)",
+            id,
+            action,
+            revision,
+            base
+        )
+        .execute(&mut *tx)
+        .await;
+        assert!(refused.is_err(), "{action} {revision} {base}");
+    }
+    let mut tx = begin_for_site(&backend, site).await.unwrap();
+    sqlx::query!(
+        "INSERT INTO bastion.audit
+           (site_id, principal, action, permission, page_id, revision, sources, base_revision)
+         VALUES ($1, 1, 'save_page', 'content.edit', 2, 10, '{}', 9)",
+        id
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_read_ends_the_check_with_an_error() {
+    // Security review of the check, N4: a read that failed in the database fails the check
+    // even if the closure swallows the error; nobody decides on incomplete data
+    let site = new_site().await;
+    let store = PgContentStore::new(
+        local(&setup().await.backend, 1).await,
+        crate::contract::policy(site),
+        crate::contract::schema(),
+    );
+    let result = store
+        .check(site, async |rx| {
+            let edit = rx
+                .authorize::<EditContent>(EDITOR, ResourceRef::Page(site, NEWS))
+                .map_err(|_| StoreError::NotPermitted)?;
+            // a write aborts the read-only transaction, so the next read fails
+            let _ = sqlx::query!("UPDATE bastion.sites SET tree_version = tree_version")
+                .execute(&mut *rx.tx)
+                .await;
+            let swallowed = rx.revision(&edit).await;
+            assert_eq!(swallowed, Err(StoreError::Database));
+            let read = rx
+                .authorize::<bastioncms_warden::ReadDraft>(EDITOR, ResourceRef::Page(site, NEWS))
+                .map_err(|_| StoreError::NotPermitted)?;
+            assert_eq!(rx.stored_page(&read).await, Err(StoreError::Database));
+            Ok::<_, StoreError>(())
+        })
+        .await;
+    assert_eq!(result, Err(StoreError::Database));
+}
+
+#[tokio::test]
+async fn a_check_shows_no_content_in_debug() {
+    let site = new_site().await;
+    let store = PgContentStore::new(
+        local(&setup().await.backend, 1).await,
+        crate::contract::policy(site),
+        crate::contract::schema(),
+    );
+    let shown = store
+        .check(site, async |rx| Ok::<_, StoreError>(format!("{rx:?}")))
+        .await
+        .unwrap();
+    assert!(shown.starts_with("PgCheck"), "{shown}");
+    assert!(shown.contains(&site.get().to_string()), "{shown}");
+}
+
+#[tokio::test]
+async fn a_check_of_an_unknown_site_is_refused() {
+    let store = PgContentStore::new(
+        local(&setup().await.backend, 1).await,
+        crate::contract::policy(SiteId::new(1)),
+        crate::contract::schema(),
+    );
+    let unknown = SiteId::new(u64::MAX / 2);
+    assert_eq!(
+        store
+            .check(unknown, async |_| Ok::<_, StoreError>(()))
+            .await,
+        Err(StoreError::UnknownSite)
+    );
+    assert_eq!(
+        store
+            .check(SiteId::new(u64::MAX), async |_| Ok::<_, StoreError>(()))
+            .await,
+        Err(StoreError::UnknownSite)
+    );
 }
 
 #[tokio::test]

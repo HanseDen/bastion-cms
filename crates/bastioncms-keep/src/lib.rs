@@ -127,16 +127,21 @@
 
 mod audit_source;
 mod memory;
+mod page_check;
 mod page_transaction;
 mod pg;
 
 pub use audit_source::{AuditSource, MAX_AUDIT_SOURCES};
-pub use memory::{InMemoryContentStore, MAX_PENDING_MOVES, MoveRequestId, MoveReview, Transaction};
+pub use bastioncms_keep_read::StoredPage;
+pub use memory::{
+    Check, InMemoryContentStore, MAX_PENDING_MOVES, MoveRequestId, MoveReview, Transaction,
+};
+pub use page_check::PageCheck;
 pub use page_transaction::PageTransaction;
-pub use pg::{PgAdmin, PgContentStore, PgSetup, PgTransaction, migrator};
+pub use pg::{PgAdmin, PgCheck, PgContentStore, PgSetup, PgTransaction, migrator};
 
 use bastioncms_domain::{PageId, PageTree, PrincipalId, ResourceRef, SiteId};
-use bastioncms_portcullis::{LinkTarget, PageRecord, PageSchema};
+use bastioncms_portcullis::{LinkTarget, PageRecord, PageSchema, SafeLink};
 use bastioncms_warden::{Authorized, DecisionBasis, Permission, PolicyEngine, PolicyVersion};
 
 /// Monotonically increasing revision number of a stored value.
@@ -162,7 +167,11 @@ impl Revision {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuditAction {
     /// The content of a page was saved.
-    SavePage,
+    SavePage {
+        /// The revision the save was based on: the one the editor started from and the hooks
+        /// decided on (ADR 0014); `None` for a page never saved before.
+        base: Option<Revision>,
+    },
     /// A page was moved together with its subtree.
     MovePage {
         /// Previous parent.
@@ -314,6 +323,26 @@ impl core::fmt::Display for StoreError {
 }
 
 impl core::error::Error for StoreError {}
+
+/// How a link is stored: the external URL, or `page:<id>` for an internal link.
+fn link_text(link: &SafeLink) -> String {
+    match link.target() {
+        LinkTarget::External(url) => url.as_str().to_owned(),
+        LinkTarget::Internal { page, .. } => format!("page:{}", page.get()),
+    }
+}
+
+/// A stored record as a check transaction hands it out, in the form PostgreSQL stores it.
+fn stored_page_of(revision: Revision, record: &PageRecord) -> StoredPage {
+    StoredPage {
+        title: record.title().as_str().to_owned(),
+        slug: record.slug().as_str().to_owned(),
+        teaser: record.teaser().map(|teaser| teaser.as_str().to_owned()),
+        link: record.link().map(link_text),
+        layout: record.layout().to_owned(),
+        revision: revision.get(),
+    }
+}
 
 /// Re-checks a record's claims against the store: its site, its effective schema (compared
 /// for equality) and every internal link (must point into the site's tree).

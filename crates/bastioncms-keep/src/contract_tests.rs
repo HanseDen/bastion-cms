@@ -7,14 +7,20 @@ use bastioncms_portcullis::{
     DeploymentBase, PageInput, PageSchema, PageSchemaSpec, SchemaVersion, TextLimits, Untrusted,
     validate_page,
 };
-use bastioncms_warden::{CreatePage, EditContent, Grant, PolicyEngine, PolicyVersion, Scope};
+use bastioncms_warden::{
+    CreatePage, EditContent, Grant, PolicyEngine, PolicyVersion, ReadDraft, Scope,
+};
 
-use crate::{InMemoryContentStore, PageTransaction, Revision, StoreError};
+use crate::{
+    AuditAction, InMemoryContentStore, PageCheck, PageTransaction, Revision, StoreError, StoredPage,
+};
 
-/// May edit the whole contract site.
+/// May edit and read the whole contract site.
 pub(crate) const EDITOR: PrincipalId = PrincipalId::new(1);
 /// May do nothing.
 pub(crate) const STRANGER: PrincipalId = PrincipalId::new(2);
+/// May edit the whole contract site, but not read its drafts.
+pub(crate) const WRITER: PrincipalId = PrincipalId::new(3);
 /// Root of the contract site.
 pub(crate) const ROOT: PageId = PageId::new(1);
 /// Below the root.
@@ -54,6 +60,52 @@ pub(crate) trait Contract {
 
     /// Number of audit entries of the site.
     async fn audit_entries(&self) -> usize;
+
+    /// Runs [`inspect_via`] as `principal` in one check transaction (ADR 0014, step 1).
+    async fn inspect(&self, principal: PrincipalId, page: PageId) -> Inspected;
+
+    /// [`inspect_via`] for a page of `foreign`, in a check of the contract site; also whether
+    /// the check hands out the tree of `foreign`.
+    async fn inspect_foreign(&self, foreign: SiteId, page: PageId) -> (Inspected, bool);
+
+    /// Opens a check for `site` and does nothing in it.
+    async fn check_site(&self, site: SiteId) -> Result<(), StoreError>;
+
+    /// The base revisions of the site's page saves in the audit trail, oldest first.
+    async fn save_bases(&self) -> Vec<Option<Revision>>;
+}
+
+/// What a check transaction saw: the stored revision (with `EditContent`) and the stored
+/// state (with `ReadDraft`); a refused authorization is [`StoreError::NotPermitted`].
+pub(crate) type Inspected =
+    Result<(Option<Revision>, Result<Option<StoredPage>, StoreError>), StoreError>;
+
+/// Reads through the shared [`PageCheck`] contract, as step 1 of the hook pipeline does.
+pub(crate) async fn inspect_via<'b, C: PageCheck<'b>>(
+    rx: &mut C,
+    (site, principal, page): (SiteId, PrincipalId, PageId),
+) -> Inspected {
+    let edit = rx
+        .authorize::<EditContent>(principal, ResourceRef::Page(site, page))
+        .map_err(|_| StoreError::NotPermitted)?;
+    let revision = rx.revision(&edit).await?;
+    let stored = match rx.authorize::<ReadDraft>(principal, ResourceRef::Page(site, page)) {
+        Ok(read) => rx.stored_page(&read).await,
+        Err(_) => Err(StoreError::NotPermitted),
+    };
+    Ok((revision, stored))
+}
+
+/// The base revisions of the page saves in `trail`.
+pub(crate) fn save_bases_of<'a>(
+    trail: impl Iterator<Item = &'a AuditAction>,
+) -> Vec<Option<Revision>> {
+    trail
+        .filter_map(|action| match action {
+            AuditAction::SavePage { base } => Some(*base),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The page schema of the contract.
@@ -77,7 +129,9 @@ pub(crate) fn policy(site: SiteId) -> PolicyEngine {
         PolicyVersion::new(1),
         vec![
             Grant::new::<EditContent>(EDITOR, Scope::Site(site)),
+            Grant::new::<ReadDraft>(EDITOR, Scope::Site(site)),
             Grant::new::<CreatePage>(EDITOR, Scope::Site(site)),
+            Grant::new::<EditContent>(WRITER, Scope::Site(site)),
         ],
     )
 }
@@ -122,6 +176,7 @@ pub(crate) fn input(title: &str, slug: &str) -> PageInput {
 
 /// Runs every scenario of the contract against `store`.
 pub(crate) async fn check(store: &mut impl Contract) {
+    a_check_reads_the_stored_state_and_writes_nothing(store).await;
     a_permitted_save_is_stored_and_audited(store).await;
     revisions_grow_with_every_save(store).await;
     a_refused_save_changes_nothing(store).await;
@@ -131,12 +186,63 @@ pub(crate) async fn check(store: &mut impl Contract) {
 
 async fn a_permitted_save_is_stored_and_audited(store: &mut impl Contract) {
     let before = store.audit_entries().await;
+    let expected = store.revision(NEWS).await;
     store
+        .save(EDITOR, NEWS, input("Neues", "news"), expected)
+        .await
+        .unwrap();
+    assert_eq!(store.title(NEWS).await.as_deref(), Some("Neues"));
+    assert_eq!(store.audit_entries().await, before.saturating_add(1));
+}
+
+/// ADR 0014, step 1: a check transaction reads what the hooks may see and writes nothing.
+async fn a_check_reads_the_stored_state_and_writes_nothing(store: &mut impl Contract) {
+    let before = store.audit_entries().await;
+    assert_eq!(store.inspect(EDITOR, NEWS).await, Ok((None, Ok(None))));
+    let saved = store
         .save(EDITOR, NEWS, input("News", "news"), None)
         .await
         .unwrap();
-    assert_eq!(store.title(NEWS).await.as_deref(), Some("News"));
-    assert_eq!(store.audit_entries().await, before.saturating_add(1));
+    let after_save = store.audit_entries().await;
+    let (revision, stored) = store.inspect(EDITOR, NEWS).await.unwrap();
+    assert_eq!(revision, Some(saved));
+    assert_eq!(
+        stored,
+        Ok(Some(StoredPage {
+            title: "News".to_owned(),
+            slug: "news".to_owned(),
+            teaser: None,
+            link: None,
+            layout: "standard".to_owned(),
+            revision: saved.get(),
+        }))
+    );
+    // `EditContent` alone gives the revision, never the stored state
+    assert_eq!(
+        store.inspect(WRITER, NEWS).await,
+        Ok((Some(saved), Err(StoreError::NotPermitted)))
+    );
+    assert_eq!(
+        store.inspect(STRANGER, NEWS).await,
+        Err(StoreError::NotPermitted)
+    );
+    // a page outside the site's tree
+    assert_eq!(
+        store.inspect(EDITOR, PageId::new(999)).await,
+        Err(StoreError::NotPermitted)
+    );
+    // a check covers its own site only, in both stores (security review, L3)
+    let foreign = SiteId::new(u64::MAX / 3);
+    assert_eq!(
+        store.inspect_foreign(foreign, NEWS).await,
+        (Err(StoreError::NotPermitted), false)
+    );
+    assert_eq!(
+        store.check_site(foreign).await,
+        Err(StoreError::UnknownSite)
+    );
+    assert_eq!(store.audit_entries().await, after_save);
+    assert_eq!(after_save, before.saturating_add(1));
 }
 
 async fn revisions_grow_with_every_save<S: Contract>(store: &mut S) {
@@ -144,10 +250,13 @@ async fn revisions_grow_with_every_save<S: Contract>(store: &mut S) {
         .save(EDITOR, EVENTS, input("Termine", "termine"), None)
         .await
         .unwrap();
+    // ADR 0014: the audit names the revision the save was based on
+    assert_eq!(store.save_bases().await.last(), Some(&None));
     let second = store
         .save(EDITOR, EVENTS, input("Termine 2", "termine"), Some(first))
         .await
         .unwrap();
+    assert_eq!(store.save_bases().await.last(), Some(&Some(first)));
     assert!(second.get() > first.get());
     // ADR 0010: no store overwrites silently
     let before = store.audit_entries().await;
@@ -256,6 +365,35 @@ impl Contract for InMemory {
 
     async fn audit_entries(&self) -> usize {
         self.store.audit_trail().len()
+    }
+
+    async fn inspect(&self, principal: PrincipalId, page: PageId) -> Inspected {
+        let site = self.site;
+        self.store
+            .check(site, async |rx| {
+                Ok::<_, StoreError>(inspect_via(rx, (site, principal, page)).await)
+            })
+            .await?
+    }
+
+    async fn inspect_foreign(&self, foreign: SiteId, page: PageId) -> (Inspected, bool) {
+        self.store
+            .check(self.site, async |rx| {
+                let tree = rx.site_tree(foreign).is_some();
+                Ok::<_, StoreError>((inspect_via(rx, (foreign, EDITOR, page)).await, tree))
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn check_site(&self, site: SiteId) -> Result<(), StoreError> {
+        self.store
+            .check(site, async |_| Ok::<_, StoreError>(()))
+            .await
+    }
+
+    async fn save_bases(&self) -> Vec<Option<Revision>> {
+        save_bases_of(self.store.audit_trail().iter().map(|entry| &entry.action))
     }
 }
 

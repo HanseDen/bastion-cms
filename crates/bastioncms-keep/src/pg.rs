@@ -27,7 +27,7 @@
 use bastioncms_domain::TreeVersion;
 use bastioncms_domain::{MAX_TREE_PAGES, PageId, PageTree, PrincipalId, ResourceRef, SiteId};
 use bastioncms_keep_read::{LocalPool, begin_for_site, db_id};
-use bastioncms_portcullis::{LinkTarget, PageRecord, PageSchema, SafeLink, Validated};
+use bastioncms_portcullis::{PageRecord, PageSchema, Validated};
 use bastioncms_warden::{
     Authorized, Brand, CreatePage, Denied, EditContent, Permission, PolicyEngine, with_brand_async,
 };
@@ -35,7 +35,7 @@ use sqlx::migrate::Migrator;
 use sqlx::{Postgres, Transaction};
 
 use crate::audit_source::{AuditSource, source_names};
-use crate::{Revision, StoreError, check_record, verify_token};
+use crate::{Revision, StoreError, check_record, link_text, verify_token};
 
 /// The migrations with their bookkeeping table named with its schema: Keep's pools pin the
 /// search path to `pg_catalog` (keep-read, `LocalPool::connect`), where sqlx would otherwise
@@ -147,7 +147,7 @@ impl PgContentStore {
                 bastioncms_keep_read::ReadError::OutOfRange => StoreError::UnknownSite,
                 _ => StoreError::Database,
             })?;
-        let tree = load_tree(&mut tx, site).await?;
+        let tree = load_tree(&mut tx, site, SiteLock::ForWrite).await?;
         with_brand_async(async move |brand| {
             let mut unit = PgTransaction {
                 tx,
@@ -168,22 +168,43 @@ impl PgContentStore {
     }
 }
 
-/// Reads the site's tree and locks the site row, so the tree cannot change until the
-/// transaction ends and write transactions of the site are serialized.
+/// Whether reading the tree locks the site row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SiteLock {
+    /// `FOR NO KEY UPDATE`: the tree cannot change until the transaction ends, and write
+    /// transactions of the site run one after the other.
+    ForWrite,
+    /// No lock (check transactions, ADR 0014): other writes of the site do not wait.
+    None,
+}
+
+/// Reads the site's tree, locking the site row as `lock` says.
 async fn load_tree(
     tx: &mut Transaction<'static, Postgres>,
     site: SiteId,
+    lock: SiteLock,
 ) -> Result<PageTree, StoreError> {
     let id = db_id(site.get()).map_err(|_| StoreError::UnknownSite)?;
-    let row = sqlx::query!(
-        "SELECT root_page, tree_version FROM bastion.sites WHERE site_id = $1
-         FOR NO KEY UPDATE",
-        id
-    )
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(database)?
-    .ok_or(StoreError::UnknownSite)?;
+    let row = match lock {
+        SiteLock::ForWrite => sqlx::query!(
+            "SELECT root_page, tree_version FROM bastion.sites WHERE site_id = $1
+             FOR NO KEY UPDATE",
+            id
+        )
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(database)?
+        .map(|row| (row.root_page, row.tree_version)),
+        SiteLock::None => sqlx::query!(
+            "SELECT root_page, tree_version FROM bastion.sites WHERE site_id = $1",
+            id
+        )
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(database)?
+        .map(|row| (row.root_page, row.tree_version)),
+    };
+    let (root_page, tree_version) = row.ok_or(StoreError::UnknownSite)?;
     // One row more than a tree may hold, so an oversized tree is refused, not truncated.
     let limit = i64::try_from(MAX_TREE_PAGES).map_err(|_| StoreError::TreeRefused)?;
     let links = sqlx::query!(
@@ -207,8 +228,8 @@ async fn load_tree(
         .collect::<Result<Vec<_>, StoreError>>()?;
     PageTree::from_links(
         site,
-        PageId::new(from_db(row.root_page)?),
-        TreeVersion::new(from_db(row.tree_version)?),
+        PageId::new(from_db(root_page)?),
+        TreeVersion::new(from_db(tree_version)?),
         links,
     )
     .map_err(|_| StoreError::TreeRefused)
@@ -229,13 +250,6 @@ impl core::fmt::Debug for PgTransaction<'_, '_> {
         f.debug_struct("PgTransaction")
             .field("site", &self.tree.site())
             .finish_non_exhaustive()
-    }
-}
-
-fn link_text(link: &SafeLink) -> String {
-    match link.target() {
-        LinkTarget::External(url) => url.as_str().to_owned(),
-        LinkTarget::Internal { page, .. } => format!("page:{}", page.get()),
     }
 }
 
@@ -447,14 +461,16 @@ impl<'b> PgTransaction<'b, '_> {
         }
         sqlx::query!(
             "INSERT INTO bastion.audit
-               (site_id, principal, action, permission, page_id, revision, sources)
-             VALUES ($1, $2, 'save_page', $3, $4, $5, $6)",
+               (site_id, principal, action, permission, page_id, revision, sources,
+                base_revision)
+             VALUES ($1, $2, 'save_page', $3, $4, $5, $6, $7)",
             write.site,
             write.principal,
             write.permission,
             write.page,
             revision,
             &write.sources,
+            write.expected,
         )
         .execute(&mut *self.tx)
         .await
@@ -510,8 +526,10 @@ struct PageWrite {
     sources: Vec<String>,
 }
 
+mod check;
 mod setup;
 
+pub use check::PgCheck;
 pub use setup::{PgAdmin, PgSetup};
 
 #[cfg(test)]

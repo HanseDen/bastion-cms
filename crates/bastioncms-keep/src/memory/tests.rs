@@ -228,7 +228,7 @@ fn save_writes_only_the_page_of_the_token_and_audits_it() {
             principal: EDITOR,
             permission: "content.edit",
             resource: Some(page(PRESSE_2026)),
-            action: AuditAction::SavePage,
+            action: AuditAction::SavePage { base: None },
             revision,
             policy_version: PolicyVersion::new(1),
         }]

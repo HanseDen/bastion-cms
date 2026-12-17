@@ -191,6 +191,24 @@ impl InMemoryContentStore {
         result
     }
 
+    /// Runs `f` in a check transaction for `site` (ADR 0014, step 1): it reads the store as
+    /// it is and cannot write. Like a PostgreSQL check it covers one site; tokens carry the
+    /// check's own brand, so none of them fits a write transaction.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::UnknownSite`], or whatever `f` returns.
+    pub async fn check<R, E: From<StoreError>>(
+        &self,
+        site: SiteId,
+        f: impl for<'b> AsyncFnOnce(&mut Check<'b, '_>) -> Result<R, E>,
+    ) -> Result<R, E> {
+        if !self.trees.contains_key(&site) {
+            return Err(StoreError::UnknownSite.into());
+        }
+        with_brand_async(async |brand| f(&mut Check::new(self, site, brand)).await).await
+    }
+
     /// Returns the stored record of a page, if any.
     #[must_use]
     pub fn page(&self, site: SiteId, page: PageId) -> Option<&PageRecord> {
@@ -389,8 +407,12 @@ impl<'b> Transaction<'b, '_> {
         }
         let revision = next_revision(self.revisions)?;
         self.store.pages.insert((site, page), (revision, record));
-        self.store
-            .audit_with_sources(auth, AuditAction::SavePage, revision, sources.to_vec());
+        self.store.audit_with_sources(
+            auth,
+            AuditAction::SavePage { base: expected },
+            revision,
+            sources.to_vec(),
+        );
         Ok(revision)
     }
 
@@ -449,6 +471,10 @@ impl<'b> Transaction<'b, '_> {
         Ok(revision)
     }
 }
+
+mod check;
+
+pub use check::Check;
 
 #[cfg(test)]
 mod tests;

@@ -226,6 +226,36 @@ pub async fn begin_for_site(
     Ok(tx)
 }
 
+/// Begins a read-only transaction on `pool` that sees one snapshot for all its reads
+/// (`REPEATABLE READ`), with the site context set to `site` for this transaction only. For
+/// check transactions of the write side (ADR 0014, step 1): what was authorized and what is
+/// read come from the same state. Takes no lock; read-only snapshot transactions never fail
+/// on serialization.
+///
+/// # Errors
+///
+/// [`ReadError::Database`] or [`ReadError::OutOfRange`].
+pub async fn begin_snapshot_for_site(
+    pool: &PgPool,
+    site: SiteId,
+) -> Result<Transaction<'static, Postgres>, ReadError> {
+    let site = db_id(site.get())?.to_string();
+    let mut tx = pool.begin().await.map_err(|_| ReadError::Database)?;
+    // must be the first statement of the transaction (before the snapshot is taken)
+    sqlx::query!("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ReadError::Database)?;
+    sqlx::query!(
+        "SELECT pg_catalog.set_config('bastion.site', $1, true)",
+        site
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|_| ReadError::Database)?;
+    Ok(tx)
+}
+
 /// A saved page as delivery reads it. The values passed the firewall when they were saved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredPage {
