@@ -36,6 +36,14 @@ software.
 - PostgreSQL roles and row-level security act as a second line of defence between sites.
 
 Details: [`docs/architecture.md`](docs/architecture.md), decisions in [`docs/adr/`](docs/adr/).
+
+## Related systems
+
+Planning compares BastionCMS with existing systems that have solved similar problems, to adopt
+what works and avoid known pitfalls. So far: the separation of authoring and delivery in Adobe
+Experience Manager, and WebAssembly extensions with fixed limits in Shopify Functions
+([`docs/recherche/`](docs/recherche/)). These are notes from public documentation, not
+endorsements or claims about those products.
 Project documentation is written in German; code, identifiers and API docs are in English.
 
 ## Getting started
@@ -61,6 +69,7 @@ scripts/dev-env.sh up                 # local environment (PostgreSQL, Valkey, d
 | `docs/plan/` | Tasks per phase with acceptance criteria |
 | `docs/adr/` | Architecture decision records |
 | `docs/testing.md` | Test strategy, coverage, CI |
+| `docs/recherche/` | Comparisons with other systems |
 | `crates/` | Rust crates: domain, warden (policy), portcullis (content firewall), keep and keep-read (storage), casemate (WebAssembly host), render (templates), gatehouse (delivery), mason (CLI) |
 | `fuzz/` | Fuzz targets with oracles (separate workspace) |
 | `test-extensions/` | Extensions used in tests (separate workspace) |
