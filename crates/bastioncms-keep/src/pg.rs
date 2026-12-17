@@ -37,7 +37,15 @@ use sqlx::{Postgres, Transaction};
 use crate::audit_source::{AuditSource, source_names};
 use crate::{Revision, StoreError, check_record, verify_token};
 
-static MIGRATOR: Migrator = sqlx::migrate!();
+/// The migrations with their bookkeeping table named with its schema: Keep's pools pin the
+/// search path to `pg_catalog` (keep-read, `LocalPool::connect`), where sqlx would otherwise
+/// try to create it. `public` is where the table has always been, so existing databases keep
+/// their history (the `dangerous_` in the name refers to changing it, which this does not).
+static MIGRATOR: std::sync::LazyLock<Migrator> = std::sync::LazyLock::new(|| {
+    let mut migrator = sqlx::migrate!();
+    migrator.dangerous_set_table_name("public._sqlx_migrations");
+    migrator
+});
 
 /// The schema migrations (`migrations/`), for the CLI (Mason).
 ///

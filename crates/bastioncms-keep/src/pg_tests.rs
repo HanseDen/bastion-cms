@@ -736,6 +736,153 @@ async fn disabled_triggers_never_return_to_the_pool() {
 }
 
 #[tokio::test]
+async fn a_shadowing_search_path_cannot_fool_the_release_check() {
+    // Functions and operators of a schema earlier in the search path would win over
+    // pg_catalog; the check names pg_catalog explicitly. Superuser only to set up the schema.
+    let site = new_site().await;
+    let admin = local(&setup().await.admin, 1).await;
+    let before = backend_pid(&admin).await;
+    let mut conn = admin.pool().acquire().await.unwrap();
+    sqlx::raw_sql(
+        "CREATE SCHEMA IF NOT EXISTS shadow; \
+         CREATE OR REPLACE FUNCTION shadow.current_setting(text, boolean) RETURNS text \
+           LANGUAGE sql AS $$ SELECT ''::text $$; \
+         CREATE OR REPLACE FUNCTION shadow.always_true(text, text) RETURNS boolean \
+           LANGUAGE sql AS $$ SELECT true $$; \
+         DROP OPERATOR IF EXISTS shadow.= (text, text); \
+         CREATE OPERATOR shadow.= (LEFTARG = text, RIGHTARG = text, FUNCTION = shadow.always_true); \
+         SET search_path = shadow, pg_catalog",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    sqlx::query!(
+        "SELECT pg_catalog.set_config('bastion.site', $1, false) AS set",
+        site.get().to_string()
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    drop(conn);
+    assert_ne!(backend_pid(&admin).await, before);
+    sqlx::raw_sql("DROP SCHEMA shadow CASCADE")
+        .execute(admin.pool())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_role_default_search_path_cannot_redirect_the_site_context() {
+    // re-review of the release check, N1: a role default is the session's reset value, so the
+    // release check cannot see it; the pool pins the search path instead
+    let _serial = ROLE_CHANGES.lock().await;
+    let site = new_site().await;
+    let other = new_site().await;
+    let admin = pool(&setup().await.admin, 1).await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE SCHEMA IF NOT EXISTS detour; \
+         CREATE OR REPLACE FUNCTION detour.set_config(text, text, boolean) RETURNS text \
+           LANGUAGE sql AS $$ SELECT pg_catalog.set_config($1, '{}', $3) $$; \
+         GRANT USAGE ON SCHEMA detour TO bastion_delivery; \
+         DO $$ BEGIN EXECUTE pg_catalog.format( \
+           'ALTER ROLE bastion_delivery IN DATABASE %I SET search_path = detour, pg_catalog', \
+           pg_catalog.current_database()); END $$",
+        other.get()
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    let delivery = local(&setup().await.delivery, 1).await;
+    let path = sqlx::query_scalar!(r#"SELECT current_setting('search_path') AS "path!""#)
+        .fetch_one(delivery.pool())
+        .await;
+    // caller options cannot override the pin either (re-review, L3)
+    let overridden = local(
+        &setup()
+            .await
+            .delivery
+            .clone()
+            .options([("search_path", "detour, pg_catalog")]),
+        1,
+    )
+    .await;
+    let overridden_path =
+        sqlx::query_scalar!(r#"SELECT current_setting('search_path') AS "path!""#)
+            .fetch_one(overridden.pool())
+            .await;
+    // results first, cleanup always, assertions last (re-review, L3)
+    let visible = match begin_for_site(delivery.pool(), site).await {
+        Ok(mut tx) => sqlx::query_scalar!(r#"SELECT site_id AS "site!" FROM bastion.sites"#)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|_| ()),
+        Err(_) => Err(()),
+    };
+    sqlx::raw_sql(
+        "DO $$ BEGIN EXECUTE pg_catalog.format( \
+           'ALTER ROLE bastion_delivery IN DATABASE %I RESET search_path', \
+           pg_catalog.current_database()); END $$; \
+         DROP SCHEMA detour CASCADE",
+    )
+    .execute(&admin)
+    .await
+    .unwrap();
+    assert_eq!(visible.unwrap(), vec![i64::try_from(site.get()).unwrap()]);
+    assert_eq!(path.unwrap(), "pg_catalog");
+    assert_eq!(overridden_path.unwrap(), "pg_catalog");
+}
+
+#[tokio::test]
+async fn migrations_run_through_the_pinned_pool_and_keep_their_table() {
+    // Mason migrates through a LocalPool, whose search path is pg_catalog; sqlx must not try
+    // to create its bookkeeping table there (regression of the search path pin)
+    let admin = local(&setup().await.admin, 1).await;
+    migrator().run(admin.pool()).await.unwrap();
+    let schemas = sqlx::query_scalar!(
+        r#"SELECT table_schema AS "schema!" FROM information_schema.tables
+           WHERE table_name = '_sqlx_migrations'"#
+    )
+    .fetch_all(admin.pool())
+    .await
+    .unwrap();
+    assert_eq!(schemas, vec!["public".to_owned()]);
+}
+
+#[tokio::test]
+async fn ordinary_search_path_use_keeps_the_connection() {
+    // H2: a local change inside a finished transaction and a reset to the default are clean
+    let delivery = local(&setup().await.delivery, 1).await;
+    let before = backend_pid(&delivery).await;
+    let mut conn = delivery.pool().acquire().await.unwrap();
+    sqlx::raw_sql("BEGIN; SET LOCAL search_path = public; COMMIT")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    assert_eq!(backend_pid(&delivery).await, before);
+    let mut conn = delivery.pool().acquire().await.unwrap();
+    sqlx::raw_sql("SET search_path TO DEFAULT")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    assert_eq!(backend_pid(&delivery).await, before);
+}
+
+#[tokio::test]
+async fn a_changed_search_path_never_returns_to_the_pool() {
+    let delivery = local(&setup().await.delivery, 1).await;
+    let before = backend_pid(&delivery).await;
+    let mut conn = delivery.pool().acquire().await.unwrap();
+    sqlx::raw_sql("SET search_path = public")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    assert_ne!(backend_pid(&delivery).await, before);
+}
+
+#[tokio::test]
 async fn an_idle_connection_is_reused() {
     // the release check must not mistake its own implicit transaction for an open one
     let backend = local(&setup().await.backend, 1).await;

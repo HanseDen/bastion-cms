@@ -95,26 +95,35 @@ impl LocalPool {
     ///
     /// [`ConfigError::RemoteHost`] before anything is sent over the network;
     /// [`ConfigError::Connect`] if the database is unreachable or a fresh connection has a
-    /// site context.
+    /// site context or a search path other than `pg_catalog`.
     pub async fn connect(
         options: PgConnectOptions,
         max_connections: u32,
     ) -> Result<Self, ConfigError> {
         check_local(&options)?;
+        // The search path is pinned for the session (source "client", above role and database
+        // defaults): unqualified functions and operators in Keep's queries, e.g. `set_config`
+        // in [`begin_for_site`], always mean pg_catalog's. Tables are always named `bastion.…`.
+        // Re-review of the release check, N1.
+        let options = options.options([("search_path", "pg_catalog")]);
         let pool = PgPoolOptions::new()
             .max_connections(max_connections)
             .acquire_timeout(CONNECT_TIMEOUT)
             .after_connect(|connection, _| {
                 Box::pin(async move {
-                    let preset = sqlx::query_scalar!(
-                        r#"SELECT coalesce(current_setting('bastion.site', true), '') AS "site!""#
+                    // qualified like RELEASE_CHECK; the pinned search path is verified, not assumed
+                    let clean = sqlx::query_scalar!(
+                        r#"SELECT coalesce(pg_catalog.current_setting('bastion.site', true), '')
+                                  OPERATOR(pg_catalog.=) ''
+                              AND pg_catalog.current_setting('search_path')
+                                  OPERATOR(pg_catalog.=) 'pg_catalog' AS "clean!""#
                     )
                     .fetch_one(&mut *connection)
                     .await?;
-                    if preset.is_empty() {
+                    if clean {
                         Ok(())
                     } else {
-                        Err(sqlx::Error::Protocol("site context preset".to_owned()))
+                        Err(sqlx::Error::Protocol("unexpected session state".to_owned()))
                     }
                 })
             })
@@ -149,18 +158,27 @@ impl LocalPool {
 /// literal; never build or leak a string at runtime for `sqlx::raw_sql`.
 ///
 /// Also checked: no transaction id assigned (leftover writes, independent of the clock), the
-/// session role unchanged (`SET ROLE`), triggers active (`session_replication_role`). Not a
+/// session role unchanged (`SET ROLE`), triggers active (`session_replication_role`), the
+/// `search_path` as the session began (a changed one would redirect the next user's
+/// unqualified function calls, e.g. `set_config` in [`begin_for_site`]). Not a
 /// full session reset: other session settings, temporary tables and, once used, session-level
 /// advisory locks are not checked (review of the release check, N2; advisory locks with P0-21).
 /// `DISCARD ALL` is not an option, it drops the statements sqlx has prepared.
-const RELEASE_CHECK: &str = "SELECT coalesce(current_setting('bastion.site', true), '') = '' \
-     AND statement_timestamp() = transaction_timestamp() \
+///
+/// Every function and operator is named with `pg_catalog`: a schema placed before it in the
+/// session's `search_path` would otherwise supply its own `current_setting` or `=` and make
+/// any connection look clean (`coalesce`, `current_user`, `session_user` are keywords).
+const RELEASE_CHECK: &str = "SELECT \
+     coalesce(pg_catalog.current_setting('bastion.site', true), '') OPERATOR(pg_catalog.=) '' \
+     AND pg_catalog.statement_timestamp() OPERATOR(pg_catalog.=) pg_catalog.transaction_timestamp() \
      AND pg_catalog.pg_current_xact_id_if_assigned() IS NULL \
-     AND current_user = session_user \
-     AND current_setting('session_replication_role') = 'origin'";
+     AND current_user OPERATOR(pg_catalog.=) session_user \
+     AND pg_catalog.current_setting('session_replication_role') OPERATOR(pg_catalog.=) 'origin' \
+     AND (SELECT s.setting OPERATOR(pg_catalog.=) s.reset_val FROM pg_catalog.pg_settings s \
+          WHERE s.name OPERATOR(pg_catalog.=) 'search_path')";
 
 /// Whether a returned connection may be reused: no site context, no open transaction, no
-/// changed session role. A database error or `false` closes it gracefully; a broken
+/// changed session role, triggers active, `search_path` unchanged. A database error or `false` closes it gracefully; a broken
 /// connection is passed on as an error, so sqlx drops it without a goodbye (fail closed
 /// either way).
 async fn released_clean(connection: &mut sqlx::PgConnection) -> Result<bool, sqlx::Error> {
@@ -197,10 +215,14 @@ pub async fn begin_for_site(
 ) -> Result<Transaction<'static, Postgres>, ReadError> {
     let site = db_id(site.get())?.to_string();
     let mut tx = pool.begin().await.map_err(|_| ReadError::Database)?;
-    sqlx::query!("SELECT set_config('bastion.site', $1, true)", site)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|_| ReadError::Database)?;
+    // qualified although the pool pins the search path (re-review, L2)
+    sqlx::query!(
+        "SELECT pg_catalog.set_config('bastion.site', $1, true)",
+        site
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|_| ReadError::Database)?;
     Ok(tx)
 }
 
@@ -359,6 +381,82 @@ mod tests {
                 "{url}"
             );
         }
+    }
+
+    /// Parts of `sql` that the session's `search_path` could resolve: calls not named with
+    /// `pg_catalog.`, operators outside `OPERATOR(pg_catalog.…)`, casts, quoted identifiers,
+    /// parentheses that open neither a call nor a subquery. String literals are skipped.
+    fn search_path_dependent(sql: &str) -> Vec<String> {
+        const OPERATOR_CHARS: &str = "=<>!~|+*/%^&@#-";
+        // literals out, operators that are qualified out
+        let mut text = String::new();
+        for (index, part) in sql.split('\'').enumerate() {
+            text.push_str(if index % 2 == 0 { part } else { " " });
+        }
+        let text = text.replace("OPERATOR(pg_catalog.=)", " AND ");
+        let mut found = Vec::new();
+        if text.contains('"') {
+            found.push("quoted identifier".to_owned());
+        }
+        if text.contains("::") {
+            found.push("cast".to_owned());
+        }
+        if let Some(op) = text.chars().find(|c| OPERATOR_CHARS.contains(*c)) {
+            found.push(format!("unqualified operator {op}"));
+        }
+        for (at, _) in text.match_indices('(') {
+            let before = text.get(..at).unwrap_or_default().trim_end();
+            let name: String = before
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let after = text
+                .get(at.saturating_add(1)..)
+                .unwrap_or_default()
+                .trim_start();
+            let keyword = ["AND", "OR", "NOT", "SELECT", "WHERE"].contains(&name.as_str());
+            if name.is_empty() || keyword {
+                if !after.starts_with("SELECT") {
+                    found.push(format!("parenthesis before {after:.20}"));
+                }
+            } else if !(name.starts_with("pg_catalog.") || name == "coalesce") {
+                found.push(format!("unqualified call {name}"));
+            }
+        }
+        found
+    }
+
+    /// Every function and operator in the release check resolves in `pg_catalog`, whatever the
+    /// session's `search_path` (re-reviews of the release check, H1 and L1).
+    #[test]
+    fn the_release_check_names_pg_catalog_everywhere() {
+        assert_eq!(search_path_dependent(RELEASE_CHECK), Vec::<String>::new());
+        assert!(RELEASE_CHECK.matches("OPERATOR(pg_catalog.=)").count() >= 5);
+        assert!(RELEASE_CHECK.matches("pg_catalog.").count() >= 10);
+    }
+
+    #[test]
+    fn the_release_check_test_finds_what_the_search_path_could_resolve() {
+        for sql in [
+            "SELECT current_setting('x')",
+            "SELECT current_setting ('x')",
+            r#"SELECT "current_setting"('x')"#,
+            "SELECT pg_catalog.now() = pg_catalog.now()",
+            "SELECT 'a' <> 'b'",
+            "SELECT 'a' || 'b' OPERATOR(pg_catalog.=) 'ab'",
+            "SELECT '1'::text OPERATOR(pg_catalog.=) '1'",
+            "SELECT pg_catalog.now() AND (pg_catalog.now())",
+        ] {
+            assert_ne!(search_path_dependent(sql), Vec::<String>::new(), "{sql}");
+        }
+        assert_eq!(
+            search_path_dependent("SELECT (SELECT 'a=(b' OPERATOR(pg_catalog.=) 'c')"),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

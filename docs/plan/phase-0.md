@@ -926,7 +926,19 @@ Trigger aktiv (`session_replication_role`); Datenbankfehler schließen die Verbi
 Protokollfehler verwerfen sie hart. Tests (jede Bedingung mit Gegenprobe): offene, offene nur
 lesende und abgebrochene Transaktion, geänderte Rolle, abgeschaltete Trigger kommen nicht
 zurück; untätige und saubere Verbindungen werden wiederverwendet. Nicht geprüft (dokumentiert):
-übrige Sitzungseinstellungen, temporäre Tabellen, Advisory Locks (relevant ab P0-21).
+übrige Sitzungseinstellungen, temporäre Tabellen, Advisory Locks (relevant ab P0-21). Zweites
+Review (2026-12-17): Ein `search_path` mit einem Schema vor `pg_catalog` konnte die Prüfung
+täuschen (eigene `current_setting`/`=`) und, als Rollen-Standardwert, über ein eigenes
+`set_config` in `begin_for_site` Inhalte einer anderen Site liefern (Test zeigte beides;
+Voraussetzung: CREATE auf ein Schema, das die Anwendungsrollen heute nicht haben). Behoben:
+Funktionen und Operatoren der Prüfungen mit `pg_catalog` qualifiziert (Unit-Test über den
+Abfragetext), `search_path` für die Sitzung auf `pg_catalog` festgelegt und beim Verbinden
+geprüft, geänderter `search_path` bei der Rückgabe schließt die Verbindung. Drittes Review:
+Migrationen über den Pool (Mason) wären daran gescheitert, weil sqlx seine Tabelle ohne Schema
+anlegt; sie heißt jetzt ausdrücklich `public._sqlx_migrations` (bisheriger Ort, Regressionstest).
+`set_config` in `begin_for_site` qualifiziert, auch vom Aufrufer übergebene Optionen können den
+`search_path` nicht überschreiben (Test), Prüfung des Abfragetexts erkennt auch Casts, quotierte
+Namen und andere Operatoren.
 P0-15 bleibt offen, bis P0-16 und P0-17 abgeschlossen sind.
 
 ## Nachträge aus den externen Einschätzungen (2026-12-17)
