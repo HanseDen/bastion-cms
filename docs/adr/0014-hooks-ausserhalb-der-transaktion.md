@@ -1,6 +1,6 @@
 # ADR 0014: Hooks außerhalb der Schreibtransaktion, mit deklarierten Eingaben
 
-- **Status:** vorgeschlagen
+- **Status:** angenommen (2026-12-17)
 - **Datum:** 2026-12-17
 - **Ersetzt:** ADR 0010 Nr. 3 und 4 (Hooks in der offenen Transaktion, Lesen über `content.get`).
   Nr. 1 und 2 (gemeinsamer Store-Vertrag, optimistisches Sperren in beiden Stores) bleiben.

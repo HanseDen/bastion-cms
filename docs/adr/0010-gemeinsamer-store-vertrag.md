@@ -1,6 +1,6 @@
 # ADR 0010: Gemeinsamer Vertrag der Content-Stores
 
-- **Status:** angenommen
+- **Status:** angenommen; Nr. 3 und 4 ersetzt durch ADR 0014
 - **Datum:** 2026-12-10
 
 ## Kontext

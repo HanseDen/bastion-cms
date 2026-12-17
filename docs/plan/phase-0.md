@@ -1003,12 +1003,12 @@ Sperre gehalten wird, und prüft die Reihenfolge): Ein Hook an seiner Frist (100
 Sperre der Site 98–102 ms, ein anderer Schreibvorgang der Site endet erst danach; ein Timeout
 beendet die Kette; 16 schnelle Hooks halten sie 3–5 ms. Schlimmster Fall gerechnet, nicht
 gemessen: 16 Hooks knapp unter der Frist, 1,6 s. ADR-Entwurf
-`docs/adr/0014-hooks-ausserhalb-der-transaktion.md` (vorgeschlagen), Security-Review
+`docs/adr/0014-hooks-ausserhalb-der-transaktion.md` (angenommen 2026-12-17), Security-Review
 eingearbeitet (M1–M4, N1–N5, H1–H7). **Befund im heutigen Code (M1):** Hooks bekommen die rohe
 Eingabe, die Firewall normalisiert erst danach; ein prüfender Hook lässt sich so umgehen (NFD
 statt NFC), und Hooks sehen ungeprüfte Patches früherer Hooks. **Offen, Entscheidung nötig:**
-Annahme von ADR 0014, deklarierbare Eingaben in Phase 0, Verhalten bei `Conflict` nach den
-Hooks, M1 vor oder mit dem Umbau beheben. Umbau erst nach Annahme.
+deklarierbare Eingaben in Phase 0, Verhalten bei `Conflict` nach den
+Hooks, M1 vor oder mit dem Umbau beheben.
 
 ### ☑ P0-22 Gatehouse härten
 
