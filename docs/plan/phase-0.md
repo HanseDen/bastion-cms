@@ -961,7 +961,7 @@ Reihenfolge: P0-22 → P0-23 → P0-21 → P0-20 → P0-24 → P0-25 → P0-26 �
 von P0-16, P0-17 und P0-15. Die Nummern der ADR-Vorschläge aus den Einschätzungen (0010–0016) sind hier schon
 anders belegt; neue ADRs bekommen die nächste freie Nummer.
 
-### ☐ P0-20 Signierte Snapshots: ADR-Entwurf und Messung
+### ☑ P0-20 Signierte Snapshots: ADR-Entwurf und Messung
 
 **Ziel:** ADR-Entwurf „Auslieferung aus signierten Snapshots“ (würde ADR 0003 ersetzen): Ein
 Worker rendert beim Veröffentlichen die ganze Site, signiert Kopf und Manifest (Ed25519,
@@ -976,6 +976,30 @@ Kosten der Trennung.
 100.000 Seiten (Zeit, Spitzenspeicher, Größe des Ergebnisses) gegen das Ziel von 5 s bis zur
 Sichtbarkeit (ADR 0002); ADR-Entwurf mit Messwerten, Sicherheitsfolgen und verworfenen
 Alternativen; keine Änderung am Verhalten von Gatehouse.
+
+**Ergebnis (2026-12-17):** Entwurf `docs/adr/0015-signierte-snapshots.md` (vorgeschlagen).
+Messung mit den Beispielen `render_site` (Render) und `snapshot_crypto` (Casemate, nutzt nur
+vorhandene Abhängigkeiten):
+
+- **100.000 realistische Seiten** (Navigation mit 40 Links, rund 4 KB Fließtext, 7 KB je
+  Seite): Rendern 1,2 s mit einem Thread und 0,14 s mit 16 Threads; Hashen 0,3 s,
+  Manifest 0,05 s, Signieren 0,03 ms.
+- **Ergebnis:** 670 MiB unkomprimiert, Spitzenspeicher 681 MiB.
+- **1.000 Seiten:** 14 ms und 6,7 MiB.
+
+Die Rechenzeit liegt weit unter 5 s; der Engpass ist die Größe und ihre Verteilung an die
+Pods. Nicht gemessen: Lesen aller Seiten aus PostgreSQL, Übertragung, Komprimierung.
+Gatehouse ist unverändert. Security-Review des Entwurfs eingearbeitet (H1–H3, M1–M7, L1–L4):
+
+- Folgenummer an den gelesenen Stand gebunden (Register in PostgreSQL);
+- Signierer getrennt vom Renderer;
+- fester binärer Kopf, strenge Grammatik des Manifests mit Grenzen;
+- Verfügbarkeit je Site.
+
+Rückmeldung (2026-12-17): 24 h Weiterliefern sind angenommen; neue Pods nehmen nur frisch
+signierte Köpfe an. Als Speicher wird PostgreSQL mit kleinem Snapshot-Dienst empfohlen. Offen
+(siehe ADR): Speicher, Signierer, Komprimierung (Abhängigkeit), Laden bei Bedarf,
+Abfrageintervall, Assets, Rückfall-Variante.
 
 ### ☑ P0-21 Hooks außerhalb der Schreibtransaktion (Neubewertung ADR 0010)
 
