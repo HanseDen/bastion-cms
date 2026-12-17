@@ -28,6 +28,7 @@
 //! Every host function needs negative tests with a deliberately malicious test extension
 //! (`test-extensions/`).
 
+mod admission;
 mod capabilities;
 mod host;
 mod limits;
@@ -49,5 +50,6 @@ pub use manifest::{
     SIGNING_DOMAIN, component_sha256, signing_message,
 };
 pub use pipeline::{
-    HookChain, MAX_HOOKS, SaveError, SaveRequest, TooManyHooks, save_page_with_hooks,
+    ChainError, HookChain, MAX_HOOKS, SaveError, SaveRequest, save_page_with_hooks,
+    save_page_with_hooks_in_memory,
 };

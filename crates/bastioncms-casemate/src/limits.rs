@@ -37,6 +37,7 @@ pub struct HostLimits {
     max_input_bytes: usize,
     call_deadline: Duration,
     max_running_chains: usize,
+    max_running_chains_per_site: usize,
 }
 
 impl Default for HostLimits {
@@ -49,6 +50,8 @@ impl Default for HostLimits {
             call_deadline: Duration::from_millis(100),
             // well below Tokio's blocking pool (512 threads by default)
             max_running_chains: 64,
+            // a quarter of the total: at least four sites can save at their limit at once
+            max_running_chains_per_site: 16,
         }
     }
 }
@@ -98,6 +101,14 @@ impl HostLimits {
         self
     }
 
+    /// Lowers how many hook chains one site may run at once, so that one site cannot use up
+    /// [`Self::max_running_chains`] for all others (ADR 0014).
+    #[must_use]
+    pub fn tighten_running_chains_per_site(mut self, chains: usize) -> Self {
+        self.max_running_chains_per_site = self.max_running_chains_per_site.min(chains);
+        self
+    }
+
     /// Largest accepted component size in bytes.
     #[must_use]
     pub const fn max_component_bytes(&self) -> usize {
@@ -134,6 +145,12 @@ impl HostLimits {
         self.max_running_chains
     }
 
+    /// Hook chains one site may run at once.
+    #[must_use]
+    pub const fn max_running_chains_per_site(&self) -> usize {
+        self.max_running_chains_per_site
+    }
+
     /// The deadline in epoch ticks, rounded up, at least one tick.
     pub(crate) fn deadline_ticks(&self) -> u64 {
         let tick = EPOCH_TICK.as_nanos().max(1);
@@ -154,7 +171,9 @@ mod tests {
             .tighten_memory_bytes(usize::MAX)
             .tighten_table_elements(usize::MAX)
             .tighten_input_bytes(usize::MAX)
-            .tighten_call_deadline(Duration::from_hours(1));
+            .tighten_call_deadline(Duration::from_hours(1))
+            .tighten_running_chains(usize::MAX)
+            .tighten_running_chains_per_site(usize::MAX);
         assert_eq!(looser, base, "loosening must have no effect");
 
         let stricter = base
@@ -162,12 +181,16 @@ mod tests {
             .tighten_memory_bytes(2)
             .tighten_table_elements(3)
             .tighten_input_bytes(4)
-            .tighten_call_deadline(Duration::from_millis(5));
+            .tighten_call_deadline(Duration::from_millis(5))
+            .tighten_running_chains(6)
+            .tighten_running_chains_per_site(7);
         assert_eq!(stricter.max_component_bytes(), 1);
         assert_eq!(stricter.max_memory_bytes(), 2);
         assert_eq!(stricter.max_table_elements(), 3);
         assert_eq!(stricter.max_input_bytes(), 4);
         assert_eq!(stricter.call_deadline(), Duration::from_millis(5));
+        assert_eq!(stricter.max_running_chains(), 6);
+        assert_eq!(stricter.max_running_chains_per_site(), 7);
         // tightening twice keeps the stricter value
         assert_eq!(stricter.tighten_memory_bytes(100).max_memory_bytes(), 2);
     }

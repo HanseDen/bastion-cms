@@ -1010,7 +1010,12 @@ statt NFC), und Hooks sehen ungeprüfte Patches früherer Hooks. **Entschieden (
 nur Felder der Seite, Inhaltstyp konstant `page` (Erweiterung in Phase 1); bei `Conflict`
 Fehler an den Redakteur; M1 sofort behoben: Firewall vor den Hooks, alle Hooks sehen denselben
 geprüften Stand, Patches nach dem letzten Hook, zwei Patches auf dasselbe Feld lehnen ab
-(Tests mit Gegenprobe). Als Nächstes: Umbau nach ADR 0014.
+(Tests mit Gegenprobe). **Umbau, Teil 1 und 2 erledigt:** Prüftransaktion in Keep
+(`PageCheck`, nur lesend, ein Snapshot, ohne Sperre der Site-Zeile; Basisrevision im Audit,
+Migration 0006) und Pipeline als Typestate in Casemate (Platz je Seite und Anteil je Site,
+erst nach dem Recht genommen; keine Verbindung und keine Sperre während der Hooks).
+**Offen, Teil 3:** WIT `@0.2.0` ohne `content.get`, deklarierte Eingaben im Manifest (mit
+`link`), Signaturformat v2, Test-Extensions; Test „Verschieben während der Hooks“.
 
 ### ☑ P0-22 Gatehouse härten
 

@@ -13,6 +13,7 @@ use bastioncms_warden::{Authorized, PolicyEngine, ReadDraft, with_brand};
 use wasmtime::component::{Component, ComponentExportIndex, InstancePre, Linker, WasmStr};
 use wasmtime::{Config, Engine, ResourceLimiter, Store, StoreContextMut, Trap};
 
+use crate::admission::{ChainAdmission, ChainPermit, Refused};
 use crate::capabilities::{Capabilities, ContentKind, PatchField};
 use crate::limits::{
     EPOCH_TICK, HostLimits, MAX_FIELD_NAME_BYTES, MAX_PATCH_VALUE_BYTES, MAX_PATCHES, MAX_READS,
@@ -568,8 +569,8 @@ pub struct ExtensionHost {
     limits: HostLimits,
     keys: BTreeMap<KeyId, PublisherKey>,
     extensions: BTreeMap<ExtensionId, Loaded>,
-    /// One permit per running hook chain (see [`HostLimits::max_running_chains`]).
-    running_chains: Arc<tokio::sync::Semaphore>,
+    /// The running hook chains (see [`HostLimits::max_running_chains`]).
+    running_chains: ChainAdmission,
     // Declared last so the ticker stops after everything else is dropped.
     _ticker: EpochTicker,
 }
@@ -616,7 +617,7 @@ impl ExtensionHost {
             .map_err(|_| HostError::Engine)?;
 
         let ticker = EpochTicker::start(engine.clone())?;
-        let running_chains = Arc::new(tokio::sync::Semaphore::new(limits.max_running_chains()));
+        let running_chains = ChainAdmission::new(&limits);
         Ok(Self {
             engine,
             linker,
@@ -689,6 +690,12 @@ impl ExtensionHost {
         Ok(())
     }
 
+    /// A permit to run one hook chain on `page` of `site`, or why there is none (ADR 0014,
+    /// Nr. 5). Never waits. Only taken after the user's right to edit the page was proven.
+    pub(crate) fn try_run_chain(&self, site: SiteId, page: PageId) -> Result<ChainPermit, Refused> {
+        self.running_chains.try_admit(site, page)
+    }
+
     /// Calls the `before-save` hook of an extension on a fresh instance, for the user and site
     /// of `context`.
     ///
@@ -702,12 +709,6 @@ impl ExtensionHost {
     /// # Errors
     ///
     /// See [`CallError`]; every error must be treated as a rejection.
-    /// A permit to run one hook chain, or `None` if [`HostLimits::max_running_chains`] chains
-    /// are running. Never waits: a save that waited would hold its transaction meanwhile.
-    pub(crate) fn try_run_chain(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        Arc::clone(&self.running_chains).try_acquire_owned().ok()
-    }
-
     pub(crate) fn before_save(
         &self,
         id: &ExtensionId,

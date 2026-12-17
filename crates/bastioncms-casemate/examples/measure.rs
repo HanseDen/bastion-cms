@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use bastioncms_casemate::{
     Capabilities, ContentItem, ContentReader, ExtensionHost, ExtensionId, ExtensionManifest,
     HookChain, HostLimits, KeyId, PublisherKey, SaveRequest, component_sha256,
-    save_page_with_hooks, signing_message,
+    save_page_with_hooks_in_memory, signing_message,
 };
 use bastioncms_domain::{PageId, PageTree, PrincipalId, SiteId};
 use bastioncms_keep::InMemoryContentStore;
@@ -93,9 +93,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         let mut save = || {
             let page = PageId::new(2);
             let expected = store.revision(site, page);
-            runtime.block_on(store.transaction_async(async |tx| {
-                save_page_with_hooks(
-                    tx,
+            runtime.block_on(async {
+                save_page_with_hooks_in_memory(
+                    &mut store,
                     &chain,
                     &schema,
                     SaveRequest {
@@ -113,7 +113,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     },
                 )
                 .await
-            }))
+            })
         };
         // warm-up
         for _ in 0..100 {

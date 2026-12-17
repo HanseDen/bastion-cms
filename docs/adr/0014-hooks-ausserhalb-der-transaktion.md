@@ -214,3 +214,22 @@ Tests (beide Stores, wo möglich):
   - Wer `content.write` für ein Feld hat, kommt an jedem prüfenden Hook für dieses Feld vorbei,
     weil Patches von keinem Hook mehr gesehen werden (nur von der Firewall). Das gehört in die
     Dokumentation der Capabilities und in die Prüfung von Extensions in Chancery.
+
+## Nachtrag (2026-12-17, Umsetzung Teil 1 und 2)
+
+- **Platz unter den laufenden Ketten erst nach dem Recht** (ändert Nr. 5 „vor Schritt 1“):
+  Der Platz wird in der Prüftransaktion genommen, direkt nach `EditContent` und vor Firewall,
+  Revision und Hooks. Sonst könnte ein Benutzer ohne Recht mit wiederholten Anfragen den Platz
+  einer Seite, den Anteil einer Site oder die Gesamtzahl belegen (Review der Umsetzung, M1).
+  Die Zulassung wartet nie, die Prüftransaktion wird dadurch nicht länger; ein Benutzer ohne
+  Recht bekommt immer `NotPermitted`, nie `Busy` oder `PageBusy`.
+- **Zählung je Prozess:** Die Grenzen gelten je Backend-Prozess. Bei mehreren Replikas zählt
+  jede für sich; die Datenintegrität hängt nicht daran (`Conflict`).
+- **Prüftransaktion mit einem Snapshot:** `REPEATABLE READ, READ ONLY`, damit Baum, Token und
+  gelesener Inhalt zum selben Stand gehören (Review Keep, M1). Ein fehlgeschlagener Lesezugriff
+  beendet die Prüfung mit Fehler, auch wenn der Aufrufer ihn verschluckt.
+- **Typestate nur innerhalb von Casemate:** öffentlich sind nur `save_page_with_hooks`
+  (PostgreSQL) und `save_page_with_hooks_in_memory`, die immer alle Schritte in dieser
+  Reihenfolge ausführen. Dass `Decided` nicht `Clone` ist, prüft der Compiler.
+- **Basisrevision im Audit:** Spalte `base_revision` (Migration 0006), nur bei `save_page`
+  und nur kleiner als die neue Revision (Prüfregel in der Datenbank).

@@ -654,6 +654,29 @@ fn inconsistent_growth_reports_count_as_over_the_limit() {
 
 // --- capabilities (P0-10) ----------------------------------------------------------------
 
+/// Loads the component `file` `count` times, as `file-1`, `file-2`, … (a chain lists every
+/// extension once).
+fn load_copies(
+    host: &mut ExtensionHost,
+    file: &str,
+    count: usize,
+    capabilities: &Capabilities,
+) -> Vec<ExtensionId> {
+    let bytes = extension_bytes(file);
+    (1..=count)
+        .map(|n| {
+            let manifest = manifest_with(
+                &format!("{file}-{n}"),
+                &bytes,
+                &signer(),
+                capabilities.clone(),
+            );
+            host.load(&manifest, &bytes).unwrap();
+            manifest.id
+        })
+        .collect()
+}
+
 fn load_with(host: &mut ExtensionHost, name: &str, capabilities: Capabilities) -> ExtensionId {
     let bytes = extension_bytes(name);
     let manifest = manifest_with(name, &bytes, &signer(), capabilities);
@@ -939,7 +962,7 @@ fn context_debug_shows_no_content() {
 
 mod saving {
     use super::*;
-    use crate::pipeline::{HookChain, SaveError, SaveRequest, save_page_with_hooks};
+    use crate::pipeline::{HookChain, SaveError, SaveRequest, save_page_with_hooks_in_memory};
     use bastioncms_keep::{InMemoryContentStore, StoreError};
     use bastioncms_portcullis::{
         DeploymentBase, PageField, PageSchema, PageSchemaSpec, SchemaVersion, TextLimits,
@@ -975,6 +998,16 @@ mod saving {
 
     fn store() -> InMemoryContentStore {
         let mut store = InMemoryContentStore::new(policy(), schema());
+        store.add_site(OPERATOR, site_tree()).unwrap();
+        store
+    }
+
+    /// A store in which the editor may edit the whole site.
+    fn store_editing_the_site() -> InMemoryContentStore {
+        let mut grants = grants();
+        grants.push(Grant::new::<EditContent>(EDITOR, Scope::Site(SITE)));
+        let mut store =
+            InMemoryContentStore::new(PolicyEngine::new(PolicyVersion::new(1), grants), schema());
         store.add_site(OPERATOR, site_tree()).unwrap();
         store
     }
@@ -1028,21 +1061,18 @@ mod saving {
         )
         .unwrap();
         let schema = schema();
-        run(store.transaction_async(async |tx| {
-            save_page_with_hooks(
-                tx,
-                &chain,
-                &schema,
-                SaveRequest {
-                    principal,
-                    site: SITE,
-                    page,
-                    input: input(title),
-                    expected,
-                },
-            )
-            .await
-        }))
+        run(save_page_with_hooks_in_memory(
+            store,
+            &chain,
+            &schema,
+            SaveRequest {
+                principal,
+                site: SITE,
+                page,
+                input: input(title),
+                expected,
+            },
+        ))
     }
 
     /// Runs `future` on the multi-thread runtime the pipeline needs.
@@ -1069,21 +1099,18 @@ mod saving {
         .unwrap();
         let schema = schema();
         let expected = store.revision(SITE, NEWS);
-        run(store.transaction_async(async |tx| {
-            save_page_with_hooks(
-                tx,
-                &chain,
-                &schema,
-                SaveRequest {
-                    principal: EDITOR,
-                    site: SITE,
-                    page: NEWS,
-                    input,
-                    expected,
-                },
-            )
-            .await
-        }))
+        run(save_page_with_hooks_in_memory(
+            store,
+            &chain,
+            &schema,
+            SaveRequest {
+                principal: EDITOR,
+                site: SITE,
+                page: NEWS,
+                input,
+                expected,
+            },
+        ))
     }
 
     fn rejection(result: Result<bastioncms_keep::Revision, SaveError>) -> String {
@@ -1179,13 +1206,14 @@ mod saving {
         let mut host = host();
         let teaser = Capabilities::none().allow_write(PatchField::Teaser);
         let first = load_with(&mut host, "harmless", teaser.clone());
+        let copy = load_copies(&mut host, "harmless", 1, &teaser).remove(0);
         let second = load_with(&mut host, "reader", teaser.allow_read(kind("page")));
         let host = Arc::new(host);
         let mut store = store();
         let audit_before = store.audit_trail().len();
-        // the same extension twice
+        // the same component under two names
         assert!(matches!(
-            save_input(&mut store, &host, &[&first, &first], input("set-teaser")),
+            save_input(&mut store, &host, &[&first, &copy], input("set-teaser")),
             Err(SaveError::ConflictingPatches)
         ));
         // two different extensions (review M1 fix, L3)
@@ -1276,6 +1304,288 @@ mod saving {
         assert_eq!(store.audit_trail().len(), audit_before);
     }
 
+    /// Steps 0 to 2 of a save of the news page by `principal` (ADR 0014), on one runtime.
+    fn decide(
+        store: &InMemoryContentStore,
+        host: &Arc<ExtensionHost>,
+        hooks: &[&ExtensionId],
+        principal: PrincipalId,
+        title: &str,
+    ) -> Result<crate::pipeline::steps::Decided, SaveError> {
+        let chain = HookChain::new(
+            Arc::clone(host),
+            hooks.iter().map(|&id| id.clone()).collect(),
+            Arc::new(FixtureReader),
+        )
+        .unwrap();
+        let schema = schema();
+        let request = SaveRequest {
+            principal,
+            expected: store.revision(SITE, NEWS),
+            ..request(title)
+        };
+        run(async {
+            let runtime = crate::pipeline::steps::runtime().unwrap();
+            let prepared = store
+                .check(SITE, async |rx| {
+                    crate::pipeline::steps::prepare(rx, &schema, &chain, runtime, request).await
+                })
+                .await?;
+            prepared.run_hooks().await
+        })
+    }
+
+    /// Step 3 of a decided save.
+    fn commit(
+        store: &mut InMemoryContentStore,
+        decided: crate::pipeline::steps::Decided,
+    ) -> Result<bastioncms_keep::Revision, SaveError> {
+        let schema = schema();
+        run(store.transaction_async(async |tx| {
+            crate::pipeline::steps::commit(tx, &schema, decided).await
+        }))
+    }
+
+    #[test]
+    fn a_conflict_before_the_hooks_runs_no_hook() {
+        // ADR 0014, step 1: the stored revision must be the one the editor started from, or
+        // no hook runs (the looping hook would end in a timeout, not in `Conflict`)
+        let mut host = host();
+        let looping = load(&mut host, "endless-loop").unwrap();
+        let host = Arc::new(host);
+        let mut store = store();
+        let first = save(&mut store, &host, &[], EDITOR, NEWS, "erst").unwrap();
+        save(&mut store, &host, &[], EDITOR, NEWS, "zweit").unwrap();
+        let audit_before = store.audit_trail().len();
+        for outdated in [Some(first), None] {
+            let started = Instant::now();
+            assert!(matches!(
+                save_expecting(
+                    &mut store,
+                    &host,
+                    &[&looping],
+                    (EDITOR, NEWS),
+                    "x",
+                    outdated
+                ),
+                Err(SaveError::Store(StoreError::Conflict))
+            ));
+            assert!(started.elapsed() < HostLimits::default().call_deadline());
+        }
+        assert_eq!(store.page(SITE, NEWS).unwrap().title().as_str(), "zweit");
+        assert_eq!(store.audit_trail().len(), audit_before);
+    }
+
+    #[test]
+    fn a_user_without_the_right_learns_nothing_about_revisions() {
+        // ADR 0014, step 1: the right comes first, so `Conflict` tells an unauthorized user
+        // nothing
+        let mut host = host();
+        let looping = load(&mut host, "endless-loop").unwrap();
+        let host = Arc::new(host);
+        let mut store = store();
+        for expected in [None, Some(bastioncms_keep::Revision::from_stored(12_345))] {
+            assert!(matches!(
+                save_expecting(
+                    &mut store,
+                    &host,
+                    &[&looping],
+                    (EDITOR, EVENT),
+                    "x",
+                    expected
+                ),
+                Err(SaveError::NotPermitted)
+            ));
+        }
+        assert!(
+            store
+                .audit_trail()
+                .iter()
+                .all(|entry| entry.principal != EDITOR)
+        );
+    }
+
+    #[test]
+    fn a_save_while_the_hooks_ran_is_a_conflict() {
+        // ADR 0014, step 3: saved with exactly the revision the editor started from; no
+        // second run
+        let mut host = host();
+        let id = load_with(
+            &mut host,
+            "harmless",
+            Capabilities::none().allow_write(PatchField::Teaser),
+        );
+        let host = Arc::new(host);
+        let mut store = store();
+        let decided = decide(&store, &host, &[&id], EDITOR, "set-teaser").unwrap();
+        save(&mut store, &host, &[], EDITOR, NEWS, "dazwischen").unwrap();
+        let audit_before = store.audit_trail().len();
+        assert!(matches!(
+            commit(&mut store, decided),
+            Err(SaveError::Store(StoreError::Conflict))
+        ));
+        let record = store.page(SITE, NEWS).unwrap();
+        assert_eq!(record.title().as_str(), "dazwischen");
+        assert!(record.teaser().is_none());
+        assert_eq!(store.audit_trail().len(), audit_before);
+    }
+
+    #[test]
+    fn rights_revoked_while_the_hooks_ran_refuse_the_save() {
+        // ADR 0014, step 3: a fresh token against the current policy (I4, I11)
+        let mut host = host();
+        let id = load_with(
+            &mut host,
+            "harmless",
+            Capabilities::none().allow_write(PatchField::Teaser),
+        );
+        let host = Arc::new(host);
+        let mut store = store();
+        let decided = decide(&store, &host, &[&id], EDITOR, "set-teaser").unwrap();
+        store
+            .replace_policy(
+                OPERATOR,
+                PolicyEngine::new(PolicyVersion::new(2), read_grants()),
+            )
+            .unwrap();
+        let audit_before = store.audit_trail().len();
+        assert!(matches!(
+            commit(&mut store, decided),
+            Err(SaveError::NotPermitted)
+        ));
+        assert!(store.page(SITE, NEWS).is_none());
+        assert_eq!(store.audit_trail().len(), audit_before);
+    }
+
+    #[test]
+    fn a_sibling_taking_the_slug_while_the_hooks_ran_is_refused() {
+        // ADR 0014, step 3: the store checks the slug again
+        let host = Arc::new(host());
+        let mut store = store_editing_the_site();
+        let decided = decide(&store, &host, &[], EDITOR, "Titel").unwrap();
+        // `input` always uses the slug "seite"; EVENT is a sibling of NEWS
+        save(&mut store, &host, &[], EDITOR, EVENT, "Termine").unwrap();
+        assert!(matches!(
+            commit(&mut store, decided),
+            Err(SaveError::Store(StoreError::SlugTaken))
+        ));
+        assert!(store.page(SITE, NEWS).is_none());
+    }
+
+    #[test]
+    fn a_decided_save_is_written_with_its_base_revision() {
+        // ADR 0014, step 3: the audit names the revision the hooks decided on
+        let mut host = host();
+        let id = load_with(
+            &mut host,
+            "harmless",
+            Capabilities::none().allow_write(PatchField::Teaser),
+        );
+        let host = Arc::new(host);
+        let mut store = store();
+        let first = save(&mut store, &host, &[], EDITOR, NEWS, "erst").unwrap();
+        let decided = decide(&store, &host, &[&id], EDITOR, "set-teaser").unwrap();
+        commit(&mut store, decided).unwrap();
+        let entry = store.audit_trail().last().unwrap();
+        assert_eq!(
+            entry.action,
+            bastioncms_keep::AuditAction::SavePage { base: Some(first) }
+        );
+        assert_eq!(
+            store.page(SITE, NEWS).unwrap().teaser().unwrap().as_str(),
+            "Kurzfassung"
+        );
+    }
+
+    #[test]
+    fn a_user_without_the_right_never_takes_a_place() {
+        // security review of the rebuild, M1: the place among the running chains is taken
+        // only after the right is proven. With no place free at all, a user without the right
+        // still gets `NotPermitted` (so they never took one), the editor gets `Busy`.
+        let mut host = host_with(HostLimits::default().tighten_running_chains(0));
+        let id = load(&mut host, "harmless").unwrap();
+        let host = Arc::new(host);
+        let mut store = store();
+        assert!(matches!(
+            save(&mut store, &host, &[&id], CHIEF, NEWS, "Titel"),
+            Err(SaveError::NotPermitted)
+        ));
+        assert!(matches!(
+            save(&mut store, &host, &[&id], EDITOR, EVENT, "Titel"),
+            Err(SaveError::NotPermitted)
+        ));
+        assert!(matches!(
+            save(&mut store, &host, &[&id], EDITOR, NEWS, "Titel"),
+            Err(SaveError::Busy)
+        ));
+        let mut per_site = host_with(HostLimits::default().tighten_running_chains_per_site(0));
+        let id = load(&mut per_site, "harmless").unwrap();
+        let per_site = Arc::new(per_site);
+        assert!(matches!(
+            save(&mut store, &per_site, &[&id], CHIEF, NEWS, "Titel"),
+            Err(SaveError::NotPermitted)
+        ));
+        assert!(matches!(
+            save(&mut store, &per_site, &[&id], EDITOR, NEWS, "Titel"),
+            Err(SaveError::Busy)
+        ));
+        assert!(store.page(SITE, NEWS).is_none());
+    }
+
+    #[test]
+    fn a_page_runs_one_chain_at_a_time() {
+        // ADR 0014, Nr. 5: a second save of the same page while its hooks run is refused at
+        // once, without a hook; only a user who may edit the page learns why
+        let mut host = host();
+        let looping = load(&mut host, "endless-loop").unwrap();
+        let quick = load(&mut host, "harmless").unwrap();
+        let host = Arc::new(host);
+        let reader: Arc<dyn ContentReader> = Arc::new(FixtureReader);
+        let slow = HookChain::new(Arc::clone(&host), vec![looping], Arc::clone(&reader)).unwrap();
+        let fast = HookChain::new(host, vec![quick], reader).unwrap();
+        let schema = schema();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut busy_store = store();
+            let mut other = store_editing_the_site();
+            let mut started = std::pin::pin!(save_page_with_hooks_in_memory(
+                &mut busy_store,
+                &slow,
+                &schema,
+                request("x")
+            ));
+            let pending = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(started.as_mut().poll(cx).is_pending())
+            })
+            .await;
+            assert!(pending, "the slow chain runs on its worker");
+            let same_page =
+                save_page_with_hooks_in_memory(&mut other, &fast, &schema, request("Titel")).await;
+            assert!(
+                matches!(same_page, Err(SaveError::PageBusy)),
+                "{same_page:?}"
+            );
+            let stranger = SaveRequest {
+                principal: CHIEF,
+                ..request("Titel")
+            };
+            let hidden = save_page_with_hooks_in_memory(&mut other, &fast, &schema, stranger).await;
+            assert!(matches!(hidden, Err(SaveError::NotPermitted)), "{hidden:?}");
+            let other_page = SaveRequest {
+                page: ROOT,
+                ..request("Titel")
+            };
+            save_page_with_hooks_in_memory(&mut other, &fast, &schema, other_page)
+                .await
+                .unwrap();
+            assert!(other.page(SITE, NEWS).is_none());
+        });
+    }
+
     #[test]
     fn patches_are_attributed_to_extension_and_field() {
         // review P0-10, L3: the audit names who changed what besides the editor
@@ -1312,9 +1622,12 @@ mod saving {
         let schema = schema();
         {
             // the future is ready at its first poll, before the looping hook could run
-            let future = std::pin::pin!(store.transaction_async(async |tx| {
-                save_page_with_hooks(tx, &chain, &schema, request("Titel")).await
-            }));
+            let future = std::pin::pin!(save_page_with_hooks_in_memory(
+                &mut store,
+                &chain,
+                &schema,
+                request("Titel")
+            ));
             let polled = future.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
             assert!(matches!(
                 polled,
@@ -1354,10 +1667,7 @@ mod saving {
             // handle while it is driven by the current-thread runtime (re-review T1)
             let saved = single.block_on(async {
                 let _guard = entered.then(|| multi.handle().enter());
-                store
-                    .transaction_async(async |tx| {
-                        save_page_with_hooks(tx, &chain, &schema, request("set-teaser")).await
-                    })
+                save_page_with_hooks_in_memory(&mut store, &chain, &schema, request("set-teaser"))
                     .await
             });
             assert!(saved.is_ok(), "entered multi-thread handle: {entered}");
@@ -1370,16 +1680,11 @@ mod saving {
     fn running_chains_are_limited_and_an_abandoned_chain_stops_early() {
         // security review P0-18, N1: a dropped save must not leave unbounded work behind
         let mut host = host_with(HostLimits::default().tighten_running_chains(1));
-        let looping = load(&mut host, "endless-loop").unwrap();
+        let looping = load_copies(&mut host, "endless-loop", crate::MAX_HOOKS, &all_writes());
         let quick = load(&mut host, "harmless").unwrap();
         let host = Arc::new(host);
         let reader: Arc<dyn ContentReader> = Arc::new(FixtureReader);
-        let slow = HookChain::new(
-            Arc::clone(&host),
-            vec![looping; crate::MAX_HOOKS],
-            Arc::clone(&reader),
-        )
-        .unwrap();
+        let slow = HookChain::new(Arc::clone(&host), looping, Arc::clone(&reader)).unwrap();
         let fast = HookChain::new(host, vec![quick], reader).unwrap();
         let schema = schema();
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1387,34 +1692,37 @@ mod saving {
             .enable_all()
             .build()
             .unwrap();
+        // the other saves are for another page, so the host's total refuses them, not the
+        // limit per page
+        let root = |title: &str| SaveRequest {
+            page: ROOT,
+            ..request(title)
+        };
         runtime.block_on(async {
             let mut busy_store = store();
-            let mut other = store();
+            let mut other = store_editing_the_site();
             {
-                let mut started = std::pin::pin!(busy_store.transaction_async(async |tx| {
-                    save_page_with_hooks(tx, &slow, &schema, request("x")).await
-                }));
+                let mut started = std::pin::pin!(save_page_with_hooks_in_memory(
+                    &mut busy_store,
+                    &slow,
+                    &schema,
+                    request("x")
+                ));
                 let first = std::future::poll_fn(|cx| {
                     std::task::Poll::Ready(started.as_mut().poll(cx).is_pending())
                 })
                 .await;
                 assert!(first, "the slow chain runs on its worker");
-                let refused = other
-                    .transaction_async(async |tx| {
-                        save_page_with_hooks(tx, &fast, &schema, request("Titel")).await
-                    })
-                    .await;
-                assert!(matches!(refused, Err(SaveError::Busy)));
+                let refused =
+                    save_page_with_hooks_in_memory(&mut other, &fast, &schema, root("Titel")).await;
+                assert!(matches!(refused, Err(SaveError::Busy)), "{refused:?}");
             }
             // abandoned: the worker keeps its permit until the running hook ends at its
             // deadline; then the slot is free again
             let abandoned_at = Instant::now();
             loop {
-                let saved = other
-                    .transaction_async(async |tx| {
-                        save_page_with_hooks(tx, &fast, &schema, request("Titel")).await
-                    })
-                    .await;
+                let saved =
+                    save_page_with_hooks_in_memory(&mut other, &fast, &schema, root("Titel")).await;
                 match saved {
                     Ok(_) => break,
                     Err(SaveError::Busy) => {
@@ -1428,7 +1736,7 @@ mod saving {
                 }
             }
             assert!(busy_store.page(SITE, NEWS).is_none());
-            assert_eq!(other.page(SITE, NEWS).unwrap().title().as_str(), "Titel");
+            assert_eq!(other.page(SITE, ROOT).unwrap().title().as_str(), "Titel");
         });
         assert_eq!(HostLimits::default().max_running_chains(), 64);
         assert_eq!(
@@ -1459,16 +1767,22 @@ mod saving {
         let checked = draft("set-teaser", "seite");
         let mut patched = input("set-teaser");
         let running = std::sync::atomic::AtomicBool::new(false);
-        let sources =
-            crate::pipeline::run_hooks(&host, &hooks, &context, &checked, &mut patched, &running)
-                .unwrap();
+        let sources = crate::pipeline::steps::run_hooks(
+            &host,
+            &hooks,
+            &context,
+            &checked,
+            &mut patched,
+            &running,
+        )
+        .unwrap();
         assert_eq!(patched.teaser.as_deref(), Some("Kurzfassung"));
         assert_eq!(sources.len(), 1);
 
         let mut untouched = input("set-teaser");
         let abandoned = std::sync::atomic::AtomicBool::new(true);
         assert!(matches!(
-            crate::pipeline::run_hooks(
+            crate::pipeline::steps::run_hooks(
                 &host,
                 &hooks,
                 &context,
@@ -1483,24 +1797,53 @@ mod saving {
 
     #[test]
     fn a_chain_is_limited_in_length() {
-        // security review P0-18, L2/H3: the chain bounds how long a save holds the site lock
-        // and how many audit sources it can produce
+        // security review P0-18, L2/H3: the chain bounds how long a save runs foreign code
         let mut host = host();
-        let id = load(&mut host, "harmless").unwrap();
+        let ids = load_copies(
+            &mut host,
+            "harmless",
+            crate::MAX_HOOKS.saturating_add(1),
+            &all_writes(),
+        );
         let host = Arc::new(host);
         let reader: Arc<dyn ContentReader> = Arc::new(FixtureReader);
-        let at_limit = vec![id.clone(); crate::MAX_HOOKS];
+        let at_limit = ids.iter().take(crate::MAX_HOOKS).cloned().collect();
         assert!(HookChain::new(Arc::clone(&host), at_limit, Arc::clone(&reader)).is_ok());
-        let over = vec![id; crate::MAX_HOOKS.saturating_add(1)];
         assert_eq!(
-            HookChain::new(host, over, reader).unwrap_err(),
-            crate::TooManyHooks
+            HookChain::new(host, ids, reader).unwrap_err(),
+            crate::ChainError::TooManyHooks
         );
-        assert_eq!(crate::TooManyHooks.to_string(), "too many hooks");
-        assert!(
-            crate::MAX_HOOKS.saturating_mul(PatchField::ALL.len())
-                <= bastioncms_keep::MAX_AUDIT_SOURCES
+        assert_eq!(
+            crate::ChainError::TooManyHooks.to_string(),
+            "too many hooks"
         );
+        // each field is changed at most once per save (`ConflictingPatches`), so a save has
+        // at most one audit source per field
+        assert!(PatchField::ALL.len() <= bastioncms_keep::MAX_AUDIT_SOURCES);
+    }
+
+    #[test]
+    fn a_chain_lists_every_extension_once() {
+        // review of the M1 fix, L2: a duplicate would fail every save at runtime
+        let mut host = host();
+        let id = load(&mut host, "harmless").unwrap();
+        let other = load(&mut host, "reader").unwrap();
+        let host = Arc::new(host);
+        let reader: Arc<dyn ContentReader> = Arc::new(FixtureReader);
+        assert_eq!(
+            HookChain::new(
+                Arc::clone(&host),
+                vec![id.clone(), other.clone(), id.clone()],
+                Arc::clone(&reader)
+            )
+            .unwrap_err(),
+            crate::ChainError::DuplicateHook
+        );
+        assert_eq!(
+            crate::ChainError::DuplicateHook.to_string(),
+            "hook listed twice"
+        );
+        assert!(HookChain::new(host, vec![id, other], reader).is_ok());
     }
 
     #[test]
@@ -1639,11 +1982,20 @@ mod saving {
         // every hook judges the same checked state, so both propose the title and the save
         // is refused instead of one silently winning (review P0-21, M1).
         let mut host = host();
-        let id = load(&mut host, "harmless").unwrap();
+        let [first, second] =
+            <[ExtensionId; 2]>::try_from(load_copies(&mut host, "harmless", 2, &all_writes()))
+                .unwrap();
         let host = Arc::new(host);
         let mut store = store();
         assert!(matches!(
-            save(&mut store, &host, &[&id, &id], EDITOR, NEWS, "set-title"),
+            save(
+                &mut store,
+                &host,
+                &[&first, &second],
+                EDITOR,
+                NEWS,
+                "set-title"
+            ),
             Err(SaveError::ConflictingPatches)
         ));
         assert!(store.page(SITE, NEWS).is_none());
@@ -1693,21 +2045,12 @@ mod saving {
             },
         );
         let chain = HookChain::new(Arc::clone(&host), vec![], Arc::new(FixtureReader)).unwrap();
-        let result = run(store.transaction_async(async |tx| {
-            save_page_with_hooks(
-                tx,
-                &chain,
-                &other_schema,
-                SaveRequest {
-                    principal: EDITOR,
-                    site: SITE,
-                    page: NEWS,
-                    input: input("Titel"),
-                    expected: None,
-                },
-            )
-            .await
-        }));
+        let result = run(save_page_with_hooks_in_memory(
+            &mut store,
+            &chain,
+            &other_schema,
+            request("Titel"),
+        ));
         assert!(matches!(
             result,
             Err(SaveError::Store(StoreError::StaleSchema))
@@ -1740,6 +2083,7 @@ mod saving_pg {
     const OPERATOR: PrincipalId = PrincipalId::new(1000);
 
     struct Setup {
+        admin: PgConnectOptions,
         operator: PgConnectOptions,
         backend: PgConnectOptions,
         delivery: PgConnectOptions,
@@ -1796,6 +2140,7 @@ mod saving_pg {
                 }
                 let as_role = |role: &str| admin.clone().username(role).password(&password);
                 Setup {
+                    admin: admin.clone(),
                     operator: as_role("bastion_setup"),
                     backend: as_role("bastion_backend"),
                     delivery: as_role("bastion_delivery"),
@@ -1842,13 +2187,7 @@ mod saving_pg {
             .unwrap();
         let store = PgContentStore::new(
             LocalPool::connect(setup.backend.clone(), 2).await.unwrap(),
-            PolicyEngine::new(
-                PolicyVersion::new(1),
-                vec![
-                    Grant::new::<CreatePage>(OPERATOR, Scope::Site(site)),
-                    Grant::new::<EditContent>(EDITOR, Scope::Page(site, NEWS)),
-                ],
-            ),
+            site_policy(site),
             schema(),
         );
         store
@@ -1861,6 +2200,17 @@ mod saving_pg {
             .await
             .unwrap();
         (site, store)
+    }
+
+    /// The operator may create pages, the editor may edit the news page.
+    fn site_policy(site: SiteId) -> PolicyEngine {
+        PolicyEngine::new(
+            PolicyVersion::new(1),
+            vec![
+                Grant::new::<CreatePage>(OPERATOR, Scope::Site(site)),
+                Grant::new::<EditContent>(EDITOR, Scope::Page(site, NEWS)),
+            ],
+        )
     }
 
     async fn stored(site: SiteId, page: PageId) -> Option<StoredPage> {
@@ -1885,29 +2235,25 @@ mod saving_pg {
         )
         .unwrap();
         let schema = schema();
-        store
-            .transaction(site, async |tx| {
-                save_page_with_hooks(
-                    tx,
-                    &chain,
-                    &schema,
-                    SaveRequest {
-                        principal,
-                        site,
-                        page,
-                        input: PageInput {
-                            title: title.to_owned(),
-                            slug: "seite".to_owned(),
-                            teaser: None,
-                            link: None,
-                            layout: "standard".to_owned(),
-                        },
-                        expected: expected.map(bastioncms_keep::Revision::from_stored),
-                    },
-                )
-                .await
-            })
-            .await
+        save_page_with_hooks(
+            store,
+            &chain,
+            &schema,
+            SaveRequest {
+                principal,
+                site,
+                page,
+                input: PageInput {
+                    title: title.to_owned(),
+                    slug: "seite".to_owned(),
+                    teaser: None,
+                    link: None,
+                    layout: "standard".to_owned(),
+                },
+                expected: expected.map(bastioncms_keep::Revision::from_stored),
+            },
+        )
+        .await
     }
 
     fn teaser_host() -> (Arc<ExtensionHost>, ExtensionId) {
@@ -1921,107 +2267,203 @@ mod saving_pg {
         (host, id)
     }
 
-    /// How long another write of the same site waits while a save runs a chain of `hooks`
-    /// copies of the extension `name` (P0-21: hooks inside the write transaction, ADR 0010
-    /// Nr. 4). Returns the wait, the whole hooked save and its result.
-    async fn blocked_during_hooks(
-        name: &str,
-        hooks: usize,
-    ) -> (
-        Duration,
-        Duration,
-        Result<bastioncms_keep::Revision, SaveError>,
-    ) {
-        let (site, store) = site().await;
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_hook_at_its_deadline_holds_no_connection_and_no_lock() {
+        // ADR 0014, Nr. 6: with a pool of one connection, another write of the site finishes
+        // while a hook runs to its deadline. Before ADR 0014 the hooks ran inside the write
+        // transaction and the other write waited for them (measured in P0-21). Ordering, not
+        // timing: the other write ends before the hooks do.
+        let (site, _) = site().await;
+        let store = PgContentStore::new(
+            LocalPool::connect(setup().await.backend.clone(), 1)
+                .await
+                .unwrap(),
+            site_policy(site),
+            schema(),
+        );
         let mut host = super::host();
-        let id = load(&mut host, name).unwrap();
-        let host = Arc::new(host);
-        let chain = vec![&id; hooks];
-        let observer = LocalPool::connect(setup().await.backend.clone(), 1)
+        let looping = load(&mut host, "endless-loop").unwrap();
+        let chain = HookChain::new(Arc::new(host), vec![looping], Arc::new(FixtureReader)).unwrap();
+        let schema = schema();
+        let request = SaveRequest {
+            principal: EDITOR,
+            site,
+            page: NEWS,
+            input: PageInput {
+                title: "x".to_owned(),
+                slug: "seite".to_owned(),
+                teaser: None,
+                link: None,
+                layout: "standard".to_owned(),
+            },
+            expected: None,
+        };
+        let runtime = crate::pipeline::steps::runtime().unwrap();
+        let prepared = store
+            .check(site, async |rx| {
+                crate::pipeline::steps::prepare(rx, &schema, &chain, runtime, request).await
+            })
             .await
             .unwrap();
-        let started = Instant::now();
-        let (hooked, (created, blocked, created_at)) = tokio::join!(
-            async {
-                let result = save(&store, &host, &chain, (site, EDITOR, NEWS), "x", None).await;
-                (result, started.elapsed())
-            },
-            async {
-                // wait until the hooked save holds the site lock (review P0-21, N5); a fixed
-                // head start could lose the race under load
-                while !site_lock_held(&observer).await {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-                let waiting = Instant::now();
-                let created = store
-                    .transaction(site, async |tx| {
-                        let auth = tx
-                            .authorize::<CreatePage>(OPERATOR, ResourceRef::Page(site, ROOT))
-                            .map_err(|_| StoreError::NotPermitted)?;
-                        tx.create_page(&auth, PageId::new(30)).await
-                    })
-                    .await;
-                (created, waiting.elapsed(), started.elapsed())
-            }
-        );
-        created.unwrap();
-        let (result, total) = hooked;
-        // ordering, not timing: the other write finished only after the hooked save
-        assert!(created_at >= total, "{created_at:?} < {total:?}");
-        (blocked, total, result)
+        // the hook runs on its worker once the save is polled (review of the rebuild, L2)
+        let mut hooks = std::pin::pin!(prepared.run_hooks());
+        let running =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(hooks.as_mut().poll(cx).is_pending()))
+                .await;
+        assert!(running, "the hook runs");
+        store
+            .transaction(site, async |tx| {
+                let auth = tx
+                    .authorize::<CreatePage>(OPERATOR, ResourceRef::Page(site, ROOT))
+                    .map_err(|_| StoreError::NotPermitted)?;
+                tx.create_page(&auth, PageId::new(30)).await
+            })
+            .await
+            .unwrap();
+        // the other write took the only connection and is done; the hook still runs
+        let still_running =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(hooks.as_mut().poll(cx).is_pending()))
+                .await;
+        assert!(still_running, "the hook ended before the other write");
+        assert!(matches!(
+            hooks.await,
+            Err(SaveError::Hook(CallError::Timeout))
+        ));
     }
 
-    /// Whether another session holds the row-share lock on the sites table that
-    /// `FOR NO KEY UPDATE` takes (catalog views only; readable by any role).
-    async fn site_lock_held(observer: &LocalPool) -> bool {
-        sqlx::query_scalar!(
-            r#"SELECT EXISTS (
-                 SELECT 1 FROM pg_catalog.pg_locks l
-                 JOIN pg_catalog.pg_class c ON c.oid = l.relation
-                 WHERE c.relname = 'sites' AND l.mode = 'RowShareLock'
-                   AND l.pid <> pg_catalog.pg_backend_pid()
-               ) AS "held!""#
+    #[test]
+    fn outside_a_tokio_runtime_nothing_runs_against_postgres() {
+        // as with the in-memory store: refused at the first poll, before any check
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (site, store) = runtime.block_on(site());
+        let mut host = super::host();
+        let looping = load(&mut host, "endless-loop").unwrap();
+        let chain = HookChain::new(Arc::new(host), vec![looping], Arc::new(FixtureReader)).unwrap();
+        let schema = schema();
+        let request = SaveRequest {
+            principal: EDITOR,
+            site,
+            page: NEWS,
+            input: PageInput {
+                title: "x".to_owned(),
+                slug: "seite".to_owned(),
+                teaser: None,
+                link: None,
+                layout: "standard".to_owned(),
+            },
+            expected: None,
+        };
+        {
+            let future = std::pin::pin!(save_page_with_hooks(&store, &chain, &schema, request));
+            let polled = future.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+            assert!(matches!(
+                polled,
+                std::task::Poll::Ready(Err(SaveError::Runtime))
+            ));
+        }
+        assert!(runtime.block_on(stored(site, NEWS)).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_conflict_before_the_hooks_runs_no_hook_and_writes_nothing() {
+        // ADR 0014, step 1, with PostgreSQL: the looping hook never starts
+        let (site, store) = site().await;
+        let mut host = super::host();
+        let looping = load(&mut host, "endless-loop").unwrap();
+        let host = Arc::new(host);
+        let first = save(&store, &host, &[], (site, EDITOR, NEWS), "erst", None)
+            .await
+            .unwrap();
+        let audit_before = audit_entries(site).await;
+        for outdated in [None, Some(first.get().saturating_add(1_000))] {
+            let started = Instant::now();
+            let result = save(
+                &store,
+                &host,
+                &[&looping],
+                (site, EDITOR, NEWS),
+                "x",
+                outdated,
+            )
+            .await;
+            assert!(
+                matches!(result, Err(SaveError::Store(StoreError::Conflict))),
+                "{result:?}"
+            );
+            assert!(started.elapsed() < HostLimits::default().call_deadline());
+        }
+        assert_eq!(audit_entries(site).await, audit_before);
+        assert_eq!(stored(site, NEWS).await.unwrap().title, "erst");
+        // and the save with the right revision names it as its base in the audit
+        save(
+            &store,
+            &host,
+            &[],
+            (site, EDITOR, NEWS),
+            "zweit",
+            Some(first.get()),
         )
-        .fetch_one(observer.pool())
+        .await
+        .unwrap();
+        assert_eq!(last_base_revision(site).await, Some(first.get()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn of_two_first_saves_exactly_one_wins() {
+        // ADR 0014: both start from "never saved"; the other one is refused (`PageBusy` while
+        // the first runs, `Conflict` after it), never silently overwritten
+        let (site, store) = site().await;
+        let host = Arc::new(super::host());
+        let (a, b) = tokio::join!(
+            save(&store, &host, &[], (site, EDITOR, NEWS), "a", None),
+            save(&store, &host, &[], (site, EDITOR, NEWS), "b", None)
+        );
+        let won = [&a, &b].iter().filter(|result| result.is_ok()).count();
+        assert_eq!(won, 1, "{a:?} {b:?}");
+        for result in [&a, &b] {
+            assert!(
+                matches!(
+                    result,
+                    Ok(_) | Err(SaveError::PageBusy | SaveError::Store(StoreError::Conflict))
+                ),
+                "{result:?}"
+            );
+        }
+        assert_eq!(audit_entries(site).await, 1);
+    }
+
+    /// Page saves in the audit of the site (as the superuser of the test database).
+    async fn audit_entries(site: SiteId) -> i64 {
+        let admin = sqlx::PgPool::connect_with(setup().await.admin.clone())
+            .await
+            .unwrap();
+        sqlx::query_scalar!(
+            r#"SELECT count(*) AS "count!" FROM bastion.audit
+               WHERE site_id = $1 AND action = 'save_page'"#,
+            i64::try_from(site.get()).unwrap()
+        )
+        .fetch_one(&admin)
         .await
         .unwrap()
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_hook_at_its_deadline_blocks_other_writes_of_the_site_today() {
-        // Measures today's behaviour (P0-21): the site lock is held while the hooks run, so
-        // another write of the site waits for them (ordering checked in
-        // `blocked_during_hooks`); a hook at its deadline ends the chain.
-        let deadline = HostLimits::default().call_deadline();
-        let (blocked, total, result) = blocked_during_hooks("endless-loop", 1).await;
-        assert!(matches!(result, Err(SaveError::Hook(CallError::Timeout))));
-        report("1 hook at its deadline", blocked, total);
-        assert!(
-            blocked <= deadline.saturating_add(Duration::from_millis(500)),
-            "{blocked:?}"
-        );
-        // a timeout ends the chain: 16 looping hooks block no longer than one
-        let (blocked, total, result) = blocked_during_hooks("endless-loop", crate::MAX_HOOKS).await;
-        assert!(matches!(result, Err(SaveError::Hook(CallError::Timeout))));
-        report("16 hooks, the first at its deadline", blocked, total);
-        assert!(
-            blocked <= deadline.saturating_add(Duration::from_millis(500)),
-            "{blocked:?}"
-        );
-        // the ordinary case: a full chain of quick hooks also holds the lock throughout
-        let (blocked, total, result) = blocked_during_hooks("harmless", crate::MAX_HOOKS).await;
-        result.unwrap();
-        report("16 quick hooks", blocked, total);
-    }
-
-    fn report(label: &str, blocked: Duration, total: Duration) {
-        use std::io::Write as _;
-        let _ = writeln!(
-            std::io::stderr(),
-            "P0-21: {label}: other write of the site waited {:.1} ms, hooked save {:.1} ms",
-            blocked.as_secs_f64() * 1000.0,
-            total.as_secs_f64() * 1000.0
-        );
+    async fn last_base_revision(site: SiteId) -> Option<u64> {
+        let admin = sqlx::PgPool::connect_with(setup().await.admin.clone())
+            .await
+            .unwrap();
+        sqlx::query_scalar!(
+            "SELECT base_revision FROM bastion.audit
+             WHERE site_id = $1 AND action = 'save_page' ORDER BY id DESC LIMIT 1",
+            i64::try_from(site.get()).unwrap()
+        )
+        .fetch_one(&admin)
+        .await
+        .unwrap()
+        .map(|base| u64::try_from(base).unwrap())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2117,33 +2559,29 @@ mod saving_pg {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_request_for_another_site_is_refused_in_both() {
-        // the transaction covers one site; a request naming another gets no token there
+        // a check covers one site; a request naming another gets no token there
         let (other, _) = site().await;
         let (site, store) = site().await;
         let (host, id) = teaser_host();
         let chain = HookChain::new(host, vec![id], Arc::new(FixtureReader)).unwrap();
         let schema = schema();
+        let request = SaveRequest {
+            principal: EDITOR,
+            site: other,
+            page: NEWS,
+            input: PageInput {
+                title: "set-teaser".to_owned(),
+                slug: "seite".to_owned(),
+                teaser: None,
+                link: None,
+                layout: "standard".to_owned(),
+            },
+            expected: None,
+        };
+        let runtime = crate::pipeline::steps::runtime().unwrap();
         let result = store
-            .transaction(site, async |tx| {
-                save_page_with_hooks(
-                    tx,
-                    &chain,
-                    &schema,
-                    SaveRequest {
-                        principal: EDITOR,
-                        site: other,
-                        page: NEWS,
-                        input: PageInput {
-                            title: "set-teaser".to_owned(),
-                            slug: "seite".to_owned(),
-                            teaser: None,
-                            link: None,
-                            layout: "standard".to_owned(),
-                        },
-                        expected: None,
-                    },
-                )
-                .await
+            .check(site, async |rx| {
+                crate::pipeline::steps::prepare(rx, &schema, &chain, runtime, request).await
             })
             .await;
         assert!(matches!(result, Err(SaveError::NotPermitted)));
