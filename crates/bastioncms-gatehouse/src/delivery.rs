@@ -97,13 +97,23 @@ impl<S: PageSource> Gatehouse<S> {
         self.ready.store(ready, Ordering::Relaxed);
     }
 
-    /// The router: health endpoints and pages.
+    /// The router of the public port: pages only. Health paths are not canonical page paths
+    /// and are refused there like any other (P0-22).
     pub fn router(self: Arc<Self>) -> Router {
+        Router::new()
+            .fallback(deliver::<S>)
+            .layer(DefaultBodyLimit::max(0))
+            .layer(axum::middleware::map_response(with_security_headers))
+            .with_state(self)
+    }
+
+    /// The router of the health port: startup, liveness and readiness, nothing else (404).
+    pub fn health_router(self: Arc<Self>) -> Router {
         Router::new()
             .route("/_health/startup", get(health_started))
             .route("/_health/live", get(health_started))
             .route("/_health/ready", get(health_ready::<S>))
-            .fallback(deliver::<S>)
+            .fallback(not_found)
             .layer(DefaultBodyLimit::max(0))
             // on every response, also those axum makes itself (405 of the health routes)
             .layer(axum::middleware::map_response(with_security_headers))
@@ -120,6 +130,10 @@ pub(crate) fn page_context(title: &str, teaser: Option<&str>) -> TemplateContext
         context = context.text("teaser", teaser);
     }
     context.flag("has_teaser", teaser.is_some())
+}
+
+async fn not_found() -> Response {
+    status(StatusCode::NOT_FOUND)
 }
 
 async fn health_started() -> Response {

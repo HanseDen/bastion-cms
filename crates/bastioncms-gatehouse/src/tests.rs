@@ -144,9 +144,28 @@ fn csp_has_no_inline_and_no_nonce() {
     assert!(!CSP.contains("unsafe-inline"));
     assert!(!CSP.contains("unsafe-eval"));
     assert!(!CSP.contains("nonce-"));
-    assert!(CSP.contains("default-src 'none'"));
-    assert!(CSP.contains("frame-ancestors 'none'"));
-    assert!(CSP.contains("base-uri 'none'"));
+}
+
+#[test]
+fn csp_allows_no_scripts_and_no_form_targets() {
+    // P0-22: delivery has neither scripts nor forms; every directive is checked on its own
+    let directives: Vec<&str> = CSP.split(';').map(str::trim).collect();
+    assert_eq!(
+        directives,
+        [
+            "default-src 'none'",
+            "img-src 'self'",
+            "style-src 'self'",
+            "font-src 'self'",
+            "base-uri 'none'",
+            "form-action 'none'",
+            "frame-ancestors 'none'",
+        ]
+    );
+    assert!(
+        !CSP.contains("script-src"),
+        "scripts fall back to default-src"
+    );
 }
 
 #[tokio::test]
@@ -263,7 +282,14 @@ async fn only_get_and_head_without_body() {
 
 #[tokio::test]
 async fn health_endpoints_report_startup_liveness_and_readiness() {
-    let (gatehouse, router) = app_with("x");
+    let (gatehouse, _) = app_with("x");
+    let router = Arc::clone(&gatehouse).health_router();
+    // the health port serves no pages and nothing else
+    for path in ["/", "/news", "/_health", "/_health/other"] {
+        let response = get(router.clone(), "example.local", path).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(body(response).await, "", "{path}");
+    }
     for path in ["/_health/startup", "/_health/live", "/_health/ready"] {
         let response = get(router.clone(), "any.host", path).await;
         assert_eq!(response.status(), StatusCode::NO_CONTENT, "{path}");
@@ -274,15 +300,25 @@ async fn health_endpoints_report_startup_liveness_and_readiness() {
     assert!(format!("{gatehouse:?}").contains("example.local"));
 }
 
+#[tokio::test]
+async fn health_paths_are_not_served_on_the_public_port() {
+    // P0-22: the public port serves pages only; health paths are not canonical there
+    for path in ["/_health/startup", "/_health/live", "/_health/ready"] {
+        let response = get(app(), "example.local", path).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(body(response).await, "", "{path}");
+    }
+}
+
 #[test]
 fn configuration_is_strict() {
-    let good = r#"{"listen": "127.0.0.1:8080", "database_url_file": "/run/secrets/db",
+    let good = r#"{"listen": "127.0.0.1:8080", "health_listen": "127.0.0.1:8081", "database_url_file": "/run/secrets/db",
                    "theme_dir": "/theme", "hosts": {"example.local": 1}}"#;
     let config = Config::parse(good).unwrap();
     assert_eq!(config.hosts.0.get("example.local"), Some(&1));
     for bad in [
-        r#"{"listen": "x", "database_url_file": "/x", "theme_dir": "/t", "hosts": {"a": 1}, "debug": true}"#,
-        r#"{"listen": "x", "database_url_file": "/x", "theme_dir": "/t"}"#,
+        r#"{"listen": "x", "health_listen": "y", "database_url_file": "/x", "theme_dir": "/t", "hosts": {"a": 1}, "debug": true}"#,
+        r#"{"listen": "x", "health_listen": "y", "database_url_file": "/x", "theme_dir": "/t"}"#,
         "[1, 2]",
         "",
     ] {
@@ -292,8 +328,47 @@ fn configuration_is_strict() {
             "{bad}"
         );
     }
+    // the health address is required and must not compete for the public port (P0-22)
+    let pair = |listen: &str, health: &str| {
+        format!(
+            r#"{{"listen": "{listen}", "health_listen": "{health}", "database_url_file": "/x", "theme_dir": "/t", "hosts": {{"a": 1}}}}"#
+        )
+    };
+    for (listen, health) in [
+        ("127.0.0.1:8080", "127.0.0.1:8080"),
+        ("0.0.0.0:8080", "127.0.0.1:8080"),
+        ("127.0.0.1:8080", "[::]:8080"),
+        ("localhost:8080", "localhost:8080"),
+    ] {
+        assert_eq!(
+            Config::parse(&pair(listen, health)).err(),
+            Some(ConfigError::Invalid),
+            "{listen} {health}"
+        );
+    }
+    for (listen, health) in [
+        ("127.0.0.1:0", "127.0.0.1:0"),
+        ("127.0.0.1:8080", "127.0.0.1:8081"),
+        ("127.0.0.1:8080", "10.0.0.1:8080"),
+        ("localhost:8080", "localhost:8081"),
+    ] {
+        assert!(
+            Config::parse(&pair(listen, health)).is_ok(),
+            "{listen} {health}"
+        );
+    }
+    for bad in [
+        r#"{"listen": "x", "database_url_file": "/x", "theme_dir": "/t", "hosts": {"a": 1}}"#,
+        r#"{"listen": "x", "health_listen": "x", "database_url_file": "/x", "theme_dir": "/t", "hosts": {"a": 1}}"#,
+    ] {
+        assert_eq!(
+            Config::parse(bad).err(),
+            Some(ConfigError::Invalid),
+            "{bad}"
+        );
+    }
     // duplicate hosts are refused, not silently overwritten (review P0-13, L3)
-    let duplicate = r#"{"listen": "x", "database_url_file": "/x", "theme_dir": "/t",
+    let duplicate = r#"{"listen": "x", "health_listen": "y", "database_url_file": "/x", "theme_dir": "/t",
                        "hosts": {"a.local": 1, "a.local": 2}}"#;
     assert_eq!(Config::parse(duplicate).err(), Some(ConfigError::Invalid));
     for hosts in [
@@ -304,7 +379,7 @@ fn configuration_is_strict() {
         r#"{"a.local": 18446744073709551615}"#,
     ] {
         let text = format!(
-            r#"{{"listen": "x", "database_url_file": "/x", "theme_dir": "/t", "hosts": {hosts}}}"#
+            r#"{{"listen": "x", "health_listen": "y", "database_url_file": "/x", "theme_dir": "/t", "hosts": {hosts}}}"#
         );
         assert_eq!(
             Config::parse(&text).err(),
@@ -340,10 +415,22 @@ async fn serves_until_shutdown_and_reports_not_ready_while_stopping() {
     let (gatehouse, _) = app_with("<p>{{ title }}</p>");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+    let health = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let health_address = health.local_addr().unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(serve(listener, Arc::clone(&gatehouse), async {
+    let server = tokio::spawn(serve(listener, health, Arc::clone(&gatehouse), async {
         drop(stopped.await);
     }));
+    let mut probe = tokio::net::TcpStream::connect(health_address)
+        .await
+        .unwrap();
+    probe
+        .write_all(b"GET /_health/ready HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut ready = String::new();
+    probe.read_to_string(&mut ready).await.unwrap();
+    assert!(ready.starts_with("HTTP/1.1 204"), "{ready}");
     let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
     stream
         .write_all(b"GET /news HTTP/1.1\r\nHost: example.local\r\nConnection: close\r\n\r\n")
@@ -366,6 +453,7 @@ async fn startup_fails_closed() {
     std::fs::write(dir.join("theme/page.html"), "<p>{{ title }}</p>").unwrap();
     let config = |theme: &str, secret: &str| Config {
         listen: "127.0.0.1:0".to_owned(),
+        health_listen: "127.0.0.1:0".to_owned(),
         database_url_file: dir.join(secret),
         theme_dir: dir.join(theme),
         hosts: HostTable([("example.local".to_owned(), 1)].into()),
@@ -411,12 +499,16 @@ async fn starts_with_a_local_database_and_stops_cleanly() {
     write_secret(&dir.join("db"), &format!("{url}\n"));
     let mut config = Config {
         listen: "127.0.0.1:0".to_owned(),
+        health_listen: "127.0.0.1:0".to_owned(),
         database_url_file: dir.join("db"),
         theme_dir: dir.join("theme"),
         hosts: HostTable([("example.local".to_owned(), 1)].into()),
     };
     assert_eq!(run(&config, async {}).await, Ok(()));
     config.listen = "not an address".to_owned();
+    assert_eq!(run(&config, async {}).await, Err(RunError::Serve));
+    config.listen = "127.0.0.1:0".to_owned();
+    config.health_listen = "not an address".to_owned();
     assert_eq!(run(&config, async {}).await, Err(RunError::Serve));
     drop(std::fs::remove_dir_all(&dir));
 }
@@ -489,9 +581,12 @@ async fn slow_lookups_time_out_and_overload_is_shed() {
 #[tokio::test]
 async fn every_response_carries_the_security_headers() {
     // Review P0-13, L2: also the 405 that axum makes for the health routes
+    let (gatehouse, _) = app_with("x");
+    let health = Arc::clone(&gatehouse).health_router();
     for method in [Method::POST, Method::PUT, Method::OPTIONS] {
         for path in ["/_health/startup", "/_health/live", "/_health/ready"] {
-            let response = app()
+            let response = health
+                .clone()
                 .oneshot(
                     Request::builder()
                         .method(method.clone())
@@ -526,6 +621,7 @@ async fn startup_refuses_a_page_template_that_cannot_render() {
     std::fs::create_dir_all(dir.join("theme")).unwrap();
     let config = Config {
         listen: "127.0.0.1:0".to_owned(),
+        health_listen: "127.0.0.1:0".to_owned(),
         database_url_file: dir.join("db"),
         theme_dir: dir.join("theme"),
         hosts: HostTable([("example.local".to_owned(), 1)].into()),
@@ -547,14 +643,13 @@ async fn startup_refuses_a_page_template_that_cannot_render() {
 
 #[test]
 fn host_tables_must_be_small_maps() {
-    let not_a_map =
-        r#"{"listen": "x", "database_url_file": "/x", "theme_dir": "/t", "hosts": [1]}"#;
+    let not_a_map = r#"{"listen": "x", "health_listen": "y", "database_url_file": "/x", "theme_dir": "/t", "hosts": [1]}"#;
     assert_eq!(Config::parse(not_a_map).err(), Some(ConfigError::Invalid));
     let many: Vec<String> = (0..=MAX_HOSTS)
         .map(|i| format!("\"h{i}.local\": 1"))
         .collect();
     let text = format!(
-        r#"{{"listen": "x", "database_url_file": "/x", "theme_dir": "/t", "hosts": {{{}}}}}"#,
+        r#"{{"listen": "x", "health_listen": "y", "database_url_file": "/x", "theme_dir": "/t", "hosts": {{{}}}}}"#,
         many.join(", ")
     );
     assert_eq!(Config::parse(&text).err(), Some(ConfigError::Invalid));
@@ -594,10 +689,18 @@ async fn serve_source<S: PageSource>(
 ) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+    let health = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(serve_with(listener, gatehouse, limits, async {
-        drop(stopped.await);
-    }));
+    let server = tokio::spawn(serve_with(
+        listener,
+        health,
+        gatehouse,
+        limits,
+        ConnectionLimits::health(),
+        async {
+            drop(stopped.await);
+        },
+    ));
     ((address, stop), server)
 }
 
@@ -700,6 +803,151 @@ async fn connections_beyond_the_limit_wait_until_one_closes() {
     drop(first);
     let response = read_response(&mut second).await;
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+}
+
+#[tokio::test]
+async fn health_answers_while_the_public_port_is_saturated() {
+    // P0-16, M1 / P0-22: probes must not fail (and restart the pod) under page load
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (gatehouse, _) = app_with("<p>{{ title }}</p>");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let health = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let health_address = health.local_addr().unwrap();
+    let (_stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(serve_with(
+        listener,
+        health,
+        gatehouse,
+        ConnectionLimits::new(Duration::from_secs(5), 1),
+        ConnectionLimits::health(),
+        async {
+            drop(stopped.await);
+        },
+    ));
+    // the only public connection is taken and idle
+    let _held = tokio::net::TcpStream::connect(address).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut probe = tokio::net::TcpStream::connect(health_address)
+        .await
+        .unwrap();
+    probe
+        .write_all(b"GET /_health/live HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut answer = String::new();
+    tokio::time::timeout(Duration::from_secs(2), probe.read_to_string(&mut answer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(answer.starts_with("HTTP/1.1 204"), "{answer}");
+}
+
+#[test]
+fn the_health_port_has_a_small_connection_limit() {
+    const {
+        assert!(MAX_HEALTH_CONNECTIONS < MAX_CONNECTIONS);
+        assert!(HEALTH_DEADLINE.as_millis() < CONNECTION_DEADLINE.as_millis());
+    };
+    assert_eq!(
+        ConnectionLimits::health().max_connections(),
+        MAX_HEALTH_CONNECTIONS
+    );
+}
+
+/// Serves `gatehouse` with the real health limits; returns page address, health address,
+/// stop switch and server task.
+async fn serve_with_health<S: PageSource>(
+    gatehouse: Arc<Gatehouse<S>>,
+    limits: ConnectionLimits,
+) -> (
+    std::net::SocketAddr,
+    std::net::SocketAddr,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<(), RunError>>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let health = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let health_address = health.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve_with(
+        listener,
+        health,
+        gatehouse,
+        limits,
+        ConnectionLimits::health(),
+        async {
+            drop(stopped.await);
+        },
+    ));
+    (address, health_address, stop, server)
+}
+
+/// Sends one probe to `path` on `address` and returns the status line.
+async fn probe(address: std::net::SocketAddr, path: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let request = format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.unwrap();
+    answer.lines().next().unwrap_or_default().to_owned()
+}
+
+#[tokio::test]
+async fn slow_clients_on_the_health_port_give_up_their_slots_quickly() {
+    // Review P0-22, M1: idle connections filling the health port must not hold back probes
+    // for the full connection deadline (liveness failures would restart the pod)
+    let (gatehouse, _) = app_with("<p>{{ title }}</p>");
+    let (_, health, _stop, _server) =
+        serve_with_health(gatehouse, ConnectionLimits::default()).await;
+    let mut idle = Vec::new();
+    for _ in 0..MAX_HEALTH_CONNECTIONS {
+        idle.push(tokio::net::TcpStream::connect(health).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = std::time::Instant::now();
+    let answer = tokio::time::timeout(
+        HEALTH_DEADLINE + Duration::from_secs(1),
+        probe(health, "/_health/live"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(answer, "HTTP/1.1 204 No Content");
+    assert!(started.elapsed() < HEALTH_DEADLINE + Duration::from_secs(1));
+    drop(idle);
+}
+
+#[tokio::test]
+async fn the_health_port_reports_not_ready_while_pages_drain() {
+    // Review P0-22, L1: during the drain the probes keep answering, with 503 for readiness;
+    // after it the health port closes too
+    use tokio::io::AsyncWriteExt;
+    let limits =
+        ConnectionLimits::new(CONNECTION_DEADLINE, 8).with_drain(Duration::from_millis(500));
+    let (address, health, stop, server) = serve_with_health(gatehouse_with(Hanging), limits).await;
+    assert_eq!(
+        probe(health, "/_health/ready").await,
+        "HTTP/1.1 204 No Content"
+    );
+    let mut page = tokio::net::TcpStream::connect(address).await.unwrap();
+    page.write_all(REQUEST).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    stop.send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        probe(health, "/_health/ready").await,
+        "HTTP/1.1 503 Service Unavailable"
+    );
+    assert_eq!(
+        probe(health, "/_health/live").await,
+        "HTTP/1.1 204 No Content"
+    );
+    let stopped = tokio::time::timeout(Duration::from_secs(2), server).await;
+    assert!(matches!(stopped, Ok(Ok(Ok(())))), "{stopped:?}");
+    assert!(tokio::net::TcpStream::connect(health).await.is_err());
+    drop(page);
 }
 
 #[test]

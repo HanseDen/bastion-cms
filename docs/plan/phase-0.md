@@ -972,7 +972,7 @@ führen zur Ablehnung; eine Änderung der Seite während des Hooks führt zu `Co
 stillem Überschreiben; eine Extension, die Eingaben außerhalb ihrer Capabilities deklariert,
 wird beim Laden abgelehnt; A7–A10 bleiben grün, in beiden Stores.
 
-### ☐ P0-22 Gatehouse härten
+### ☑ P0-22 Gatehouse härten
 
 **Ziel:** Health-Endpunkte auf einen eigenen Listener (`health_listen`), am öffentlichen Port
 nur Seiten; der Health-Listener hat eigene, kleine Grenzen und teilt das Verbindungslimit nicht
@@ -983,6 +983,19 @@ mit den Seiten (Befund M1 aus P0-16). CSP: `script-src` entfällt zugunsten von 
 ausgeschöpftes Verbindungslimit am öffentlichen Port lässt die Health-Probes weiter antworten;
 jede Antwort trägt die neue CSP, der Test prüft jede Direktive einzeln; Helm-Chart und
 `check-helm.sh` nutzen den neuen Port.
+
+**Ergebnis (2026-12-17):** Health-Endpunkte nur noch auf `health_listen` (Pflichtfeld; ein
+Wert, der um den Port von `listen` konkurriert, wird abgelehnt, Port 0 gilt als verschieden),
+eigener Listener mit höchstens 16 Verbindungen und 2 s Frist (`HEALTH_DEADLINE`); der
+öffentliche Port liefert nur Seiten. CSP ohne `script-src`, `form-action 'none'`. Helm-Chart:
+Port `health` (8081) nur für die Probes, Liveness mit `timeoutSeconds: 3`; `dev-env.sh` und
+`load-test.sh` nutzen 8081. Security-Review: M1 (wenige langsame Verbindungen blockieren die
+Probes bis zur vollen Frist und lösen Neustarts aus) behoben mit kurzer Frist und Test
+(Gegenprobe rot ohne Fix); L1 Test, dass der Health-Port während des Drains 503 meldet und
+danach schließt; L2 Kommentar; L3 offen: Probes kommen vom Knoten, das trägt nicht auf jeder
+CNI (Cilium mit Host-Firewall) – im k3d-Cluster prüfen (P0-16). Hinweis: Readiness zeigt keine
+Sättigung des Seiten-Ports und keine Datenbankstörung mehr; ohne offene Verbindungen endet der
+Drain sofort, ein `preStop`-Aufschub fehlt noch (P0-16).
 
 ### ☐ P0-23 Speichern bei großen Seitenbäumen messen
 

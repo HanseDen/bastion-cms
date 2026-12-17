@@ -21,6 +21,10 @@
 //!   the security headers of [`SECURITY_HEADERS`]. The CSP has no `unsafe-inline` and no nonce
 //!   (ADR 0004): the linter keeps inline scripts and styles out of templates, so there is
 //!   nothing to hash, and a cached response cannot carry a nonce.
+//! - Health endpoints answer on their own port ([`Config::health_listen`]) with their own small
+//!   connection limit ([`MAX_HEALTH_CONNECTIONS`]) and a short deadline
+//!   ([`HEALTH_DEADLINE`]); the public port serves pages only, so page
+//!   load cannot fail the probes and the probes are not reachable through the public service.
 //! - Errors are generic; details go to the log only.
 
 //!
@@ -39,7 +43,10 @@ mod routing;
 mod server;
 
 pub use config::{Config, ConfigError, HostTable, MAX_CONFIG_BYTES, MAX_HOSTS};
-pub use connection::{CONNECTION_DEADLINE, DRAIN_LIMIT, IN_FLIGHT_LIMIT, MAX_CONNECTIONS};
+pub use connection::{
+    CONNECTION_DEADLINE, DRAIN_LIMIT, HEALTH_DEADLINE, IN_FLIGHT_LIMIT, MAX_CONNECTIONS,
+    MAX_HEALTH_CONNECTIONS,
+};
 pub use delivery::{Gatehouse, MAX_CONCURRENT_PAGES, PageSource, REQUEST_TIMEOUT};
 pub use headers::{CSP, SECURITY_HEADERS};
 pub use routing::{MAX_PATH_BYTES, path_segments};

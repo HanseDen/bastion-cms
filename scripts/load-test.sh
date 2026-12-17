@@ -33,7 +33,7 @@ measure() {
   "$binary" "$config" >"$out/$variant.log" 2>&1 &
   pid=$!
   for _ in $(seq 1 50); do
-    curl -fsS -o /dev/null http://127.0.0.1:8080/_health/ready 2>/dev/null && break
+    curl -fsS -o /dev/null http://127.0.0.1:8081/_health/ready 2>/dev/null && break
     sleep 0.2
   done
   for concurrency in 1 16 64 256; do

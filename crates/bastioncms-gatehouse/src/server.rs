@@ -65,36 +65,58 @@ pub async fn run(
     let listener = tokio::net::TcpListener::bind(&config.listen)
         .await
         .map_err(|_| RunError::Serve)?;
+    let health = tokio::net::TcpListener::bind(&config.health_listen)
+        .await
+        .map_err(|_| RunError::Serve)?;
     let gatehouse = Arc::new(Gatehouse::new(&config.hosts, theme, PageReader::new(pool)));
-    serve(listener, gatehouse, shutdown).await
+    serve(listener, health, gatehouse, shutdown).await
 }
 
 fn sqlx_options(url: &str) -> Result<bastioncms_keep_read::PgConnectOptions, RunError> {
     url.parse().map_err(|_| RunError::Database)
 }
 
-/// Serves `gatehouse` on `listener` until `shutdown` completes, with the deadline and the
-/// connection limit of [`crate::CONNECTION_DEADLINE`] and [`crate::MAX_CONNECTIONS`].
+/// Serves the pages of `gatehouse` on `listener` and its health endpoints on `health` until
+/// `shutdown` completes, with the deadline and the connection limits of
+/// [`crate::CONNECTION_DEADLINE`], [`crate::MAX_CONNECTIONS`] and
+/// [`crate::MAX_HEALTH_CONNECTIONS`]. The health port keeps answering (not ready) while pages
+/// drain and closes when serving ends; if it fails, serving stops (fail closed, I12).
 ///
 /// # Errors
 ///
 /// [`RunError::Serve`].
 pub async fn serve<S: PageSource>(
     listener: tokio::net::TcpListener,
+    health: tokio::net::TcpListener,
     gatehouse: Arc<Gatehouse<S>>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), RunError> {
-    serve_with(listener, gatehouse, ConnectionLimits::default(), shutdown).await
+    serve_with(
+        listener,
+        health,
+        gatehouse,
+        ConnectionLimits::default(),
+        ConnectionLimits::health(),
+        shutdown,
+    )
+    .await
 }
 
 /// [`serve`] with tighter `limits` (tests).
 pub(crate) async fn serve_with<S: PageSource>(
     listener: tokio::net::TcpListener,
+    health: tokio::net::TcpListener,
     gatehouse: Arc<Gatehouse<S>>,
     limits: ConnectionLimits,
+    health_limits: ConnectionLimits,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), RunError> {
     gatehouse.set_ready(true);
+    let probes = axum::serve(
+        GuardedListener::new(health, health_limits),
+        Arc::clone(&gatehouse).health_router(),
+    )
+    .into_future();
     let router = Arc::clone(&gatehouse).router();
     let stopping = Arc::clone(&gatehouse);
     let signalled = Arc::new(tokio::sync::Notify::new());
@@ -119,6 +141,13 @@ pub(crate) async fn serve_with<S: PageSource>(
         () = drained => {
             tracing::warn!("drain limit reached, no longer waiting for open connections");
             Ok(())
+        }
+        // defensive: serving the probes does not end on its own (accept errors are retried);
+        // if it ever does, stop (fail closed). A broken health port otherwise shows as failing
+        // probes, and the kubelet restarts the pod (review P0-22, L2).
+        _ = probes => {
+            tracing::error!("health endpoints stopped");
+            Err(RunError::Serve)
         }
     }
 }

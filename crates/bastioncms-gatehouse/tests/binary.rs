@@ -43,7 +43,7 @@ mod binary {
         let config = dir.join("config.json");
         std::fs::write(
             &config,
-            r#"{"listen": "127.0.0.1:0", "database_url_file": "/nonexistent",
+            r#"{"listen": "127.0.0.1:0", "health_listen": "127.0.0.1:0", "database_url_file": "/nonexistent",
                 "theme_dir": "/nonexistent-theme", "hosts": {"example.local": 1}}"#,
         )
         .unwrap();
@@ -68,7 +68,7 @@ mod binary {
         std::fs::write(
             &config,
             format!(
-                r#"{{"listen": "127.0.0.1:0", "database_url_file": "{}",
+                r#"{{"listen": "127.0.0.1:0", "health_listen": "127.0.0.1:0", "database_url_file": "{}",
                     "theme_dir": "{}", "hosts": {{"example.local": 1}}}}"#,
                 dir.join("db").display(),
                 dir.join("theme").display()

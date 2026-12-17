@@ -4,10 +4,12 @@ use axum::body::Body;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 
-/// Content Security Policy of delivered pages: same-origin resources only, no inline code.
+/// Content Security Policy of delivered pages: images, styles and fonts from the same origin
+/// only; no scripts at all (`script-src` falls back to `default-src 'none'`) and no form
+/// targets, because delivery has neither (P0-22).
 pub const CSP: &str = "default-src 'none'; img-src 'self'; style-src 'self'; \
-                       font-src 'self'; script-src 'self'; base-uri 'none'; \
-                       form-action 'self'; frame-ancestors 'none'";
+                       font-src 'self'; base-uri 'none'; form-action 'none'; \
+                       frame-ancestors 'none'";
 
 /// Headers on every response.
 pub const SECURITY_HEADERS: [(&str, &str); 8] = [

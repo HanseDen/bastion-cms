@@ -44,6 +44,13 @@ use tokio::time::{Instant, Sleep};
 pub const CONNECTION_DEADLINE: Duration = Duration::from_secs(10);
 /// Most connections open at once.
 pub const MAX_CONNECTIONS: usize = 1024;
+/// Most connections open at once on the health listener: probes come from the kubelet only,
+/// so a small limit suffices and keeps the second port from adding load (P0-22).
+pub const MAX_HEALTH_CONNECTIONS: usize = 16;
+/// Deadline of a health connection: a probe is one short request, so slow clients on the
+/// health port give up their slot after this, long before the kubelet gives up on the probe
+/// (review P0-22, M1).
+pub const HEALTH_DEADLINE: Duration = Duration::from_secs(2);
 /// Time a request has from its complete head to the first response byte; longer than
 /// [`crate::REQUEST_TIMEOUT`], which bounds the handler itself.
 pub const IN_FLIGHT_LIMIT: Duration = Duration::from_secs(10);
@@ -68,6 +75,18 @@ impl Default for ConnectionLimits {
 }
 
 impl ConnectionLimits {
+    /// Limits of the health listener: [`HEALTH_DEADLINE`] and at most
+    /// [`MAX_HEALTH_CONNECTIONS`] connections.
+    pub(crate) fn health() -> Self {
+        Self::new(HEALTH_DEADLINE, MAX_HEALTH_CONNECTIONS)
+    }
+
+    /// Most connections open at once.
+    #[cfg(test)]
+    pub(crate) const fn max_connections(&self) -> usize {
+        self.max_connections
+    }
+
     /// Limits that can only be as loose as the defaults: a longer deadline or more
     /// connections than the defaults are cut down to them (invariant I9).
     pub(crate) fn new(deadline: Duration, max_connections: usize) -> Self {

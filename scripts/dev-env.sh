@@ -77,6 +77,7 @@ up() {
   write_file "$dir/gatehouse.json" "$(cat <<JSON
 {
   "listen": "127.0.0.1:8080",
+  "health_listen": "127.0.0.1:8081",
   "database_url_file": "$PWD/$dir/bastion_delivery-url",
   "theme_dir": "$PWD/deploy/theme",
   "hosts": { "demo.localhost": 1 }

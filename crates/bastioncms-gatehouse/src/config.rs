@@ -19,8 +19,12 @@ pub const MAX_HOSTS: usize = 1024;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// Address to listen on, e.g. `127.0.0.1:8080`.
+    /// Address to listen on for pages, e.g. `127.0.0.1:8080`.
     pub listen: String,
+    /// Address of the health endpoints, e.g. `0.0.0.0:8081`. Required and different from
+    /// [`Config::listen`]: probes get their own port, so page load cannot make them fail, and
+    /// the public port serves pages only (P0-22).
+    pub health_listen: String,
     /// File with the database URL (role `bastion_delivery`).
     pub database_url_file: PathBuf,
     /// Directory of the theme.
@@ -94,6 +98,9 @@ impl Config {
     /// [`ConfigError::Invalid`] or [`ConfigError::Hosts`].
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         let config: Self = serde_json::from_str(text).map_err(|_| ConfigError::Invalid)?;
+        if same_port(&config.listen, &config.health_listen) {
+            return Err(ConfigError::Invalid);
+        }
         let hosts = &config.hosts.0;
         let hosts_ok = !hosts.is_empty()
             && hosts.len() <= MAX_HOSTS
@@ -127,6 +134,24 @@ pub(crate) fn read_limited(path: &std::path::Path, max: u64) -> Option<String> {
         .read_to_string(&mut text)
         .ok()?;
     (u64::try_from(text.len()).ok()? <= max).then_some(text)
+}
+
+/// Whether two listen addresses would compete for the same port: the same port (other than 0,
+/// which picks a free one) on the same address or with one of them on all addresses. Names
+/// that are not socket addresses are compared as written; a conflict between them still makes
+/// binding fail at startup (fail closed).
+fn same_port(a: &str, b: &str) -> bool {
+    match (
+        a.parse::<std::net::SocketAddr>(),
+        b.parse::<std::net::SocketAddr>(),
+    ) {
+        (Ok(a), Ok(b)) => {
+            a.port() != 0
+                && a.port() == b.port()
+                && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
+        }
+        _ => a == b,
+    }
 }
 
 fn valid_host(host: &str) -> bool {

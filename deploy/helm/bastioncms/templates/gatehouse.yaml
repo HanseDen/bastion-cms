@@ -14,7 +14,7 @@ metadata:
     {{- include "bastioncms.labels" . | nindent 4 }}
 data:
   gatehouse.json: |
-    {{- dict "listen" "0.0.0.0:8080" "database_url_file" "/secrets/db/url" "theme_dir" "/theme" "hosts" .Values.gatehouse.hosts | toJson | nindent 4 }}
+    {{- dict "listen" "0.0.0.0:8080" "health_listen" "0.0.0.0:8081" "database_url_file" "/secrets/db/url" "theme_dir" "/theme" "hosts" .Values.gatehouse.hosts | toJson | nindent 4 }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -50,19 +50,28 @@ spec:
           ports:
             - name: http
               containerPort: 8080
+            # probes only; no Service and no NetworkPolicy opens this port (P0-22). Probes
+            # come from the kubelet on the node, which NetworkPolicy does not block on common
+            # CNIs (k3s/kube-router, Calico); with a host firewall (e.g. Cilium) allow it there.
+            - name: health
+              containerPort: 8081
           securityContext:
             {{- include "bastioncms.containerSecurity" . | nindent 12 }}
           resources:
             {{- toYaml .Values.gatehouse.resources | nindent 12 }}
           startupProbe:
-            httpGet: { path: /_health/startup, port: http }
+            httpGet: { path: /_health/startup, port: health }
             periodSeconds: 1
             failureThreshold: 30
           livenessProbe:
-            httpGet: { path: /_health/live, port: http }
+            httpGet: { path: /_health/live, port: health }
             periodSeconds: 10
+            # longer than HEALTH_DEADLINE (2 s), so a probe queued behind slow clients still
+            # gets an answer (review P0-22, M1)
+            timeoutSeconds: 3
+            failureThreshold: 3
           readinessProbe:
-            httpGet: { path: /_health/ready, port: http }
+            httpGet: { path: /_health/ready, port: health }
             periodSeconds: 2
           volumeMounts:
             - { name: config, mountPath: /config, readOnly: true }
