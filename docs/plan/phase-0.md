@@ -1000,10 +1000,14 @@ Rückmeldung (2026-12-17):
 
 - **Frische:** 24 h Weiterliefern und 5 min „frisch beim Annehmen“ angenommen.
 - **Speicher:** nur S3. Standard ist ein mitgeliefertes SeaweedFS, nur im Cluster
-  erreichbar, mit eigener NetworkPolicy und anonymem Lesen ohne Auflisten; Gatehouse liest
-  direkt.
-  - Option: externes S3 über einen kleinen Snapshot-Dienst, der den Lese-Schlüssel hält.
+  erreichbar, mit eigener NetworkPolicy; externes S3 ist eine Option.
   - Das Register bleibt in PostgreSQL.
+  - Security-Review zu Nr. 12 eingearbeitet:
+    - Gatehouse liest immer über den Snapshot-Dienst, SeaweedFS hat keinen anonymen Zugriff;
+    - die internen Ports von SeaweedFS lauschen nur lokal und verlangen JWT;
+    - getrennte Buckets und Schlüssel für Signierer, Worker und Aufräumen;
+    - Pods ohne erreichbaren Speicher bleiben not-ready;
+    - der HTTP-Client ist eng begrenzt.
 
 Offen (siehe ADR): Signierer, Komprimierung (Abhängigkeit), Laden bei Bedarf, Abfrageintervall,
 Assets, Rückfall-Variante, Replikas des mitgelieferten Speichers.
