@@ -1,47 +1,47 @@
-# Sicherheitsrichtlinie
+# Security Policy
 
-BastionCMS befindet sich in Phase 0 (Beweis der These) und ist **nicht für den
-Produktivbetrieb** gedacht. Sicherheitsmeldungen sind trotzdem ausdrücklich willkommen:
-Das Ziel des Projekts ist, ganze Klassen von Lücken architektonisch auszuschließen.
-Jeder Befund, der das widerlegt, ist wertvoll.
+BastionCMS is in phase 0 (testing the core idea) and is **not meant for production use**.
+Security reports are explicitly welcome all the same: the project explores whether whole
+classes of vulnerabilities can be ruled out by architecture, and every finding that shows
+where this fails is valuable.
 
-## Unterstützte Versionen
+## Supported versions
 
-| Version | Sicherheitsupdates |
+| Version | Security updates |
 | --- | --- |
-| `main` (Phase 0) | ja, nach bestem Bemühen |
-| ältere Commits | nein |
+| `main` (phase 0) | yes, best effort |
+| older commits | no |
 
-Sobald es Releases gibt, gelten die Patch-Ziele aus `docs/architecture.md`
-(Abschnitt „Schwachstellen in Abhängigkeiten und Patch-Geschwindigkeit“).
+Once there are releases, the patch targets from `docs/architecture.md` apply (section
+"Schwachstellen in Abhängigkeiten und Patch-Geschwindigkeit").
 
-## Schwachstellen melden
+## Reporting a vulnerability
 
-**Bitte keine öffentlichen Issues, Pull Requests oder Diskussionen für Sicherheitslücken.**
+**Please do not use public issues, pull requests or discussions for vulnerabilities.**
 
-Melde Schwachstellen vertraulich über GitHub
+Report vulnerabilities privately via GitHub
 [Private Vulnerability Reporting](../../security/advisories/new)
-(Reiter „Security“ → „Report a vulnerability“).
+(tab "Security" → "Report a vulnerability").
 
-Hilfreich sind:
+Helpful information:
 
-- betroffener Commit bzw. Version und betroffene Komponente (z. B. Warden, Portcullis, Casemate),
-- welche Sicherheits-Invariante (I1–I14 in `CLAUDE.md`) verletzt wird, falls bekannt,
-- Schritte zur Reproduktion, idealerweise als fehlschlagender Test,
-- erwartete und tatsächliche Auswirkung.
+- affected commit or version and component (e.g. Warden, Portcullis, Casemate),
+- which security invariant (I1–I14 in `CLAUDE.md`) is violated, if known,
+- steps to reproduce, ideally as a failing test,
+- expected and actual impact.
 
-## Ablauf
+## Process
 
-1. Eingangsbestätigung innerhalb von 72 Stunden.
-2. Bewertung und gemeinsame Abstimmung des Schweregrads.
-3. Fix mit Regressionstest (Negativtest), bei Bedarf ein ADR.
-4. Koordinierte Veröffentlichung als GitHub Security Advisory, Ziel spätestens 90 Tage nach
-   der Meldung oder sobald ein Fix verfügbar ist. Meldende werden auf Wunsch genannt.
+1. Acknowledgement within 72 hours.
+2. Assessment and agreement on the severity together with you.
+3. Fix with a regression test (negative test), and an ADR if needed.
+4. Coordinated disclosure as a GitHub Security Advisory, at the latest 90 days after the
+   report or as soon as a fix is available. Reporters are credited if they wish.
 
-Ein Bug-Bounty-Programm gibt es derzeit nicht.
+There is currently no bug bounty program.
 
-## Geltungsbereich
+## Scope
 
-Im Geltungsbereich ist der Code in diesem Repository einschließlich der Guardrails
-(`scripts/`, `deny.toml`, `.claude/`). Das Bedrohungsmodell steht in `docs/architecture.md`.
-Lücken in Abhängigkeiten melde bitte zusätzlich beim jeweiligen Projekt bzw. bei RustSec.
+In scope is the code in this repository, including the guardrails (`scripts/`, `deny.toml`,
+`.claude/`). The threat model is described in `docs/architecture.md`. Please also report
+vulnerabilities in dependencies to the respective project or to RustSec.

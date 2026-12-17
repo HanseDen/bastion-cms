@@ -1,14 +1,14 @@
-# Verhaltenskodex
+# Code of Conduct
 
-BastionCMS übernimmt den [Contributor Covenant, Version 2.1](https://www.contributor-covenant.org/version/2/1/code_of_conduct/)
-als Verhaltenskodex für alle Projekträume (Issues, Pull Requests, Diskussionen und
-sonstige Kanäle des Projekts).
+BastionCMS adopts the [Contributor Covenant, version 2.1](https://www.contributor-covenant.org/version/2/1/code_of_conduct/)
+as the code of conduct for all project spaces (issues, pull requests, discussions and other
+channels of the project).
 
-Kurz gefasst: respektvoll und konstruktiv bleiben, Kritik an Code und Ideen statt an
-Personen, keine Belästigung, keine Diskriminierung.
+In short: stay respectful and constructive, criticise code and ideas rather than people, no
+harassment, no discrimination.
 
-## Meldungen
+## Reporting
 
-Verstöße können vertraulich an die Maintainer gemeldet werden: **(Kontakt vor der
-Veröffentlichung eintragen)**. Meldungen werden vertraulich behandelt und nach den
-Durchsetzungsrichtlinien des Contributor Covenant bearbeitet.
+Violations can be reported confidentially to the maintainers: **(add contact before
+publication)**. Reports are treated confidentially and handled according to the enforcement
+guidelines of the Contributor Covenant.

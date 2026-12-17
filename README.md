@@ -91,6 +91,11 @@ scripts/dev-env.sh up                 # local environment (PostgreSQL, Valkey, d
 Hooks and permissions protect against mistakes; they are not a hard security boundary. The
 actual safeguards are the compiler, the tests and human review.
 
+## Acknowledgements
+
+Thanks to [ndrstmr](https://github.com/ndrstmr) for two detailed external reviews of the
+concept in December 2026; their findings shaped the remaining tasks of phase 0.
+
 ## Contributing and reporting vulnerabilities
 
 Contributions are welcome, see [`CONTRIBUTING.md`](CONTRIBUTING.md) (DCO sign-off required).

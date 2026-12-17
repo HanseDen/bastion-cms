@@ -1,22 +1,22 @@
-## Was ändert sich?
+## What changes?
 
-<!-- Kurz beschreiben; Aufgabe aus docs/plan/ bzw. Issue verlinken. -->
+<!-- Describe briefly; link the task from docs/plan/ or the issue. -->
 
-## Geänderter Code an Vertrauensgrenzen
+## Changed code at trust boundaries
 
-<!-- Warden, Portcullis, Keep, Casemate, Render, Cache, Authentifizierung, HTTP-Handler.
-     Dateien und Funktionen auflisten, damit Reviewer gezielt lesen können. "keine" ist erlaubt. -->
+<!-- Warden, Portcullis, Keep, Casemate, Render, Cache, authentication, HTTP handlers.
+     List files and functions so reviewers can read them specifically. "none" is allowed. -->
 
-## Checkliste
+## Checklist
 
-- [ ] `scripts/verify.sh` ist grün
-- [ ] Tests für jede Änderung (positiv und negativ); Regressionstest für jeden behobenen Fehler
-- [ ] Negativtests für jede neue Fähigkeit, `compile_fail`-Doctests für Typ-Garantien
-- [ ] Testabdeckung nicht gesunken (`scripts/check-coverage.sh`), Baseline ggf. angehoben
-- [ ] Keine neuen Abhängigkeiten ohne Abstimmung im Issue
-- [ ] Keine abgeschwächten Lints, kein `unsafe`, keine ignorierten Tests
-- [ ] Öffentliche Items dokumentiert, inkl. `# Security`-Abschnitt
-- [ ] Architekturänderung? Dann ADR in `docs/adr/`
-- [ ] Alle Commits haben ein `Signed-off-by` (DCO, siehe `CONTRIBUTING.md`)
+- [ ] `scripts/verify.sh` is green
+- [ ] Tests for every change (positive and negative); regression test for every fixed bug
+- [ ] Negative tests for every new capability, `compile_fail` doctests for type guarantees
+- [ ] Test coverage has not dropped (`scripts/check-coverage.sh`), baseline raised if needed
+- [ ] No new dependencies without agreement in an issue
+- [ ] No weakened lints, no `unsafe`, no ignored tests
+- [ ] Public items documented, including a `# Security` section
+- [ ] Architecture change? Then an ADR in `docs/adr/`
+- [ ] Every commit has a `Signed-off-by` (DCO, see `CONTRIBUTING.md`)
 
-<!-- Sicherheitslücken bitte NICHT hier melden, sondern über SECURITY.md. -->
+<!-- Please do NOT report vulnerabilities here; see SECURITY.md. -->

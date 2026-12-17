@@ -923,7 +923,8 @@ P0-15 bleibt offen, bis P0-16 und P0-17 abgeschlossen sind.
 
 ## Nachträge aus den externen Einschätzungen (2026-12-17)
 
-Zwei externe Einschätzungen des Konzepts (Stand des Repositorys 2026-12-08) und die Recherche
+Zwei externe Einschätzungen des Konzepts von [ndrstmr](https://github.com/ndrstmr) (Stand des
+Repositorys 2026-12-08; vielen Dank) und die Recherche
 `docs/recherche/aem-und-shopify-functions.md` ergeben neue Aufgaben, die noch in Phase 0
 gehören, weil sie P0-16, P0-17 und das Ergebnis von P0-18 verändern können.
 
@@ -937,7 +938,7 @@ gehören, weil sie P0-16, P0-17 und das Ergebnis von P0-18 verändern können.
 | Flächenregister | ja als Vorschlag (P0-25); Guardrail, Umsetzung durch den Menschen |
 
 Reihenfolge: P0-22 → P0-23 → P0-21 → P0-20 → P0-24 → P0-25, danach der Rest von P0-16, P0-17
-und P0-15. Die Nummern der ADR-Vorschläge aus den Einschätzungen (0010–0016) sind hier schon
+und P0-15. P0-26 und P0-27 (2026-12-17) warten auf Entscheidungen, siehe dort. Die Nummern der ADR-Vorschläge aus den Einschätzungen (0010–0016) sind hier schon
 anders belegt; neue ADRs bekommen die nächste freie Nummer.
 
 ### ☐ P0-20 Signierte Snapshots: ADR-Entwurf und Messung
@@ -1030,6 +1031,42 @@ der nicht im Register steht. Dazu der Wechsel von der Sperrliste zur Freigabelis
 **Abnahme:** Vorschlag mit Dateiformaten, Skriptentwurf und Fällen für
 `scripts/test-guards.sh` im Chat; der heutige Stand als Inhalt des Registers. Umsetzung durch
 den Menschen (Guardrail).
+
+### ☐ P0-26 Maschinenlesbarer Gesundheitsstatus (Vorschlag)
+
+**Ziel:** `/_health/status` nur auf dem Health-Port: Zustand je Prüfung (Datenbank erreichbar
+und Antwortzeit, Theme geladen, Auslastung der Verbindungen und Seiten-Permits, Drain) im Format
+`application/health+json` nach dem Internet-Draft „Health Check Response Format for HTTP APIs“
+(kein RFC; Alternative: Kubernetes-Stil `/livez`/`/readyz` mit `?verbose`). Jedes Binary meldet
+nur sich selbst; Zusammenführen ist Aufgabe des Monitorings, nie eines Dienstes, der dafür in
+andere Zonen verbinden müsste. Die Prüfungen laufen im Hintergrund in festem Takt, eine Anfrage
+liest nur das letzte Ergebnis (keine Datenbankabfrage je Anfrage). Liveness hängt nie an der
+Datenbank.
+
+**Abnahme:** Antwort ohne Versionen von Abhängigkeiten, Hostnamen, Adressen, Fehlertexte oder
+Konfigurationswerte (Test prüft die genaue Feldmenge); feste Größe; viele Anfragen erzeugen keine
+zusätzliche Datenbanklast; am öffentlichen Port nicht erreichbar; Status `fail`, wenn eine
+Prüfung ausbleibt (fail closed). Offen: welche Felder, ob eine Version (Commit) enthalten sein
+soll.
+
+### ☐ P0-27 Nur UTF-8 an allen Grenzen (Vorschlag)
+
+**Ziel:** Zeichensatzumwandlung ist eine bekannte Fehlerquelle (falsch erkannte
+Mehrbytefolgen, Überlänge nach der Umwandlung, Mehrdeutigkeiten beim Quoting). BastionCMS
+nimmt deshalb überall nur UTF-8 an und wandelt nirgends um. Heute schon erfüllt: Eingaben sind
+Rust-`String` (immer gültiges UTF-8) aus JSON; Gatehouse akzeptiert nur ASCII in Pfad und Host
+und liefert `charset=utf-8`. Offen:
+- **Datenbank:** beim Start und in der Migration prüfen, dass `server_encoding` und
+  `client_encoding` `UTF8` sind, sonst Abbruch (fail closed); ohne neue Abhängigkeit.
+- **Casemate:** Komponenten ablehnen, deren kanonische Optionen eine andere Kodierung als UTF-8
+  verlangen (`utf16`, `latin1+utf16`); dann wandelt wasmtime zwischen Gast und Host nie um. Heute
+  liest der Host Gast-Zeichenketten über `WasmStr::to_str`, das solche Kodierungen umwandelt.
+  Braucht voraussichtlich `wasmparser` als direkte Abhängigkeit (schon transitiv über wasmtime im
+  `Cargo.lock`); Freigabe nötig.
+
+**Abnahme:** Datenbank mit anderer Kodierung: Start und Migration brechen ab (Test); Komponente
+mit `string-encoding=utf16` bzw. `latin1+utf16` wird beim Laden abgelehnt, mit UTF-8 geladen
+(Test-Extensions für beide Fälle).
 
 ---
 
