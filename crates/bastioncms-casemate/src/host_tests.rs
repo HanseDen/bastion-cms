@@ -1731,6 +1731,109 @@ mod saving_pg {
         (host, id)
     }
 
+    /// How long another write of the same site waits while a save runs a chain of `hooks`
+    /// copies of the extension `name` (P0-21: hooks inside the write transaction, ADR 0010
+    /// Nr. 4). Returns the wait, the whole hooked save and its result.
+    async fn blocked_during_hooks(
+        name: &str,
+        hooks: usize,
+    ) -> (
+        Duration,
+        Duration,
+        Result<bastioncms_keep::Revision, SaveError>,
+    ) {
+        let (site, store) = site().await;
+        let mut host = super::host();
+        let id = load(&mut host, name).unwrap();
+        let host = Arc::new(host);
+        let chain = vec![&id; hooks];
+        let observer = LocalPool::connect(setup().await.backend.clone(), 1)
+            .await
+            .unwrap();
+        let started = Instant::now();
+        let (hooked, (created, blocked, created_at)) = tokio::join!(
+            async {
+                let result = save(&store, &host, &chain, (site, EDITOR, NEWS), "x", None).await;
+                (result, started.elapsed())
+            },
+            async {
+                // wait until the hooked save holds the site lock (review P0-21, N5); a fixed
+                // head start could lose the race under load
+                while !site_lock_held(&observer).await {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                let waiting = Instant::now();
+                let created = store
+                    .transaction(site, async |tx| {
+                        let auth = tx
+                            .authorize::<CreatePage>(OPERATOR, ResourceRef::Page(site, ROOT))
+                            .map_err(|_| StoreError::NotPermitted)?;
+                        tx.create_page(&auth, PageId::new(30)).await
+                    })
+                    .await;
+                (created, waiting.elapsed(), started.elapsed())
+            }
+        );
+        created.unwrap();
+        let (result, total) = hooked;
+        // ordering, not timing: the other write finished only after the hooked save
+        assert!(created_at >= total, "{created_at:?} < {total:?}");
+        (blocked, total, result)
+    }
+
+    /// Whether another session holds the row-share lock on the sites table that
+    /// `FOR NO KEY UPDATE` takes (catalog views only; readable by any role).
+    async fn site_lock_held(observer: &LocalPool) -> bool {
+        sqlx::query_scalar!(
+            r#"SELECT EXISTS (
+                 SELECT 1 FROM pg_catalog.pg_locks l
+                 JOIN pg_catalog.pg_class c ON c.oid = l.relation
+                 WHERE c.relname = 'sites' AND l.mode = 'RowShareLock'
+                   AND l.pid <> pg_catalog.pg_backend_pid()
+               ) AS "held!""#
+        )
+        .fetch_one(observer.pool())
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_hook_at_its_deadline_blocks_other_writes_of_the_site_today() {
+        // Measures today's behaviour (P0-21): the site lock is held while the hooks run, so
+        // another write of the site waits for them (ordering checked in
+        // `blocked_during_hooks`); a hook at its deadline ends the chain.
+        let deadline = HostLimits::default().call_deadline();
+        let (blocked, total, result) = blocked_during_hooks("endless-loop", 1).await;
+        assert!(matches!(result, Err(SaveError::Hook(CallError::Timeout))));
+        report("1 hook at its deadline", blocked, total);
+        assert!(
+            blocked <= deadline.saturating_add(Duration::from_millis(500)),
+            "{blocked:?}"
+        );
+        // a timeout ends the chain: 16 looping hooks block no longer than one
+        let (blocked, total, result) = blocked_during_hooks("endless-loop", crate::MAX_HOOKS).await;
+        assert!(matches!(result, Err(SaveError::Hook(CallError::Timeout))));
+        report("16 hooks, the first at its deadline", blocked, total);
+        assert!(
+            blocked <= deadline.saturating_add(Duration::from_millis(500)),
+            "{blocked:?}"
+        );
+        // the ordinary case: a full chain of quick hooks also holds the lock throughout
+        let (blocked, total, result) = blocked_during_hooks("harmless", crate::MAX_HOOKS).await;
+        result.unwrap();
+        report("16 quick hooks", blocked, total);
+    }
+
+    fn report(label: &str, blocked: Duration, total: Duration) {
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "P0-21: {label}: other write of the site waited {:.1} ms, hooked save {:.1} ms",
+            blocked.as_secs_f64() * 1000.0,
+            total.as_secs_f64() * 1000.0
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn accepted_and_enriched_saves_are_stored() {
         let (site, store) = site().await;

@@ -977,7 +977,7 @@ Kosten der Trennung.
 Sichtbarkeit (ADR 0002); ADR-Entwurf mit Messwerten, Sicherheitsfolgen und verworfenen
 Alternativen; keine Änderung am Verhalten von Gatehouse.
 
-### ☐ P0-21 Hooks außerhalb der Schreibtransaktion (Neubewertung ADR 0010)
+### ◐ P0-21 Hooks außerhalb der Schreibtransaktion (Neubewertung ADR 0010)
 
 **Randbedingung (Review der Rückgabeprüfung, 2026-12-17):** Falls Sperren über Advisory Locks
 gebaut werden, nur auf Transaktionsebene (`pg_advisory_xact_lock`), oder die Rückgabeprüfung in
@@ -996,6 +996,19 @@ Frist blockiert keinen anderen Schreibvorgang der Site; entzogene Rechte währen
 führen zur Ablehnung; eine Änderung der Seite während des Hooks führt zu `Conflict`, nie zu
 stillem Überschreiben; eine Extension, die Eingaben außerhalb ihrer Capabilities deklariert,
 wird beim Laden abgelehnt; A7–A10 bleiben grün, in beiden Stores.
+
+**Stand (2026-12-17):** Messung als Test in Casemate
+(`a_hook_at_its_deadline_blocks_other_writes_of_the_site_today`, PostgreSQL; wartet, bis die
+Sperre gehalten wird, und prüft die Reihenfolge): Ein Hook an seiner Frist (100 ms) hält die
+Sperre der Site 98–102 ms, ein anderer Schreibvorgang der Site endet erst danach; ein Timeout
+beendet die Kette; 16 schnelle Hooks halten sie 3–5 ms. Schlimmster Fall gerechnet, nicht
+gemessen: 16 Hooks knapp unter der Frist, 1,6 s. ADR-Entwurf
+`docs/adr/0014-hooks-ausserhalb-der-transaktion.md` (vorgeschlagen), Security-Review
+eingearbeitet (M1–M4, N1–N5, H1–H7). **Befund im heutigen Code (M1):** Hooks bekommen die rohe
+Eingabe, die Firewall normalisiert erst danach; ein prüfender Hook lässt sich so umgehen (NFD
+statt NFC), und Hooks sehen ungeprüfte Patches früherer Hooks. **Offen, Entscheidung nötig:**
+Annahme von ADR 0014, deklarierbare Eingaben in Phase 0, Verhalten bei `Conflict` nach den
+Hooks, M1 vor oder mit dem Umbau beheben. Umbau erst nach Annahme.
 
 ### ☑ P0-22 Gatehouse härten
 
