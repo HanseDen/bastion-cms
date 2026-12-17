@@ -1068,8 +1068,8 @@ und liefert `charset=utf-8`. Offen:
 mit `string-encoding=utf16` bzw. `latin1+utf16` wird beim Laden abgelehnt, mit UTF-8 geladen
 (Test-Extensions für beide Fälle).
 
-**Neue Abhängigkeit (zur Freigabe, Stand 2026-12-17):** `wasmparser` 0.263.0, nur in
-`bastioncms-casemate`.
+**Neue Abhängigkeit (freigegeben 2026-12-17 durch den Maintainer; Eintrag in
+`deps-allowlist.txt` durch den Menschen):** `wasmparser` 0.263.0, nur in `bastioncms-casemate`.
 - Zweck: den Canonical-Abschnitt der Komponente lesen (`CanonicalOption::UTF8`, `UTF16`,
   `CompactUTF16`) und alles außer UTF-8 ablehnen. Geprüft wird nach Signatur und Kompilieren,
   also nur an signierten, von wasmtime schon validierten Komponenten.
