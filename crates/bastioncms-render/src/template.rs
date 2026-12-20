@@ -103,7 +103,7 @@ impl ThemeLimits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TemplateError {
-    /// A name is not `[a-z0-9_-]` segments separated by `/`, with an optional extension.
+    /// A name is not `[a-z0-9_-]` segments separated by `/` ending in `.html`.
     InvalidName,
     /// A template is larger than allowed.
     TooLarge,
@@ -277,9 +277,10 @@ impl Theme {
         Ok(Self { env, limits })
     }
 
-    /// Loads every `.html` file below `dir` (names relative to `dir`, at most four directory
-    /// levels). Links, other files and names outside the rules are refused, so nothing
-    /// outside `dir` is read.
+    /// Loads every file below `dir` as a template (names relative to `dir`, at most four
+    /// directory levels). Every file must be a `.html` template with a valid name; any other
+    /// file (`README`, `.css`) refuses the whole theme, it is not skipped. Links are refused, so
+    /// nothing outside `dir` is read.
     ///
     /// # Errors
     ///

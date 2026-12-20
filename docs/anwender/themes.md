@@ -12,8 +12,11 @@ Seite, die mit einem halb geladenen Theme ausgeliefert wird.
 
 - Ein Theme ist ein Verzeichnis mit Templates, im Image unter dem Pfad aus `theme_dir`.
   Unterverzeichnisse sind bis zur Tiefe 4 erlaubt.
-- Namen bestehen aus Kleinbuchstaben, Ziffern, `-` und `_`, getrennt durch `/`, mit
-  optionaler Endung, höchstens 128 Zeichen (`page.html`, `partials/menu.html`).
+- Namen bestehen aus Kleinbuchstaben, Ziffern, `-` und `_`, getrennt durch `/`, und enden
+  zwingend auf `.html`, höchstens 128 Zeichen (`page.html`, `partials/menu.html`).
+- **Jede Datei im Theme-Verzeichnis ist ein Template.** Eine andere Datei (`README.md`,
+  `style.css`, `.gitkeep`) wird nicht übersprungen, sondern lässt das ganze Theme scheitern
+  (`InvalidName`).
 - Symbolische Links und alles außer normalen Dateien und Verzeichnissen werden abgelehnt.
 - Grenzen je Theme: höchstens 256 Templates und 256 KiB je Template. Je Seite gibt es ein
   Budget an Rechenschritten, eine Grenze für die Verschachtelungstiefe (gegen endlose
@@ -96,7 +99,8 @@ So lassen sich zum Beispiel Kopf, Fuß und Menü in eigene Templates auslagern:
   vergleicht sie und verknüpft Bedingungen, mehr nicht.
 - `include` und `extends` mit einem berechneten Namen. Dateien außerhalb des Themes sind nicht
   erreichbar.
-- `include` und `block` innerhalb eines Tags oder Attributs; beide dürfen nur im Text stehen.
+- Template-Tags (`{% … %}`, also auch `if`, `for`, `include`, `block`) innerhalb eines
+  HTML-Tags oder Attributs; sie dürfen nur im Text stehen.
 
 ## Regeln für HTML
 
@@ -117,8 +121,8 @@ Tabellen-, Bild- und Formularelemente. Abgelehnt werden insbesondere `<script>`,
   Attributname), in einem Wert ohne Anführungszeichen, in `style` oder in einem Event-Handler.
 - **Keine Werte in URL-Attributen.** In `href`, `src`, `srcset`, `action`, `formaction`,
   `poster`, `data`, `cite`, `background`, `xlink:href`, `ping` und `manifest` darf kein
-  `{{ wert }}` stehen, auch kein `javascript:`, `vbscript:` oder `data:` und keine
-  Zeichenreferenz (`&…;`). Feste Links wie `<a href="/impressum">` sind erlaubt.
+  `{{ wert }}` stehen, auch kein `javascript:`, `vbscript:` oder `data:` und überhaupt kein
+  `&` (also auch kein `?a=1&b=2`). Feste Links wie `<a href="/impressum">` sind erlaubt.
 - Ein Script-Schema (`javascript:`, `vbscript:`) ist in keinem Attributwert erlaubt.
 
 ### Zeichenreferenzen in Attributwerten (wichtig)
@@ -155,7 +159,7 @@ sind alle Referenzen erlaubt.
 
 ### Ausgabe von Werten im Text
 
-`{{ wert }}` im Text wird HTML-kodiert (`&`, `<`, `>`, `"`, `'`). Innerhalb von `<title>`
+`{{ wert }}` im Text wird HTML-kodiert (`&`, `<`, `>`, `"`, `'`, `/`). Innerhalb von `<title>`
 und `<textarea>` sind Werte erlaubt, Markup und Template-Tags nicht.
 
 ## JavaScript
@@ -178,7 +182,13 @@ document.addEventListener("click", (event) => {
 ```
 
 Mit `data-*`-Attributen und einem Handler am Dokument (Event Delegation) funktioniert das auch
-für Elemente, die später eingefügt werden. Für Skripte, die DOM-Inhalte setzen, ist Trusted
+für Elemente, die später eingefügt werden.
+
+**Achtung bei `data-*`:** Diese Attribute dürfen Werte aus Inhalten enthalten (z. B.
+`data-id="{{ title }}"`). Die Kodierung schützt nur das HTML, nicht das, was ein Skript daraus
+macht. Eigene Skripte dürfen solche Werte nie als URL, HTML oder Code verwenden (kein
+`innerHTML`, kein `location = …`), und Bibliotheken, die `data-*` als Verhalten auswerten (etwa
+`data-hx-*`), dürfen keine Werte aus Inhalten bekommen. Für Skripte, die DOM-Inhalte setzen, ist Trusted
 Types empfohlen.
 
 ## Fehlersuche
@@ -200,7 +210,9 @@ Lehnt Gatehouse ein Theme ab, steht im Log die verletzte Regel, nie der Inhalt d
 | `UnsafePosition` | Wert oder Template-Konstrukt an einer Stelle, an der Kodierung nicht schützt |
 | `Syntax` | die Template-Engine versteht die Syntax nicht |
 | `Io` | Datei nicht lesbar, Link oder keine normale Datei |
-| `Failed` (bei „page template does not render“) | `page.html` braucht einen Wert, den Seiten nicht haben |
+| `UnknownTemplate` (bei „page template does not render“) | es gibt kein `page.html` |
+| `Failed` (ebenso) | `page.html` braucht einen Wert, den Seiten nicht haben |
+| `Limit`, `OutputTooLarge` (ebenso) | Rechenschritte, Tiefe oder Ausgabegröße überschritten |
 
 ## Geplant (Phase 1)
 

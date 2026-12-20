@@ -682,6 +682,9 @@ impl std::io::Write for CapturedLog {
     }
 }
 
+/// Compiles only for types without heap data (no template text in an error value).
+fn carries_no_text<T: Copy + core::fmt::Debug>() {}
+
 #[test]
 fn a_refused_theme_names_the_rule_but_not_the_template() {
     // docs/anwender/themes.md: theme authors see which rule refused the theme
@@ -697,9 +700,14 @@ fn a_refused_theme_names_the_rule_but_not_the_template() {
         theme_dir: dir.join("theme"),
         hosts: HostTable([("example.local".to_owned(), 1)].into()),
     };
+    // the error types carry no data; a field with template text would need `Copy` dropped
+    carries_no_text::<bastioncms_render::TemplateError>();
+    carries_no_text::<bastioncms_render::TemplateRenderError>();
     for (source, rule) in [
         (secret_looking, "CharacterReference"),
         ("<p>{{ author }}</p>", "Failed"),
+        // passes the linter, the engine refuses it: its message would quote the template
+        ("{% if geheim %}<p>x</p>", "Syntax"),
     ] {
         std::fs::write(dir.join("theme/page.html"), source).unwrap();
         let log = CapturedLog::default();
@@ -722,6 +730,7 @@ fn a_refused_theme_names_the_rule_but_not_the_template() {
             !text.contains("geheim") && !text.contains("author"),
             "{text}"
         );
+        assert!(!text.contains("bastion-gatehouse-rule"), "{text}");
     }
     drop(std::fs::remove_dir_all(&dir));
 }

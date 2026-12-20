@@ -268,4 +268,16 @@ gewollt).
   Mensch über die Annahme entscheidet;
 - (c) ADR 0012 annehmen: ausdrücklich nicht meine Entscheidung.
 
-(wird fortgeschrieben)
+### E14: Review der Theme-Meldung und der Anwenderdoku (23:35)
+
+Keine hohen oder mittleren Befunde; die Fehlertypen sind feldlose Enums, das Log kann keinen
+Template-Text, Pfad oder Wert enthalten. Umgesetzt: L1 Test um einen Syntaxfehler (dessen
+Meldung der Engine Template-Text enthielte), den Pfad und eine Zusicherung `Copy` für beide
+Fehlertypen ergänzt; L2 Doku und Doc-Kommentare: Endung `.html` ist Pflicht, jede andere Datei
+im Theme-Verzeichnis lässt das Theme scheitern (Test bestand schon); Hinweis 1 Warnung zu
+Werten in `data-*` für künftige Skripte; Hinweis 2 Ungenauigkeiten korrigiert (alle Tags nur im
+Text, kein `&` in URL-Attributen, Fehler beim Probe-Rendern). Offen für Phase 1 (mit den
+Theme-Assets): `data-*` auf eine Freigabeliste einengen, statt jedes `data-*` zu erlauben.
+
+Ende des Laufs. Die Test-Datenbank ist gestoppt; der k3d-Cluster `bastion-test` läuft mit
+der eingerichteten Umgebung weiter (`deploy/test/k8s-env.sh down` räumt ihn ab).
