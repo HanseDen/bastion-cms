@@ -883,6 +883,49 @@ async fn a_changed_search_path_never_returns_to_the_pool() {
 }
 
 #[tokio::test]
+async fn every_other_spelling_of_the_search_path_is_closed() {
+    // re-review P0-17 (N2): the release check compares with the pinned `pg_catalog`; any
+    // other value closes the connection, without a site context set as well
+    let delivery = local(&setup().await.delivery, 1).await;
+    for change in [
+        "SET search_path = shadow, pg_catalog",
+        "SET search_path = pg_catalog, pg_temp",
+        "SET search_path = pg_catalog, pg_catalog",
+        r#"SET search_path = "$user", pg_catalog"#,
+        r#"SELECT pg_catalog.set_config('search_path', '"pg_catalog"', false)"#,
+        "SELECT pg_catalog.set_config('search_path', ' pg_catalog', false)",
+    ] {
+        let before = backend_pid(&delivery).await;
+        let mut conn = delivery.pool().acquire().await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(change))
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        let path: String = sqlx::query_scalar("SELECT current_setting('search_path')")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+        assert_ne!(backend_pid(&delivery).await, before, "{change} -> {path}");
+    }
+    // values PostgreSQL normalises to the same path, and resets, keep the connection
+    for same in [
+        "SET search_path = PG_CATALOG",
+        "SET search_path = 'pg_catalog'",
+        "RESET search_path",
+    ] {
+        let before = backend_pid(&delivery).await;
+        let mut conn = delivery.pool().acquire().await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(same))
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+        assert_eq!(backend_pid(&delivery).await, before, "{same}");
+    }
+}
+
+#[tokio::test]
 async fn an_idle_connection_is_reused() {
     // the release check must not mistake its own implicit transaction for an open one
     let backend = local(&setup().await.backend, 1).await;

@@ -668,6 +668,64 @@ async fn startup_refuses_a_page_template_that_cannot_render() {
     drop(std::fs::remove_dir_all(&dir));
 }
 
+/// Log lines written while `body` runs on this thread.
+#[derive(Clone, Default)]
+struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLog {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_refused_theme_names_the_rule_but_not_the_template() {
+    // docs/anwender/themes.md: theme authors see which rule refused the theme
+    let dir = std::env::temp_dir().join(format!("bastion-gatehouse-rule-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(dir.join("theme")).unwrap();
+    let secret_looking = "<p title=\"a&nbsp;geheim-1234\">x</p>";
+    let config = Config {
+        listen: "127.0.0.1:0".to_owned(),
+        health_listen: "127.0.0.1:0".to_owned(),
+        database_url_file: dir.join("db"),
+        database_ca_file: None,
+        theme_dir: dir.join("theme"),
+        hosts: HostTable([("example.local".to_owned(), 1)].into()),
+    };
+    for (source, rule) in [
+        (secret_looking, "CharacterReference"),
+        ("<p>{{ author }}</p>", "Failed"),
+    ] {
+        std::fs::write(dir.join("theme/page.html"), source).unwrap();
+        let log = CapturedLog::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let result = tracing::subscriber::with_default(subscriber, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(run(&config, std::future::pending::<()>()))
+        });
+        assert_eq!(result, Err(RunError::Theme));
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(text.contains(rule), "{text}");
+        assert!(
+            !text.contains("geheim") && !text.contains("author"),
+            "{text}"
+        );
+    }
+    drop(std::fs::remove_dir_all(&dir));
+}
+
 #[test]
 fn host_tables_must_be_small_maps() {
     let not_a_map = r#"{"listen": "x", "health_listen": "y", "database_url_file": "/x", "theme_dir": "/t", "hosts": [1]}"#;

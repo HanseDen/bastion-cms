@@ -144,6 +144,13 @@ up() {
   }
   echo "== Chart (Superuser-Zugang fuer die Migration)"
   chart true
+  # Auch wenn die Einrichtung abbricht: Superuser-Zugang aus, URL weg (Re-Review E11, L1).
+  superuser_off() {
+    k delete secret bastioncms-migrate-db --ignore-not-found >/dev/null || true
+    rm -f "$dir/migrate-url"
+    chart false || true
+  }
+  trap superuser_off EXIT
   echo "== Datenbank (CloudNativePG)"
   for _ in $(seq 1 60); do
     k get cluster bastioncms-db >/dev/null 2>&1 && break
@@ -175,9 +182,8 @@ SQL
 
   echo "== Superuser-Zugang wieder aus"
   # Review P0-16 Cluster, M1: ohne Superuser ueber das Netz; die URL verschwindet ueberall.
-  k delete secret bastioncms-migrate-db >/dev/null
-  rm -f "$dir/migrate-url"
-  chart false
+  superuser_off
+  trap - EXIT
   for _ in $(seq 1 60); do
     k get secret bastioncms-db-superuser >/dev/null 2>&1 || break
     sleep 2
@@ -190,7 +196,7 @@ SQL
     if [[ ! -f "$dir/$role-url" ]] || ! k get secret "${role#bastion_}-db-url" >/dev/null 2>&1; then
       password=$(random_hex)
       # Die Anweisung mit dem Passwort nie ins Log des Servers (Review P0-16 Cluster, L4).
-      printf "SET log_statement = 'none';\nSET log_min_error_statement = 'panic';\n\\\\set pw '%s'\nALTER ROLE %s LOGIN PASSWORD :'pw';\n" \
+      printf "SET log_statement = 'none';\nSET log_min_error_statement = 'panic';\nSET log_min_duration_statement = -1;\n\\\\set pw '%s'\nALTER ROLE %s LOGIN PASSWORD :'pw';\n" \
         "$password" "$role" | psql_db
       write_file "$dir/$role-url" "postgres://$role:$password@$db_host:5432/bastion"
     fi

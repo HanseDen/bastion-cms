@@ -537,6 +537,45 @@ mod tests {
     }
 
     #[test]
+    fn only_an_unreachable_peer_is_tried_again() {
+        // re-review P0-16 cluster, L3: the classification of the start retry
+        use std::io::{Error, ErrorKind};
+        for kind in [
+            ErrorKind::ConnectionRefused,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::HostUnreachable,
+            ErrorKind::NetworkUnreachable,
+        ] {
+            assert_eq!(
+                Probe::of(&sqlx::Error::Io(Error::from(kind))),
+                Probe::Unreachable,
+                "{kind:?}"
+            );
+        }
+        for kind in [
+            ErrorKind::UnexpectedEof,
+            ErrorKind::Other,
+            ErrorKind::PermissionDenied,
+            ErrorKind::TimedOut,
+        ] {
+            assert_eq!(
+                Probe::of(&sqlx::Error::Io(Error::from(kind))),
+                Probe::Failed,
+                "{kind:?}"
+            );
+        }
+        for error in [
+            sqlx::Error::Tls("certificate".into()),
+            sqlx::Error::Protocol("unexpected".to_owned()),
+            sqlx::Error::PoolTimedOut,
+            sqlx::Error::Configuration("bad".into()),
+        ] {
+            assert_eq!(Probe::of(&error), Probe::Failed, "{error:?}");
+        }
+    }
+
+    #[test]
     fn only_local_hosts_are_accepted() {
         for url in [
             "postgres://u@127.0.0.1/db",

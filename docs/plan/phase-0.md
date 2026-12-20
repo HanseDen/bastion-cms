@@ -1009,6 +1009,13 @@ anlegt; sie heißt jetzt ausdrücklich `public._sqlx_migrations` (bisheriger Ort
 Namen und andere Operatoren.
 P0-15 bleibt offen, bis P0-16 und P0-17 abgeschlossen sind.
 
+**Abschluss (2026-12-20):** P0-16 und P0-17 sind abgeschlossen; jede Aufgabe seit dem
+Abschluss-Review (P0-20 bis P0-27, Rest von P0-16 und P0-17) hatte ihr eigenes
+`security-reviewer`-Review, die Befunde sind im Laufprotokoll 2026-12-20 abgearbeitet. ADR 0012
+hat einen Nachtrag mit dem Stand nach diesen Aufgaben und bleibt **vorgeschlagen**: Die Annahme
+entscheidet der Mensch nach dem Lesen. Kein zweites Review über alle Crates (Begründung im
+Laufprotokoll, E13).
+
 ## Nachträge aus den externen Einschätzungen (2026-12-17)
 
 Zwei externe Einschätzungen des Konzepts von [ndrstmr](https://github.com/ndrstmr) (Stand des
@@ -1305,7 +1312,7 @@ hohe oder mittlere Befunde; N1 (fehlende Verbindungsmessung meldete `pass`) beho
 (Antwortzeit enthält die Wartezeit im Pool) dokumentiert. Für ein Monitoring, das den Status
 liest, braucht der Health-Port eine eigene NetworkPolicy-Regel.
 
-### ☐ P0-27 Nur UTF-8 an allen Grenzen (Vorschlag)
+### ☑ P0-27 Nur UTF-8 an allen Grenzen (Vorschlag)
 
 **Ziel:** Zeichensatzumwandlung ist eine bekannte Fehlerquelle (falsch erkannte
 Mehrbytefolgen, Überlänge nach der Umwandlung, Mehrdeutigkeiten beim Quoting). BastionCMS
@@ -1341,6 +1348,23 @@ mit `string-encoding=utf16` bzw. `latin1+utf16` wird beim Laden abgelehnt, mit U
 - Alternative ohne Abhängigkeit: eigener Leser für das Binärformat (Abschnitt 8, LEB128); mehr
   eigener Parser-Code an einer Vertrauensgrenze, daher nicht empfohlen. Zweite Alternative: auf
   eine Prüfung verzichten und nur dokumentieren, dass wasmtime umwandelt.
+
+**Ergebnis (2026-12-20):**
+- **Datenbank:** `LocalPool::connect` (Gatehouse, Mason, Migration) bricht mit
+  `ConfigError::Encoding` ab, wenn `server_encoding` oder `client_encoding` nicht `UTF8` ist;
+  `after_connect` prüft das bei jeder neuen Verbindung, die Rückgabeprüfung verwirft eine
+  Verbindung, deren `client_encoding` umgestellt wurde. Tests: Datenbank in `LATIN1` wird
+  abgelehnt (Pool und `mason migrate`), umgestellte Verbindung kommt nicht zurück, eine
+  schweigende Datenbank hält den Start nicht auf (Frist).
+- **Casemate:** `LoadError::NotUtf8` für Komponenten, deren kanonische Optionen `utf16` oder
+  `latin1+utf16` verlangen, auch in verschachtelten Komponenten, nach der Signatur und vor dem
+  Kompilieren (E6). Jede Funktionsart mit Optionen wird betrachtet (erschöpfendes `match` ohne
+  Platzhalter, Test).
+- **Abweichung von der Abnahme:** statt zweier Test-Extensions mit anderer Kodierung prüfen
+  Tests handgebaute Komponenten (Lift und Lower, je Kodierung, verschachtelt) und die echten
+  Test-Extensions (UTF-8, werden geladen). Eine echte UTF-16-Test-Extension braucht eine
+  Änderung an `scripts/build-test-extensions.sh` (Guardrail); als Vorschlag offen
+  (Review P0-27, L1).
 
 ---
 

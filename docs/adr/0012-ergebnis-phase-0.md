@@ -97,3 +97,49 @@ bereit, die Werkzeuge waren in der Nacht nicht freigegeben.
 - **Phase 0 erst nach P0-16 und P0-17 abschließen:** Beide hängen an Entscheidungen des
   Menschen (TLS, Berechtigungen für Laufzeittests); die übrigen Ergebnisse sollen nicht so lange
   warten.
+
+## Nachtrag (2026-12-20): Stand nach P0-16 bis P0-27
+
+Nach dem Abschluss-Review kamen die Aufgaben aus den externen Einschätzungen (P0-20 bis P0-27)
+und der Rest von P0-16 und P0-17 hinzu. Stand jetzt: 9 Crates, rund 29.600 Zeilen Rust, 542
+Tests und 7 Property-Test-Blöcke, 40 `compile_fail`-Doctests, 19 freigegebene direkte
+Abhängigkeiten, kein `unsafe`.
+
+Erledigt aus den Sicherheitsfolgen oben:
+- **1. TLS zur Datenbank:** nur gegen die CA aus dem Secret (aws-lc-rs, native-roots;
+  Gatehouse und Mason verweigern TLS, solange irgendein System-Zertifikatsspeicher sichtbar
+  ist). Datenbank im Cluster über CloudNativePG, Migrations-Job, Mason-Image (6,5 MB).
+  Damit ist auch „nur der CA aus dem Secret nicht einstellbar“ (Abschnitt „Standards von
+  Abhängigkeiten“) gelöst.
+- **8. Gatehouse:** eigener Health-Port, getrennte Fristen (P0-22), maschinenlesbarer Status
+  (P0-26).
+- **Lasttest (Konsequenzen):** im Cluster gemessen (P0-17): 32.000 Anfragen/s, p99 16,9 ms bei
+  256 Verbindungen ohne Cache, Ziel aus ADR 0002 erfüllt. Der Engpass war die Rückgabeprüfung
+  des Pools (`pg_settings`), nicht Gatehouse.
+
+Neu dazugekommen:
+- **ADR 0015 (signierte Snapshots) angenommen:** Gatehouse soll in Phase 1 ohne Datenbank
+  ausliefern. Mehrere Punkte aus 4 (Pool nicht herausgeben, Delivery liest jeden Stand) werden
+  damit für Delivery gegenstandslos, für das Backend bleiben sie.
+- **Nur UTF-8** an Datenbank und Extensions (P0-27).
+- **Template-Linter mit Differenztest** gegen einen echten HTML-Parser (P0-24); daraus die Regel,
+  dass in Attributwerten nur sechs Zeichenreferenzen erlaubt sind (Anwenderdoku
+  `docs/anwender/themes.md`).
+- **Kubernetes:** Default-Deny für Ein- und Ausgang je Pod, Pod Security `restricted`,
+  Superuser der Datenbank nur während der Einrichtung; jede Policy hat einen Negativtest im
+  Cluster, mit Gegenprobe (eine bewusst geöffnete Policy wird erkannt).
+
+Wieder bestätigt: Die meisten Befunde lagen außerhalb des Rust-Codes (Datenbankrechte,
+NetworkPolicies, Image-Bau, Standards von sqlx und CloudNativePG, z. B. `CONNECT` von `PUBLIC`
+entzogen, Superuser dauerhaft an).
+
+Weiter offen für Phase 1, zusätzlich zur Liste oben:
+- `LocalPool::pool()` ist öffentlich; darüber lassen sich auch die Verbindungsoptionen ändern
+  (TLS-Review H3).
+- sqlx protokolliert unbekannte URL-Parameter mit Wert (TLS-Review H4).
+- Eine CA-Rotation wirkt erst nach dem Neustart der Pods (TLS-Review H1, Betriebsdoku).
+- `TEMP` für `PUBLIC` ist weiter nicht entzogen (A12, siehe 4).
+- Pod-Security-Labels setzt nur die Testumgebung, nicht das Chart (Betriebsdoku).
+- Vorschläge für Guardrails (nur durch den Menschen): Helm-Prüfungen und Negativfälle in
+  `verify.sh`, Flächenregister (P0-25), echte UTF-16-Test-Extension, Wächter für eine einzige
+  `wasmparser`-Version und gegen `webpki-roots`.

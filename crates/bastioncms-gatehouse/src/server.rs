@@ -47,14 +47,20 @@ pub async fn run(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), RunError> {
     let theme = Theme::load_dir(&config.theme_dir, bastioncms_render::ThemeLimits::default())
-        .map_err(|_| RunError::Theme)?;
+        .map_err(|refused| {
+            // Only the rule (`CharacterReference`, `UnsafePosition`, ...), never template text:
+            // theme authors need to know which rule refused their theme (docs/anwender/themes.md).
+            tracing::error!(?refused, "theme refused");
+            RunError::Theme
+        })?;
     // The page template must render with exactly the values delivery provides, for pages with
     // and without teaser; otherwise the service would be ready and answer pages with 500
     // (review P0-13, H1 and second re-review).
     for probe in [page_context("", None), page_context("", Some(""))] {
-        theme
-            .render("page.html", &probe)
-            .map_err(|_| RunError::Theme)?;
+        theme.render("page.html", &probe).map_err(|refused| {
+            tracing::error!(?refused, "page template does not render with page values");
+            RunError::Theme
+        })?;
     }
     let url =
         read_limited(&config.database_url_file, MAX_SECRET_BYTES).ok_or(RunError::Database)?;

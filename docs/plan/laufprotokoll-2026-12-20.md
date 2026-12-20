@@ -236,4 +236,36 @@ Datenbank-Limit im Chart von 1 auf 4 CPUs (Anfrage 1 CPU): CFS-Drosselung erzeug
 p99-Spitzen. Alternative ganz ohne Limit (übliche Empfehlung für Datenbanken) verworfen, weil
 das Chart auch auf geteilten Knoten laufen soll.
 
+### E13: Re-Review, Anwenderdoku, Abschluss P0-27 und P0-15 (23:21)
+
+**Re-Review von E11/E12:** keine hohen oder mittleren Befunde; die neue Prüfung des
+`search_path` ist mindestens so streng wie die alte. Umgesetzt: L1 Superuser-Zugang wird auch
+bei abgebrochener Einrichtung wieder abgeschaltet (Trap); L3 Unit-Test der Fehlerklassen für
+die Wiederholung; N2 Regressionstest mit Schreibvarianten des `search_path` (geschlossen) und
+gleichwertigen Werten (behalten); N3 `log_min_duration_statement = -1` beim Setzen der
+Passwörter. Nicht umgesetzt: L2 Helm-Prüfungen in `verify.sh` (Guardrail, Vorschlag); N1
+`TEMP` von `PUBLIC` entziehen (seit P0-15 als Phase 1 geführt, ADR 0012). Die Trap habe ich
+nicht mit einer absichtlich scheiternden Migration geprüft, nur den normalen Weg im Cluster.
+
+**Anwenderdoku `docs/anwender/themes.md`:** Template-Sprache, HTML-Regeln, die Regel für
+Zeichenreferenzen (Variante A) mit Abhilfe und Begründung, JavaScript, Fehlersuche. Dabei
+gefunden: Gatehouse verwarf den Grund der Ablehnung eines Themes, Autoren hätten nicht sehen
+können, welche Regel greift. Erwogen:
+- (a) nur die Variante ins Log schreiben (wie bei der Datenbank) **gewählt**: kein Text des
+  Templates, keine neue Schnittstelle;
+- (b) Zeile und Spalte mit ausgeben: hilfreicher, aber `check_source` müsste die Position
+  liefern (Änderung an der Vertrauensgrenze Render), eher Phase 1 mit einem `mason theme check`;
+- (c) nichts ändern: die Doku wäre ohne Rückmeldung kaum nutzbar.
+Test: Log nennt `CharacterReference` bzw. `Failed`, aber keinen Inhalt des Templates (rot ohne
+die Änderung). Ein zweiter Test prüft jede Aussage der Doku zu Beispielen und Regeln; dabei
+fiel auf, dass auch `data-*`-Attribute Werte enthalten dürfen (Doku korrigiert, Code war so
+gewollt).
+
+**P0-15:** Erwogen:
+- (a) noch ein Review über alle Crates: teuer, und jede Änderung seit 2026-12-11 hatte schon
+  ein eigenes Review;
+- (b) Nachtrag in ADR 0012 mit dem Stand, Status bleibt „vorgeschlagen“ **gewählt**, weil der
+  Mensch über die Annahme entscheidet;
+- (c) ADR 0012 annehmen: ausdrücklich nicht meine Entscheidung.
+
 (wird fortgeschrieben)

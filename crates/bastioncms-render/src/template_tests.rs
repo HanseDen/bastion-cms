@@ -1130,3 +1130,65 @@ fn recursion_limit_only_tightens_and_applies() {
     );
     assert_eq!(check_source("<a title >x</a>"), Ok(()));
 }
+
+#[test]
+fn the_examples_of_the_user_guide_hold() {
+    // docs/anwender/themes.md: what the guide promises theme authors
+    let layout = "{# layout.html #}\n<!DOCTYPE html>\n<html lang=\"de\">\n<head><meta charset=\"utf-8\"><title>{{ title }}</title></head>\n<body>\n<header>{% include \"partials/menu.html\" %}</header>\n<main>{% block content %}{% endblock %}</main>\n</body>\n</html>\n";
+    let page = "{# page.html #}\n{% extends \"layout.html\" %}\n{% block content %}<h1>{{ title }}</h1>{% endblock %}\n";
+    let menu = "<nav><a href=\"/impressum\">Impressum</a></nav>";
+    let theme = theme(&[
+        ("layout.html", layout),
+        ("page.html", page),
+        ("partials/menu.html", menu),
+    ])
+    .unwrap();
+    let html = render(&theme, &TemplateContext::new().text("title", "A & B")).unwrap();
+    assert!(html.contains("<title>A &amp; B</title>"), "{html}");
+    assert!(html.contains("<h1>A &amp; B</h1>"), "{html}");
+    assert!(
+        html.contains("<a href=\"/impressum\">Impressum</a>"),
+        "{html}"
+    );
+
+    // exactly the six references are allowed in attribute values
+    for reference in ["&amp;", "&lt;", "&gt;", "&quot;", "&#x27;", "&#x2f;"] {
+        assert!(
+            one(&format!("<p title=\"a{reference}b\">x</p>")).is_ok(),
+            "{reference}"
+        );
+    }
+    for reference in ["&nbsp;", "&auml;", "&#228;", "&euro;", "&copy;"] {
+        assert_eq!(
+            one(&format!("<p title=\"a{reference}b\">x</p>")).err(),
+            Some(TemplateError::CharacterReference),
+            "{reference}"
+        );
+    }
+    // the remedy: the character itself; and text between tags takes any reference
+    assert!(one("<p title=\"Größe in €\u{a0}netto\">x</p>").is_ok());
+    assert!(one("<p>a&nbsp;b &copy; &#228;</p>").is_ok());
+    // comments only in text; values only in the listed attributes; no `on*`
+    assert_eq!(
+        one("<p class=\"{# x #}\">x</p>").err(),
+        Some(TemplateError::UnsafePosition)
+    );
+    assert!(one("<p class=\"{{ title }}\">x</p>").is_ok());
+    assert!(one("<p data-x=\"{{ title }}\">x</p>").is_ok());
+    assert_eq!(
+        one("<p style=\"{{ title }}\">x</p>").err(),
+        Some(TemplateError::UnsafePosition)
+    );
+    assert_eq!(
+        one("<p id=\"{{ title }}\">x</p>").err(),
+        Some(TemplateError::UnsafePosition)
+    );
+    assert_eq!(
+        one("<a href=\"{{ title }}\">x</a>").err(),
+        Some(TemplateError::UnsafePosition)
+    );
+    assert_eq!(
+        one("<button onclick=\"go()\">x</button>").err(),
+        Some(TemplateError::ForbiddenAttribute)
+    );
+}
