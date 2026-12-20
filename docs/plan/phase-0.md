@@ -797,7 +797,7 @@ Abschlussbericht). `cargo deny` auf `fuzz/`: Advisories und Quellen ok, Lizenz s
 `NCSA` (libFuzzer aus LLVM, OSI- und FSF-frei), die `deny.toml` nicht erlaubt; der Fuzz-Workspace
 wird nicht verteilt. Fuzzing in der CI (nächtlich) ebenfalls nur als Vorschlag.
 
-### ☐ P0-16 Lokale Umgebung: Compose und Kubernetes (k3d/kind)
+### ☑ P0-16 Lokale Umgebung: Compose und Kubernetes (k3d/kind)
 
 **Ziel:** Compose-Datei (PostgreSQL, Valkey) für den schnellen Zyklus; Helm-Chart, das auf
 k3d bzw. kind mit CloudNativePG und Valkey läuft (ADR 0006).
@@ -869,6 +869,48 @@ Offen, mit Entscheidung durch den Menschen:
   müssen lesen); geschützt nur durch das Verzeichnis (0700).
 - Deployment auf k3d, Test der NetworkPolicies im Cluster und Pod-Security-Label des
   Namespace stehen aus.
+
+**Ergebnis (2026-12-20, Teil 2, abgeschlossen):**
+- **TLS zur Datenbank** (Entscheidung Maintainer: `tls-rustls-aws-lc-rs-native-roots`):
+  `LocalPool::connect_tls` erzwingt `verify-full` gegen genau die CA aus dem Secret und lehnt
+  ab, wenn ein System-Zertifikatsspeicher existiert, `SSL_CERT_DIR` gesetzt ist oder
+  `SSL_CERT_FILE` etwas anderes als die CA nennt; das Chart setzt `SSL_CERT_FILE` auf die CA.
+  Gatehouse: `database_ca_file`, Mason: `--database-ca`. Test: ein Server ohne TLS sieht nur
+  die TLS-Anfrage, auch bei `sslmode=disable` in der URL. Review ohne hohe Befunde; M1, L1,
+  L2, H2 umgesetzt.
+- **Cluster:** k3d `bastion-test` neu mit k3s v1.37.2; CloudNativePG 1.31 (Chart 0.30.0) als
+  Operator in `cnpg-system`. Das Chart enthält den CNPG-Cluster (PostgreSQL 18.6 per Digest,
+  UTF8, Locale C) und NetworkPolicies für Datenbank (hinein Gatehouse, Mason, Operator; hinaus
+  DNS, API-Server als /32, eigene Pods) und Mason (hinaus nur DNS und Datenbank). Valkey ist
+  standardmäßig aus (ADR 0015, kein Nutzer); die Abnahme „erreicht Valkey“ entfällt damit.
+- **Einrichtung** `deploy/test/k8s-env.sh up`: Namespace mit Pod Security `restricted`
+  (enforce, audit, warn), Migration als Mason-Job mit TLS, Logins per `psql` im Datenbank-Pod
+  (Passwörter über stdin), Demo-Site per Mason-Jobs, Gatehouse ready. Mason-Image
+  (`deploy/mason.Dockerfile`, `deploy/test/build-mason-image.sh`, `FROM scratch`, 6,5 MB,
+  trivy ohne Befund, SBOM).
+- **Abnahmetests** `deploy/test/k8s-test.sh` (alle grün): Seite an einen Client aus einem
+  freigegebenen Namespace; aus anderem Namespace, aus dem eigenen Namespace und an den
+  Health-Port kommt niemand; Gatehouse erreicht DNS und PostgreSQL, aber nicht den
+  API-Server (Service und Knoten), nicht Port 8000 der Datenbank, keinen externen DNS, nicht
+  das Internet, keinen anderen Pod; ungültige Konfiguration: Pod nicht ready; privilegierter
+  Pod abgelehnt; laufende Pods nur mit `/tmp` beschreibbar, ohne Token und Capabilities.
+  Gegenprobe: eine zusätzliche offene Egress-Policy wird an vier Stellen erkannt.
+- **Laufzeittest des Images** `deploy/test/image-runtime-test.sh` (`docker run --read-only
+  --cap-drop ALL --security-opt no-new-privileges`, tmpfs `/tmp` 16 MB): Demo-Seite 200,
+  unbekannter Host 404, Status `pass`, keine Änderung am Dateisystem, beschreibbar nur `/tmp`.
+  Läuft mit der UID des Aufrufers statt 65532 (URL-Datei 0600, nicht kopiert).
+- **Im Cluster gefundene Fehler, behoben mit Tests:** kube-router öffnet die Policy eines
+  neuen Pods mit Verzögerung, der erste Verbindungsversuch wurde abgewiesen (der Start
+  wiederholt jetzt innerhalb der 5-s-Frist); CNPG entzieht `PUBLIC` das Recht `CONNECT`
+  (Migration 0007 vergibt es ausdrücklich); neue Migrationen lösten keinen Neubau aus (das
+  Release-Binary hatte sie nicht, `build.rs` in Keep).
+- **Entscheidung zu `dev-env.sh`** (Maintainer, 2026-12-20): Die Passwortdateien für
+  PostgreSQL und Valkey bleiben 0644, weil die Container-Benutzer sie lesen müssen; geschützt
+  sind sie durch das Verzeichnis `target/dev-env/` (0700). Nur für die lokale Entwicklung.
+- Gatehouse-Image: 7,2 MB (vorher 3,4 MB; aws-lc-rs).
+- Offen für dich (Guardrails): Umzug von `build-mason-image.sh` nach `scripts/`; Fix in
+  `build-gatehouse-image.sh` (schreibgeschützter Kontext beim zweiten Lauf, Datei fehlt vor
+  `readelf`); Aufruf der Cluster-Tests in CI ist nicht vorgesehen (braucht k3d).
 
 ### ◐ P0-17 Erste Performance-Messung
 

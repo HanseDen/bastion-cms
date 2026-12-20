@@ -65,7 +65,7 @@ Die Laufzeit beträgt einige Sekunden, vor allem für `cargo tree` und `cargo me
    | `db-roles.sql` | `scripts/surface-db-roles.sql` (`SURFACE_SQL` anpassen) |
    | `surface/` | Wurzel des Repositorys |
 
-2. `scripts/verify.sh`: `scripts/check-surface.sh` nach dem Start der Test-Datenbank aufrufen. `BASTION_TEST_DB_CONTAINER` ist dort schon gesetzt.
+2. `scripts/verify.sh`: `scripts/check-surface.sh` aufrufen. Für die Datenbankrechte startet der Wächter eine eigene Wegwerf-Datenbank, in die `test-db.sh` alle Migrationen einspielt (Nachbesserung 2026-12-20: vorher hing das Ergebnis vom Zustand der gemeinsamen Test-Datenbank ab, etwa von Login-Rechten aus Testläufen).
 3. `scripts/test-guards.sh`: `scripts/check-surface.sh --self-test || fail=1`.
 4. Empfohlen: `CODEOWNERS` mit `surface/ @<maintainer>` und Branch-Schutz. Ohne Review ist `--update` nur ein Knopf, der das Register grün macht. Der Wert entsteht erst durch das Pflicht-Review des Diffs.
 5. `CLAUDE.md`, Liste der Guardrails: `surface/` ergänzen (nur der Mensch ändert das Register).

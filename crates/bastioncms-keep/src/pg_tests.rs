@@ -2595,3 +2595,76 @@ async fn a_connection_switched_to_another_encoding_is_not_reused() {
     drop(conn);
     assert_ne!(backend_pid(&delivery).await, before);
 }
+
+#[tokio::test]
+async fn a_database_that_accepts_only_after_a_moment_is_still_reached() {
+    // P0-16 in k3d: kube-router opens a new pod's network policy with a short delay, until
+    // then connections are refused; the start waits within its time limit instead of failing
+    let setup = setup().await;
+    let target = format!(
+        "{}:{}",
+        setup.delivery.get_host(),
+        setup.delivery.get_port()
+    );
+    let port = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let proxy = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .unwrap();
+        loop {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let target = target.clone();
+            tokio::spawn(async move {
+                let mut server = tokio::net::TcpStream::connect(target).await.unwrap();
+                drop(tokio::io::copy_bidirectional(&mut client, &mut server).await);
+            });
+        }
+    });
+    let delayed = setup.delivery.clone().port(port);
+    let pool = LocalPool::connect(delayed, 1).await;
+    assert!(pool.is_ok(), "{:?}", pool.err());
+    proxy.abort();
+}
+
+#[tokio::test]
+async fn the_roles_may_connect_without_public() {
+    // P0-16: CloudNativePG revokes CONNECT from PUBLIC; the roles have their own grant
+    let admin = pool(&setup().await.admin, 1).await;
+    let granted: Vec<String> = sqlx::query_scalar!(
+        r#"SELECT r.rolname AS "role!"
+             FROM pg_database d, aclexplode(d.datacl) a
+             JOIN pg_roles r ON r.oid = a.grantee
+            WHERE d.datname = current_database() AND a.privilege_type = 'CONNECT'
+              AND r.rolname LIKE 'bastion\_%'
+            ORDER BY 1"#
+    )
+    .fetch_all(&admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        granted,
+        [
+            "bastion_backend",
+            "bastion_delivery",
+            "bastion_migrate",
+            "bastion_setup"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn ping_reports_an_unusable_pool() {
+    // P0-26: the health status relies on it
+    let delivery = local(&setup().await.delivery, 1).await;
+    let reader = PageReader::new(delivery.clone());
+    assert_eq!(reader.ping().await, Ok(()));
+    delivery.pool().close().await;
+    assert_eq!(
+        reader.ping().await,
+        Err(bastioncms_keep_read::ReadError::Database)
+    );
+}

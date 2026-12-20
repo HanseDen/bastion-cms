@@ -30,6 +30,10 @@ column bastion_setup bastion.pages.site_id INSERT
 column bastion_setup bastion.sites.root_page INSERT
 column bastion_setup bastion.sites.site_id INSERT
 column bastion_setup bastion.sites.tree_version UPDATE
+database bastion_backend CONNECT
+database bastion_delivery CONNECT
+database bastion_migrate CONNECT
+database bastion_setup CONNECT
 owner bastion_migrate bastion.audit r
 owner bastion_migrate bastion.audit_id_seq S
 owner bastion_migrate bastion.pages r
@@ -41,10 +45,10 @@ policy bastion.pages setup_roots_only INSERT to=bastion_setup
 policy bastion.pages site_isolation ALL to=public
 policy bastion.sites setup_new_sites_only UPDATE to=bastion_setup
 policy bastion.sites site_isolation ALL to=public
-role bastion_backend login=f super=f createdb=f createrole=f bypassrls=f inherit=f
-role bastion_delivery login=f super=f createdb=f createrole=f bypassrls=f inherit=f
-role bastion_migrate login=f super=f createdb=f createrole=f bypassrls=f inherit=f
-role bastion_setup login=f super=f createdb=f createrole=f bypassrls=f inherit=f
+role bastion_backend super=f createdb=f createrole=f bypassrls=f inherit=f
+role bastion_delivery super=f createdb=f createrole=f bypassrls=f inherit=f
+role bastion_migrate super=f createdb=f createrole=f bypassrls=f inherit=f
+role bastion_setup super=f createdb=f createrole=f bypassrls=f inherit=f
 routine bastion_backend bastion.current_site EXECUTE
 routine bastion_delivery bastion.current_site EXECUTE
 routine bastion_migrate bastion.current_site EXECUTE

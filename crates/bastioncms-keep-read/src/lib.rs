@@ -93,6 +93,8 @@ pub fn check_local(options: &PgConnectOptions) -> Result<(), ConfigError> {
 
 /// How long [`LocalPool::connect`] waits for a usable connection.
 const CONNECT_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(5);
+/// Pause before the first connection is tried again within [`CONNECT_TIMEOUT`].
+const CONNECT_RETRY: core::time::Duration = core::time::Duration::from_millis(250);
 
 /// A connection pool to a database on the local machine (or, verified by TLS, on another; the
 /// name predates P0-16) whose connections start without a site context, and are closed instead of reused if they come back with one. The only way to give Keep a database (review P0-11, L1 and L2).
@@ -166,10 +168,18 @@ impl LocalPool {
         // Only UTF-8, never a conversion (P0-27): checked once with its own error before the
         // pool exists, and again in the check of every new connection below.
         // Bounded like the pool (review P0-27, M1): a peer that accepts and stays silent must
-        // not hang the start.
-        let utf8 = tokio::time::timeout(CONNECT_TIMEOUT, encoding_is_utf8(&options))
-            .await
-            .map_err(|_| ConfigError::Connect)??;
+        // not hang the start. Within that bound a failed connection is tried again: a new pod
+        // may be refused for a moment until its network policy is in place (P0-16, k3d).
+        let utf8 = tokio::time::timeout(CONNECT_TIMEOUT, async {
+            loop {
+                match encoding_is_utf8(&options).await {
+                    Err(ConfigError::Connect) => tokio::time::sleep(CONNECT_RETRY).await,
+                    other => break other,
+                }
+            }
+        })
+        .await
+        .map_err(|_| ConfigError::Connect)??;
         if !utf8 {
             return Err(ConfigError::Encoding);
         }

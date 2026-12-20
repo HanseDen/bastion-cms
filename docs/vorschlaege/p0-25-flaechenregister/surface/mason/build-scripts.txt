@@ -1,6 +1,7 @@
 # Flaechenregister (P0-25): Ist-Stand, jeder Zuwachs braucht Review. Erzeugt mit --update.
 aws-lc-rs
 aws-lc-sys
+bastioncms-keep
 crossbeam-utils
 getrandom
 icu_normalizer_data

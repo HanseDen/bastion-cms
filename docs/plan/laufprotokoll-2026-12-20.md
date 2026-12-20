@@ -30,7 +30,9 @@ Maintainer erteilt; Vorabprüfung der Umgebung war vollständig (Werkzeuge, musl
 
 ## Entscheidungen während des Laufs
 
-### E1: wasmtime 51.0.2, sqlx mit aws-lc-rs, musl-gcc (21:30)
+Uhrzeiten: Zeit des zugehörigen Commits (zuerst geschätzte Zeiten wurden korrigiert).
+
+### E1: wasmtime 51.0.2, sqlx mit aws-lc-rs, musl-gcc (21:31)
 
 - `Cargo.toml`: wasmtime 51.0.1 → 51.0.2 (RUSTSEC-2026-0691, -0692, -0693; `helpers.c` und
   `build.rs` byte-identisch), sqlx-Feature `tls-rustls-aws-lc-rs-native-roots`.
@@ -48,7 +50,7 @@ Maintainer erteilt; Vorabprüfung der Umgebung war vollständig (Werkzeuge, musl
   Zeile 42 `[[ -d "$context" ]] && chmod -R u+w "$context"` einfügen. Im Lauf umgangen durch
   `chmod -R u+w target/image/gatehouse` vor dem Bau (nur `target/`).
 
-### E2: ADR 0015 angenommen, Folgen für andere ADRs (21:40)
+### E2: ADR 0015 angenommen, Folgen für andere ADRs (21:31)
 
 - ADR 0015 auf *angenommen*. ADR 0003, 0004 und 0006 bekommen einen Verweis im Status, ihr Text
   bleibt unverändert (ADRs werden nicht umgeschrieben, sondern überholt).
@@ -59,7 +61,7 @@ Maintainer erteilt; Vorabprüfung der Umgebung war vollständig (Werkzeuge, musl
   und keinen Valkey-Zugriff“, sobald Phase 1 das umsetzt.
 - Valkey bleibt in Chart und Compose, solange das heutige Gatehouse es braucht (Zwischenstand).
 
-### E3: P0-25 als Datei statt im Chat (21:55)
+### E3: P0-25 als Datei statt im Chat (21:35)
 
 Die Aufgabe verlangt den Vorschlag „im Chat“. Im unbeaufsichtigten Lauf ginge er im Verlauf
 unter. Erwogen:
@@ -79,7 +81,7 @@ Weitere Entscheidungen im Entwurf (Begründung im README):
 - **Delivery doppelt geprüft:** Register (sichtbar im Review) und harte Freigabeliste in
   `scripts/` (nicht per `--update` zu umgehen).
 
-### E4: P0-26, Felder und Verhalten des Gesundheitsstatus (22:40)
+### E4: P0-26, Felder und Verhalten des Gesundheitsstatus (21:45)
 
 Festgelegt nach Vorgabe (health+json, ohne Version). Offen gelassene Punkte so entschieden:
 - **Felder:** `database:responseTime`, `theme:loaded`, `connections:utilization`,
@@ -100,7 +102,7 @@ Festgelegt nach Vorgabe (health+json, ohne Version). Offen gelassene Punkte so e
   Bedeutung dokumentiert; eine volle Datenbankanbindung ist für den Betrieb ohnehin ein Befund.
 - **Review N1 behoben:** fehlende Verbindungsmessung meldete `pass`, jetzt `fail` (Regressionstest).
 
-### E5: P0-27, Test-Extension mit UTF-16 (23:05)
+### E5: P0-27, Test-Extension mit UTF-16 (21:50)
 
 Die Abnahme nennt Test-Extensions für UTF-16. Der Bau läuft über
 `scripts/build-test-extensions.sh` (Guardrail), das jede Extension mit `wasm-tools component new`
@@ -113,7 +115,7 @@ im Standard UTF-8 baut; eine Kodierung je Extension kann es nicht. Erwogen:
   Gegenprobe mit echten Komponenten. **Gewählt.** Die Prüfung läuft vor dem Kompilieren, daher
   genügen Bytes, die wasmparser lesen kann. Nachteil: die echte Toolchain-Variante ist nicht
   dauerhaft im Testlauf.
-- Gegenprobe (manuell, 23:00): `harmless.core.wasm` mit `wasm-tools strip`, dann
+- Gegenprobe (manuell, ca. 21:50): `harmless.core.wasm` mit `wasm-tools strip`, dann
   `wasm-tools component embed --encoding utf16|compact-utf16` und `component new`: beide
   abgelehnt (`NotUtf8`), utf8 angenommen.
 
@@ -125,7 +127,7 @@ Datenbank: die Prüfung sitzt in `LocalPool::connect`, durch den Gatehouse, Maso
 `migrate`) und die Tests gehen; zusätzlich in der Prüfung jeder neuen Verbindung. CloudNativePG
 legt Datenbanken standardmäßig mit UTF8 an; das Chart setzt es trotzdem ausdrücklich (P0-16).
 
-### E6: P0-27, Kodierung vor statt nach dem Kompilieren geprüft (23:20)
+### E6: P0-27, Kodierung vor statt nach dem Kompilieren geprüft (21:57)
 
 Der Freigabetext für wasmparser sagt „nach Signatur und Kompilieren“. Erwogen:
 - (a) Nach dem Kompilieren: wasmparser sieht nur von wasmtime validierte Bytes. Nachteil: eine
@@ -143,5 +145,56 @@ Review P0-27: M1 (Probe-Verbindung ohne Zeitgrenze, Start konnte hängen) behobe
 gegen LATIN1 ändert nichts“) behoben, je mit Test. L1 (echte UTF-16-Test-Extension) siehe E5,
 braucht eine Änderung an `scripts/build-test-extensions.sh` durch dich. Hinweis „genau eine
 wasmparser-Version im Lockfile“ als Wächter: Vorschlag an dich (Skript).
+
+### E7: P0-16, erster Verbindungsversuch eines neuen Pods wird abgewiesen (22:53)
+
+Im Cluster scheiterte jeder Mason-Job sofort mit `ConnectionRefused`; eine busybox-Probe mit
+demselben Label kam durch. Ursache (Probe mit zehn Versuchen im Abstand von 0,5 s: erster
+abgewiesen, alle weiteren erreicht): kube-router setzt die NetworkPolicy eines neuen Pods mit
+kurzer Verzögerung, bis dahin greift das Default-Deny. Erwogen:
+- (a) `backoffLimit` am Job: hilft nicht, jeder neue Pod hat dieselbe Verzögerung (probiert).
+- (b) initContainer, der wartet: zusätzliches Image mit Shell im Pod, nur für eine CNI.
+- (c) Wiederholung des ersten Verbindungsversuchs in `LocalPool::connect` innerhalb der
+  bestehenden Frist (5 s, alle 250 ms). **Gewählt.** Hilft auch bei einer Datenbank, die kurz
+  nach dem Pod startet; die Frist bleibt, danach Ablehnung (fail closed). Nachteil: ein falsches
+  Passwort meldet sich erst nach 5 s. Regressionstest: Port, der erst nach 1 s annimmt (ohne die
+  Wiederholung rot, geprüft).
+`backoffLimit: 3` bleibt zusätzlich an den Jobs der Testumgebung.
+
+### E8: P0-16, CONNECT-Recht ausdrücklich in der Migration (22:53)
+
+CloudNativePG entzieht `PUBLIC` das Recht `CONNECT` auf die Datenbank; die Anwendungsrollen
+konnten sich nicht anmelden. Erwogen:
+- (a) Recht in der Einrichtung des Clusters vergeben (Skript): hängt an jeder Umgebung.
+- (b) Neue Migration 0007 vergibt `CONNECT` an die vier Rollen. **Gewählt.** Unabhängig davon,
+  wie die Datenbank angelegt wurde; ein Betreiber kann `PUBLIC` das Recht entziehen. Nur
+  `CONNECT`, kein `CREATE`/`TEMP`; `PUBLIC` bleibt unverändert.
+- (c) In der Migration zusätzlich `PUBLIC` alles entziehen: Härtung, aber Eingriff in die
+  Datenbank über BastionCMS hinaus; als Vorschlag für Phase 1 notiert.
+Das Flächenregister (Entwurf P0-25) erfasst jetzt auch Rechte auf Datenbankebene.
+
+### E9: P0-16, `build.rs` in Keep (22:53)
+
+`sqlx::migrate!` bettet die Migrationen beim Kompilieren ein; ohne `rerun-if-changed` baute
+cargo nach der neuen Datei 0007 nicht neu, das Mason-Image migrierte ohne sie („migrations
+applied“, aber 0007 fehlte). Erwogen: (a) `build.rs` mit `cargo:rerun-if-changed=migrations`
+(Empfehlung von sqlx; neues Build-Skript, ohne Abhängigkeit) **gewählt**; (b) nur
+dokumentieren, `cargo clean` vor Release-Builds: fehleranfällig, betrifft die Datenintegrität.
+Der Wächter-Entwurf P0-25 meldet das neue Build-Skript (Register angepasst). Nebenbei
+gefunden: Der Wächter-Entwurf las die Datenbankrechte aus der gemeinsamen Test-Datenbank und
+hing damit von Login-Rechten aus Testläufen und vom Alter des Containers ab; jetzt eigene
+Wegwerf-Datenbank, ohne Login-Spalte.
+
+### E10: P0-16, Valkey standardmäßig aus, Datenbank-Superuser für die Migration (22:53)
+
+- Valkey: Nach ADR 0015 hat es in der Auslieferung keine Aufgabe; Gatehouse nutzt es nicht.
+  Erwogen: Template entfernen (sauber, aber ob das Backend Valkey braucht, ist offen) oder
+  `enabled: false` **gewählt** (Template bleibt, Policy nur mit Valkey).
+- Migration mit dem CNPG-Superuser (`enableSuperuserAccess: true`): Die Migration legt Rollen
+  an und braucht dafür administrative Rechte; die CNPG-Initialrolle `bastion_owner` bekommt
+  `NOLOGIN`, die Datenbank gehört `postgres`. Für den Betrieb sollte der Superuser-Zugang nach
+  der Einrichtung wieder aus (Phase 1, Betriebsdoku).
+- Gatehouse wartet beim ersten Start ohne Delivery-Secret in `ContainerCreating`; nach dem
+  Anlegen startet die Einrichtung Gatehouse neu.
 
 (wird fortgeschrieben)

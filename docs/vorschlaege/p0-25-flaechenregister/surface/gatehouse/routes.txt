@@ -4,3 +4,4 @@ fallback router deliver
 route health_router /_health/live get
 route health_router /_health/ready get
 route health_router /_health/startup get
+route health_router /_health/status get

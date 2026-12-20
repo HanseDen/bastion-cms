@@ -219,6 +219,15 @@ async fn a_hanging_database_probe_is_cut_off_and_fails() {
 }
 
 #[tokio::test]
+async fn pages_come_from_the_same_source_the_status_probes() {
+    let gatehouse = gatehouse_with(Probed::new(true, Duration::ZERO));
+    gatehouse.set_ready(true);
+    let response = get(Arc::clone(&gatehouse).router(), "example.local", "/news").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(gatehouse.source().probes.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
 async fn requests_do_not_reach_the_database() {
     let gatehouse = gatehouse_with(Probed::new(true, Duration::ZERO));
     measured(&gatehouse).await;

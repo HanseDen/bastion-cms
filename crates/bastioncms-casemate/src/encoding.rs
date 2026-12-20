@@ -166,6 +166,39 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn every_function_with_options_is_looked_at() {
+        // the async and error-context functions carry string encodings as well
+        let utf16 = || -> Box<[CanonicalOption]> { Box::new([CanonicalOption::UTF16]) };
+        for function in [
+            CanonicalFunction::TaskReturn {
+                result: None,
+                options: utf16(),
+            },
+            CanonicalFunction::StreamRead {
+                ty: 0,
+                options: utf16(),
+            },
+            CanonicalFunction::StreamWrite {
+                ty: 0,
+                options: utf16(),
+            },
+            CanonicalFunction::FutureRead {
+                ty: 0,
+                options: utf16(),
+            },
+            CanonicalFunction::FutureWrite {
+                ty: 0,
+                options: utf16(),
+            },
+            CanonicalFunction::ErrorContextNew { options: utf16() },
+            CanonicalFunction::ErrorContextDebugMessage { options: utf16() },
+        ] {
+            assert_eq!(options(&function), [CanonicalOption::UTF16], "{function:?}");
+        }
+        assert!(options(&CanonicalFunction::TaskCancel).is_empty());
+    }
+
+    #[test]
     fn unreadable_bytes_are_refused() {
         assert_eq!(only_utf8(b""), Err(EncodingError::Unreadable));
         assert_eq!(only_utf8(b"not wasm"), Err(EncodingError::Unreadable));

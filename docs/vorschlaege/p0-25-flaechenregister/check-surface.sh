@@ -3,7 +3,7 @@
 # dem Register unter surface/. Jede Abweichung bricht ab: ein Zuwachs muss bewusst im Register
 # eingetragen werden (Review im Pull Request), ein Wegfall ebenfalls, damit das Register stimmt.
 #
-#   check-surface.sh                 prueft alles (Datenbank nur mit BASTION_TEST_DB_CONTAINER)
+#   check-surface.sh                 prueft alles (Datenbank: eigene Wegwerf-Datenbank)
 #   check-surface.sh --update        schreibt den Ist-Stand ins Register (nur durch den Menschen)
 #   check-surface.sh --self-test     prueft die Waechterfunktionen selbst (fuer test-guards.sh)
 #
@@ -96,10 +96,16 @@ wit_from_text() {
   ' | LC_ALL=C sort -u
 }
 
-db_roles() {
+# Rechte nach den Migrationen in einer frischen Datenbank: eigener Container
+# (scripts/test-db.sh spielt alle Migrationen ein), damit Login-Rechte und Reste frueherer
+# Testlaeufe oder ein Container von vor der letzten Migration das Ergebnis nicht veraendern.
+db_roles() (
+  set -euo pipefail
+  eval "$(scripts/test-db.sh start)"
+  trap 'scripts/test-db.sh stop "$BASTION_TEST_DB_CONTAINER" >/dev/null 2>&1 || true' EXIT
   docker exec -i "$BASTION_TEST_DB_CONTAINER" psql -q -At -v ON_ERROR_STOP=1 -U postgres \
     -d bastion_test <"$SURFACE_SQL"
-}
+)
 
 # --- Vergleich -----------------------------------------------------------------------------------
 
@@ -135,7 +141,7 @@ checks() { # gibt "<registerdatei> <befehl...>" je Pruefung aus
     echo "$SURFACE_DIR/$short/routes.txt routes_of $b"
   done
   echo "$SURFACE_DIR/extension-host.txt wit_of"
-  [[ -n "${BASTION_TEST_DB_CONTAINER:-}" ]] && echo "$SURFACE_DIR/db-roles.txt db_roles"
+  echo "$SURFACE_DIR/db-roles.txt db_roles"
   return 0
 }
 wit_of() { wit_from_text <"$WIT"; }
@@ -204,9 +210,5 @@ while read -r register cmd; do
   # Scheitert die Extraktion (cargo, psql), scheitert die Pruefung (pipefail), auch bei Ausgabe.
   $cmd </dev/null | surface_compare "${register#"$SURFACE_DIR"/}" "$register" || status=1
 done < <(checks)
-if [[ -z "${BASTION_TEST_DB_CONTAINER:-}" ]]; then
-  echo "FEHLER: ohne Test-Datenbank keine Pruefung der Datenbankrechte (BASTION_TEST_DB_CONTAINER)." >&2
-  status=1
-fi
 [[ $status -eq 0 ]] && echo "OK: Angriffsflaeche entspricht dem Register."
 exit $status

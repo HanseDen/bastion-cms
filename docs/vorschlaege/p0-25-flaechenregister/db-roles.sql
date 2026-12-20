@@ -1,8 +1,9 @@
--- Rechte aller bastion_*-Rollen, kanonisch sortiert (eine Zeile je Recht)
+-- Rechte aller bastion_*-Rollen, kanonisch sortiert (eine Zeile je Recht). Ohne das
+-- Login-Recht: das setzt die Einrichtung nach der Migration, nicht die Migration selbst.
 WITH roles AS (SELECT oid, rolname FROM pg_roles WHERE rolname LIKE 'bastion\_%')
 SELECT line FROM (
-  SELECT format('role %s login=%s super=%s createdb=%s createrole=%s bypassrls=%s inherit=%s',
-         rolname, rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolbypassrls, rolinherit) AS line
+  SELECT format('role %s super=%s createdb=%s createrole=%s bypassrls=%s inherit=%s',
+         rolname, rolsuper, rolcreatedb, rolcreaterole, rolbypassrls, rolinherit) AS line
     FROM pg_roles WHERE rolname LIKE 'bastion\_%'
   UNION ALL
   SELECT format('member %s of %s', m.rolname, r.rolname)
@@ -30,6 +31,10 @@ SELECT line FROM (
   UNION ALL
   SELECT format('schema %s %s %s', r.rolname, n.nspname, p.privilege_type)
     FROM pg_namespace n, LATERAL aclexplode(n.nspacl) p JOIN roles r ON r.oid = p.grantee
+  UNION ALL
+  SELECT format('database %s %s', r.rolname, p.privilege_type)
+    FROM pg_database d, LATERAL aclexplode(d.datacl) p JOIN roles r ON r.oid = p.grantee
+   WHERE d.datname = current_database()
   UNION ALL
   SELECT format('owner %s %s.%s %s', r.rolname, n.nspname, c.relname, c.relkind)
     FROM pg_class c JOIN roles r ON r.oid = c.relowner JOIN pg_namespace n ON n.oid = c.relnamespace
