@@ -1207,7 +1207,7 @@ unbeaufsichtigt, daher als Datei statt im Chat). Enthalten sind:
 Alles lauffähig und gegen den echten Stand geprüft, Gegenprobe mit zusätzlicher Route.
 Einbauschritte im README. Umsetzung durch den Menschen.
 
-### ☐ P0-26 Maschinenlesbarer Gesundheitsstatus (Vorschlag)
+### ☑ P0-26 Maschinenlesbarer Gesundheitsstatus
 
 **Ziel:** `/_health/status` nur auf dem Health-Port: Zustand je Prüfung (Datenbank erreichbar
 und Antwortzeit, Theme geladen, Auslastung der Verbindungen und Seiten-Permits, Drain) im Format
@@ -1223,6 +1223,19 @@ Konfigurationswerte (Test prüft die genaue Feldmenge); feste Größe; viele Anf
 zusätzliche Datenbanklast; am öffentlichen Port nicht erreichbar; Status `fail`, wenn eine
 Prüfung ausbleibt (fail closed). Offen: welche Felder, ob eine Version (Commit) enthalten sein
 soll.
+
+**Ergebnis (2026-12-20):** `/_health/status` in Gatehouse (`status.rs`), Format
+`application/health+json`, ohne Version (Entscheidung Maintainer). Feste Prüfungen:
+`database:responseTime` (ms), `theme:loaded`, `connections:utilization` und
+`pages:utilization` (Prozent, ab 90 % `warn`), `service:draining`. HTTP 200 bei `pass`/`warn`,
+503 bei `fail`. Die Datenbank wird alle 5 s geprüft (`PageReader::ping`, `SELECT 1`, höchstens
+2 s); `fail`, wenn noch keine Prüfung lief, die letzte älter als drei Takte ist, die Datenbank
+nicht antwortet, die Verbindungsmessung fehlt oder der Dienst abbaut. Tests: genaue Feldmenge,
+nur feste Wörter, höchstens 512 Bytes, 200 Anfragen ergeben genau eine Datenbankprüfung,
+öffentlicher Port antwortet 400, veraltete und hängende Prüfung ergeben `fail`. Review ohne
+hohe oder mittlere Befunde; N1 (fehlende Verbindungsmessung meldete `pass`) behoben, N2
+(Antwortzeit enthält die Wartezeit im Pool) dokumentiert. Für ein Monitoring, das den Status
+liest, braucht der Health-Port eine eigene NetworkPolicy-Regel.
 
 ### ☐ P0-27 Nur UTF-8 an allen Grenzen (Vorschlag)
 
