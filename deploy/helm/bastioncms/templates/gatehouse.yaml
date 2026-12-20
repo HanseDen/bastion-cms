@@ -14,7 +14,11 @@ metadata:
     {{- include "bastioncms.labels" . | nindent 4 }}
 data:
   gatehouse.json: |
-    {{- dict "listen" "0.0.0.0:8080" "health_listen" "0.0.0.0:8081" "database_url_file" "/secrets/db/url" "theme_dir" "/theme" "hosts" .Values.gatehouse.hosts | toJson | nindent 4 }}
+    {{- $config := dict "listen" "0.0.0.0:8080" "health_listen" "0.0.0.0:8081" "database_url_file" "/secrets/db/url" "theme_dir" "/theme" "hosts" .Values.gatehouse.hosts }}
+    {{- if .Values.gatehouse.databaseCaSecret }}
+    {{- $_ := set $config "database_ca_file" "/secrets/db-ca/ca.crt" }}
+    {{- end }}
+    {{- $config | toJson | nindent 4 }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -35,7 +39,7 @@ spec:
         app.kubernetes.io/name: gatehouse
       annotations:
         # Neue Konfiguration = neue Pods (Konfiguration wird nur beim Start gelesen).
-        checksum/config: {{ .Values.gatehouse.hosts | toJson | sha256sum }}
+        checksum/config: {{ list .Values.gatehouse.hosts .Values.gatehouse.databaseCaSecret | toJson | sha256sum }}
     spec:
       serviceAccountName: gatehouse
       automountServiceAccountToken: false
@@ -47,6 +51,12 @@ spec:
           image: {{ include "bastioncms.gatehouseImage" . }}
           imagePullPolicy: IfNotPresent
           args: ["/config/gatehouse.json"]
+          {{- if .Values.gatehouse.databaseCaSecret }}
+          env:
+            # rustls-native-certs laedt dann nur diese Datei und sucht keinen System-Speicher
+            # (Review P0-16, L1); Gatehouse prueft, dass sie genau die CA ist.
+            - { name: SSL_CERT_FILE, value: /secrets/db-ca/ca.crt }
+          {{- end }}
           ports:
             - name: http
               containerPort: 8080
@@ -76,6 +86,9 @@ spec:
           volumeMounts:
             - { name: config, mountPath: /config, readOnly: true }
             - { name: db, mountPath: /secrets/db, readOnly: true }
+            {{- if .Values.gatehouse.databaseCaSecret }}
+            - { name: db-ca, mountPath: /secrets/db-ca, readOnly: true }
+            {{- end }}
             - { name: tmp, mountPath: /tmp }
       volumes:
         - name: config
@@ -89,6 +102,14 @@ spec:
             defaultMode: 0440
             items:
               - { key: url, path: url }
+        {{- if .Values.gatehouse.databaseCaSecret }}
+        - name: db-ca
+          secret:
+            secretName: {{ .Values.gatehouse.databaseCaSecret }}
+            defaultMode: 0444
+            items:
+              - { key: ca.crt, path: ca.crt }
+        {{- end }}
         - name: tmp
           emptyDir:
             medium: Memory

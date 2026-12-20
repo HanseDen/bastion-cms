@@ -503,7 +503,9 @@ async fn startup_fails_closed() {
         run(&config("theme", "db"), never()).await,
         Err(RunError::Database)
     );
-    // with a CA, but on a machine with a system trust store (P0-16)
+    // with a CA, but on a machine with a system trust store (P0-16); refused before anything
+    // is sent, the address is from TEST-NET-1 anyway (review P0-16, L2)
+    std::fs::write(dir.join("db"), "postgres://u:p@192.0.2.1/db").unwrap();
     let mut with_ca = config("theme", "db");
     with_ca.database_ca_file = Some(dir.join("ca.crt"));
     assert_eq!(run(&with_ca, never()).await, Err(RunError::Database));

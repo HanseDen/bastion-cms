@@ -1,0 +1,122 @@
+{{- if .Values.database.cluster.enabled }}
+# PostgreSQL ueber CloudNativePG (P0-16). Der Operator laeuft in eigenem Namespace
+# (cnpg-system) und ist nicht Teil dieses Charts. UTF-8 ausdruecklich (P0-27): Gatehouse und
+# Mason lehnen jede andere Kodierung ab. TLS: CNPG erzeugt Server-Zertifikat und CA
+# (Secret <name>-ca, Schluessel ca.crt); Gatehouse vertraut nur dieser CA.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: {{ .Values.database.cluster.name }}
+  labels:
+    {{- include "bastioncms.labels" . | nindent 4 }}
+spec:
+  instances: {{ .Values.database.cluster.instances }}
+  imageName: {{ .Values.database.cluster.image }}
+  # Migrationen laufen als Superuser (Mason-Job), danach melden sich nur die Anwendungsrollen
+  # an; deren Logins setzt die Einrichtung (deploy/test/k8s-env.sh).
+  enableSuperuserAccess: true
+  bootstrap:
+    initdb:
+      database: bastion
+      owner: bastion_owner
+      encoding: UTF8
+      localeCollate: C
+      localeCType: C
+  postgresql:
+    parameters:
+      client_encoding: UTF8
+  storage:
+    size: {{ .Values.database.cluster.storage }}
+  resources:
+    {{- toYaml .Values.database.cluster.resources | nindent 4 }}
+---
+# Datenbank: hinein nur Gatehouse, Mason und der Operator; hinaus nur DNS, der API-Server
+# (Instanz-Manager) und die eigenen Pods (Replikation).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: database
+  labels:
+    {{- include "bastioncms.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      cnpg.io/cluster: {{ .Values.database.cluster.name }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: gatehouse
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: mason
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: {{ .Values.database.cluster.name }}
+      ports:
+        - { protocol: TCP, port: 5432 }
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.database.cluster.operatorNamespace }}
+      ports:
+        - { protocol: TCP, port: 5432 }
+        - { protocol: TCP, port: 8000 }
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - to:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: {{ .Values.database.cluster.name }}
+      ports:
+        - { protocol: TCP, port: 5432 }
+        - { protocol: TCP, port: 8000 }
+    {{- if .Values.database.cluster.apiServer.cidr }}
+    - to:
+        - ipBlock:
+            cidr: {{ .Values.database.cluster.apiServer.cidr }}
+      ports:
+        - { protocol: TCP, port: {{ .Values.database.cluster.apiServer.port }} }
+    {{- end }}
+---
+# Mason (Migration und Einrichtung als Jobs): hinein nichts, hinaus nur DNS und Datenbank.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mason
+  labels:
+    {{- include "bastioncms.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: mason
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - to:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: {{ .Values.database.cluster.name }}
+      ports:
+        - { protocol: TCP, port: 5432 }
+{{- end }}

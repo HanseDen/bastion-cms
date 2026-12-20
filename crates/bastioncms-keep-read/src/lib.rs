@@ -122,15 +122,35 @@ impl LocalPool {
     ///
     /// # Errors
     ///
-    /// [`ConfigError::TrustStore`] before anything is sent over the network if a system trust
-    /// store exists or is named by `SSL_CERT_FILE`/`SSL_CERT_DIR`; otherwise as
+    /// [`ConfigError::TrustStore`] before anything is sent over the network if `ca` is not
+    /// absolute, a system trust store exists, `SSL_CERT_DIR` is set or `SSL_CERT_FILE` names
+    /// anything but `ca`; otherwise as
     /// [`LocalPool::connect`] (a certificate that does not verify is [`ConfigError::Connect`]).
     pub async fn connect_tls(
         options: PgConnectOptions,
         ca: &std::path::Path,
         max_connections: u32,
     ) -> Result<Self, ConfigError> {
-        tls::check_no_system_store(tls::variable_is_set, tls::path_exists)?;
+        Self::connect_tls_with(
+            options,
+            ca,
+            max_connections,
+            tls::variable,
+            tls::path_exists,
+        )
+        .await
+    }
+
+    /// [`LocalPool::connect_tls`] with the environment and the file system given, so tests
+    /// on a machine with a system store can reach the network part (review P0-16, M1).
+    pub(crate) async fn connect_tls_with(
+        options: PgConnectOptions,
+        ca: &std::path::Path,
+        max_connections: u32,
+        variable: impl Fn(&str) -> Option<std::ffi::OsString>,
+        exists: impl Fn(&std::path::Path) -> bool,
+    ) -> Result<Self, ConfigError> {
+        tls::check_no_system_store(ca, variable, exists)?;
         Self::connect_checked(tls::verified(options, ca), max_connections).await
     }
 
