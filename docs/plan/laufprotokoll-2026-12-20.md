@@ -48,4 +48,15 @@ Maintainer erteilt; Vorabprüfung der Umgebung war vollständig (Werkzeuge, musl
   Zeile 42 `[[ -d "$context" ]] && chmod -R u+w "$context"` einfügen. Im Lauf umgangen durch
   `chmod -R u+w target/image/gatehouse` vor dem Bau (nur `target/`).
 
+### E2: ADR 0015 angenommen, Folgen für andere ADRs (21:40)
+
+- ADR 0015 auf *angenommen*. ADR 0003, 0004 und 0006 bekommen einen Verweis im Status, ihr Text
+  bleibt unverändert (ADRs werden nicht umgeschrieben, sondern überholt).
+- **Vorschlag für den Maintainer (Guardrail):** `CLAUDE.md` nennt unter „Verbindliche
+  Architekturentscheidungen“ noch ADR 0003 („Valkey/Redis ist nie Quelle der Wahrheit“) und die
+  hash-basierte CSP nach ADR 0004. Beides bleibt richtig; ergänzt werden sollte eine Zeile
+  „Delivery liefert nur aus signierten Snapshots (ADR 0015); Gatehouse hat keinen Datenbank-
+  und keinen Valkey-Zugriff“, sobald Phase 1 das umsetzt.
+- Valkey bleibt in Chart und Compose, solange das heutige Gatehouse es braucht (Zwischenstand).
+
 (wird fortgeschrieben)

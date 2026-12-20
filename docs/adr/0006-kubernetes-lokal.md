@@ -1,6 +1,6 @@
 # ADR 0006: Kubernetes als Zielplattform, lokal entwickelt
 
-- **Status:** angenommen
+- **Status:** angenommen; für Gatehouse geändert durch ADR 0015 (2026-12-20)
 - **Datum:** 2026-11-28
 
 ## Kontext

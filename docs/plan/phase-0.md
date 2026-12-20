@@ -950,7 +950,7 @@ gehören, weil sie P0-16, P0-17 und das Ergebnis von P0-18 verändern können.
 
 | Punkt | Entscheidung |
 |---|---|
-| Signierte Snapshots statt Valkey-Cache | ADR-Entwurf und Messung in Phase 0 (P0-20); bis zur Entscheidung TLS und Datenbank im Cluster (P0-16) nur für die Redaktionsseite planen, Gatehouse-Anteile von P0-16 ruhen |
+| Signierte Snapshots statt Valkey-Cache | ADR-Entwurf und Messung in Phase 0 (P0-20); ADR 0015 am 2026-12-20 angenommen, Umsetzung in Phase 1. P0-16 und P0-17 laufen bis dahin mit dem heutigen Gatehouse (Datenbankzugriff) als Zwischenstand |
 | ADR 0010 (Hooks in der Transaktion) | jetzt neu bewerten (P0-21), vor jedem Binary, das Extensions einbindet |
 | Gatehouse härten | ja (P0-22) |
 | Speichern bei großen Seitenbäumen messen | ja (P0-23) |

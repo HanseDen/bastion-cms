@@ -1,6 +1,6 @@
 # ADR 0004: CSP-Strategie für gecachte Seiten und optionales CDN
 
-- **Status:** angenommen
+- **Status:** angenommen; Nr. 3 und 4 geändert durch ADR 0015 (2026-12-20)
 - **Datum:** 2026-11-28
 
 ## Kontext

@@ -1,6 +1,6 @@
 # ADR 0003: Gemeinsamer Cache mit Valkey bzw. Redis
 
-- **Status:** angenommen
+- **Status:** angenommen; für die Auslieferung ersetzt durch ADR 0015 (2026-12-20)
 - **Datum:** 2026-11-28
 
 ## Kontext

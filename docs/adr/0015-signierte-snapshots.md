@@ -1,9 +1,10 @@
 # ADR 0015: Auslieferung aus signierten Snapshots
 
-- **Status:** vorgeschlagen (Entwurf, P0-20). Würde für die Auslieferung ADR 0003 ersetzen,
-  ADR 0004 teilweise ändern (Nr. 3 und 4, siehe Nr. 11) und ADR 0006 für Gatehouse ändern.
-  Valkey hätte danach keine Aufgabe mehr; ob es für das Backend bleibt, wird erst entschieden,
-  wenn es dort einen Bedarf gibt.
+- **Status:** angenommen (2026-12-20, Maintainer). Ersetzt für die Auslieferung ADR 0003,
+  ändert ADR 0004 teilweise (Nr. 3 und 4, siehe Nr. 11) und ADR 0006 für Gatehouse.
+  Valkey hat danach keine Aufgabe mehr; ob es für das Backend bleibt, wird erst entschieden,
+  wenn es dort einen Bedarf gibt. Umgesetzt wird in Phase 1; bis dahin bleibt das heutige
+  Gatehouse mit Datenbankzugriff der Zwischenstand (P0-16, P0-17).
 - **Datum:** 2026-12-17 (Security-Review des Entwurfs eingearbeitet: H1–H3, M1–M7, L1–L4; zweiter Review zu Nr. 12 eingearbeitet: H1–H3, M1–M8, L1–L6)
 
 ## Kontext
