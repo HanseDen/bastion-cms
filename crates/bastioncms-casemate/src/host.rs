@@ -559,9 +559,9 @@ impl ExtensionHost {
         self.extensions.contains_key(id)
     }
 
-    /// Checks and compiles a component. Order: size, hash, signature, string encoding, then
-    /// compilation, then the world check; untrusted bytes are never parsed or compiled before
-    /// the signature verified.
+    /// Checks and compiles a component. Order: size, hash, signature, declared inputs, string
+    /// encoding, then compilation, then the world check; untrusted bytes are never parsed or
+    /// compiled before the signature verified.
     ///
     /// # Errors
     ///

@@ -79,4 +79,69 @@ Weitere Entscheidungen im Entwurf (Begründung im README):
 - **Delivery doppelt geprüft:** Register (sichtbar im Review) und harte Freigabeliste in
   `scripts/` (nicht per `--update` zu umgehen).
 
+### E4: P0-26, Felder und Verhalten des Gesundheitsstatus (22:40)
+
+Festgelegt nach Vorgabe (health+json, ohne Version). Offen gelassene Punkte so entschieden:
+- **Felder:** `database:responseTime`, `theme:loaded`, `connections:utilization`,
+  `pages:utilization`, `service:draining`. Erwogen: (a) nur Datenbank und Drain (weniger
+  verraten, aber Überlast nicht sichtbar); (b) zusätzlich Auslastung in Prozent. **Gewählt (b)**:
+  Prozent statt absoluter Zahlen verrät keine Konfigurationswerte (Limits), zeigt aber Überlast.
+  Nachteil: Last ist für jeden sichtbar, der den Health-Port erreicht (nur Kubelet; ein
+  Monitoring braucht eine eigene NetworkPolicy-Regel).
+- **`theme:loaded` ist immer `pass`:** Gatehouse startet ohne lauffähiges Theme gar nicht. Ein
+  echter Laufzeit-Check wäre erst nötig, wenn Themes nachgeladen werden (nicht geplant).
+- **HTTP-Code:** 200 für `pass` und `warn`, 503 für `fail` (wie im Draft empfohlen). Alternative
+  „immer 200, Zustand nur im Text“ verworfen: einfache Prüfer werten nur den Code aus.
+- **Takt 5 s, Grenze 2 s, veraltet nach drei Takten (15 s), `warn` ab 500 ms bzw. 90 %:**
+  Erfahrungswerte, als Konstanten im Code, nicht konfigurierbar (keine Lockerung per Konfig).
+- **Sonde im selben Pool wie die Seiten** (Review N2): ein voller Pool zeigt sich als langsame
+  oder fehlende Datenbank. Erwogen: eigene Verbindung nur für die Sonde (genauer, aber eine
+  zusätzliche Datenbankverbindung je Pod und eigener Codepfad). Gewählt: gleicher Pool,
+  Bedeutung dokumentiert; eine volle Datenbankanbindung ist für den Betrieb ohnehin ein Befund.
+- **Review N1 behoben:** fehlende Verbindungsmessung meldete `pass`, jetzt `fail` (Regressionstest).
+
+### E5: P0-27, Test-Extension mit UTF-16 (23:05)
+
+Die Abnahme nennt Test-Extensions für UTF-16. Der Bau läuft über
+`scripts/build-test-extensions.sh` (Guardrail), das jede Extension mit `wasm-tools component new`
+im Standard UTF-8 baut; eine Kodierung je Extension kann es nicht. Erwogen:
+- (a) Skript ändern: nicht erlaubt.
+- (b) Den Test zur Laufzeit `wasm-tools` aufrufen lassen: Tests würden ein externes Programm
+  starten; fragil und gegen den Stil der übrigen Tests.
+- (c) Handgeschriebene, minimale Komponenten-Binärdateien im Test (Canonical-Abschnitt mit
+  `lift`/`lower` und der Option utf16 bzw. latin1+utf16, auch verschachtelt), dazu einmalige
+  Gegenprobe mit echten Komponenten. **Gewählt.** Die Prüfung läuft vor dem Kompilieren, daher
+  genügen Bytes, die wasmparser lesen kann. Nachteil: die echte Toolchain-Variante ist nicht
+  dauerhaft im Testlauf.
+- Gegenprobe (manuell, 23:00): `harmless.core.wasm` mit `wasm-tools strip`, dann
+  `wasm-tools component embed --encoding utf16|compact-utf16` und `component new`: beide
+  abgelehnt (`NotUtf8`), utf8 angenommen.
+
+**Vorschlag für dich (Guardrail):** `build-test-extensions.sh` könnte eine optionale Datei
+`string-encoding` je Extension lesen und an `component embed --encoding` geben; dann kann eine
+Test-Extension `utf16-strings` dauerhaft mitlaufen.
+
+Datenbank: die Prüfung sitzt in `LocalPool::connect`, durch den Gatehouse, Mason (also auch
+`migrate`) und die Tests gehen; zusätzlich in der Prüfung jeder neuen Verbindung. CloudNativePG
+legt Datenbanken standardmäßig mit UTF8 an; das Chart setzt es trotzdem ausdrücklich (P0-16).
+
+### E6: P0-27, Kodierung vor statt nach dem Kompilieren geprüft (23:20)
+
+Der Freigabetext für wasmparser sagt „nach Signatur und Kompilieren“. Erwogen:
+- (a) Nach dem Kompilieren: wasmparser sieht nur von wasmtime validierte Bytes. Nachteil: eine
+  Komponente, die ohnehin abgelehnt wird, läuft erst durch Cranelift (Zeit, Angriffsfläche des
+  Compilers).
+- (b) Nach der Signatur, vor dem Kompilieren. **Gewählt.** Gelesen werden nur signierte Bytes;
+  wasmparser ist für feindliche Eingaben gebaut und ist derselbe Parser (gleiche Version im
+  Lockfile), den wasmtime selbst als Erstes anwendet. Nicht Lesbares wird abgelehnt
+  (`InvalidComponent`). Der Review bestätigt (b) als richtig.
+Der Plantext ist nicht umgeschrieben (er dokumentiert die Freigabe), nur mit einer Anmerkung
+versehen.
+
+Review P0-27: M1 (Probe-Verbindung ohne Zeitgrenze, Start konnte hängen) behoben, L3
+(`client_encoding` im Release-Check) behoben, L2 (Grund der Ablehnung im Log, Test „migrate
+gegen LATIN1 ändert nichts“) behoben, je mit Test. L1 (echte UTF-16-Test-Extension) siehe E5,
+braucht eine Änderung an `scripts/build-test-extensions.sh` durch dich. Hinweis „genau eine
+wasmparser-Version im Lockfile“ als Wächter: Vorschlag an dich (Skript).
+
 (wird fortgeschrieben)

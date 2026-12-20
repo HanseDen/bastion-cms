@@ -311,6 +311,24 @@ async fn health_paths_are_not_served_on_the_public_port() {
 }
 
 #[test]
+fn the_database_ca_is_optional() {
+    // P0-16: absent = only a local database; given = TLS against exactly that CA
+    let good = r#"{"listen": "127.0.0.1:8080", "health_listen": "127.0.0.1:8081", "database_url_file": "/run/secrets/db",
+                   "theme_dir": "/theme", "hosts": {"example.local": 1}}"#;
+    assert_eq!(Config::parse(good).unwrap().database_ca_file, None);
+    let with_ca = good.replace(
+        r#""theme_dir""#,
+        r#""database_ca_file": "/secrets/ca/ca.crt", "theme_dir""#,
+    );
+    assert_eq!(
+        Config::parse(&with_ca).unwrap().database_ca_file,
+        Some(std::path::PathBuf::from("/secrets/ca/ca.crt"))
+    );
+    let not_a_path = good.replace(r#""theme_dir""#, r#""database_ca_file": 7, "theme_dir""#);
+    assert_eq!(Config::parse(&not_a_path).err(), Some(ConfigError::Invalid));
+}
+
+#[test]
 fn configuration_is_strict() {
     let good = r#"{"listen": "127.0.0.1:8080", "health_listen": "127.0.0.1:8081", "database_url_file": "/run/secrets/db",
                    "theme_dir": "/theme", "hosts": {"example.local": 1}}"#;
@@ -455,6 +473,7 @@ async fn startup_fails_closed() {
         listen: "127.0.0.1:0".to_owned(),
         health_listen: "127.0.0.1:0".to_owned(),
         database_url_file: dir.join(secret),
+        database_ca_file: None,
         theme_dir: dir.join(theme),
         hosts: HostTable([("example.local".to_owned(), 1)].into()),
     };
@@ -484,6 +503,10 @@ async fn startup_fails_closed() {
         run(&config("theme", "db"), never()).await,
         Err(RunError::Database)
     );
+    // with a CA, but on a machine with a system trust store (P0-16)
+    let mut with_ca = config("theme", "db");
+    with_ca.database_ca_file = Some(dir.join("ca.crt"));
+    assert_eq!(run(&with_ca, never()).await, Err(RunError::Database));
     drop(std::fs::remove_dir_all(&dir));
     assert_eq!(RunError::Serve.to_string(), "delivery could not run");
 }
@@ -501,6 +524,7 @@ async fn starts_with_a_local_database_and_stops_cleanly() {
         listen: "127.0.0.1:0".to_owned(),
         health_listen: "127.0.0.1:0".to_owned(),
         database_url_file: dir.join("db"),
+        database_ca_file: None,
         theme_dir: dir.join("theme"),
         hosts: HostTable([("example.local".to_owned(), 1)].into()),
     };
@@ -623,6 +647,7 @@ async fn startup_refuses_a_page_template_that_cannot_render() {
         listen: "127.0.0.1:0".to_owned(),
         health_listen: "127.0.0.1:0".to_owned(),
         database_url_file: dir.join("db"),
+        database_ca_file: None,
         theme_dir: dir.join("theme"),
         hosts: HostTable([("example.local".to_owned(), 1)].into()),
     };

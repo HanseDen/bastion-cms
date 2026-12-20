@@ -59,9 +59,16 @@ pub async fn run(
     let url =
         read_limited(&config.database_url_file, MAX_SECRET_BYTES).ok_or(RunError::Database)?;
     let options = sqlx_options(url.trim())?;
-    let pool = bastioncms_keep_read::LocalPool::connect(options, 8)
-        .await
-        .map_err(|_| RunError::Database)?;
+    let pool = match &config.database_ca_file {
+        None => bastioncms_keep_read::LocalPool::connect(options, 8).await,
+        Some(ca) => bastioncms_keep_read::LocalPool::connect_tls(options, ca, 8).await,
+    }
+    .map_err(|refused| {
+        // only the variant (remote host, trust store, encoding, ...), never the URL
+        // (review P0-27, L2)
+        tracing::error!(?refused, "database connection refused");
+        RunError::Database
+    })?;
     let listener = tokio::net::TcpListener::bind(&config.listen)
         .await
         .map_err(|_| RunError::Serve)?;

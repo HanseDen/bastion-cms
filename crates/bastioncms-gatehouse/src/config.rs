@@ -27,6 +27,11 @@ pub struct Config {
     pub health_listen: String,
     /// File with the database URL (role `bastion_delivery`).
     pub database_url_file: PathBuf,
+    /// File with the CA of the database (e.g. from a Secret). Given: TLS with `verify-full`
+    /// against exactly this CA, to any host, but only where no system trust store exists
+    /// (P0-16). Absent: only a database on the local machine.
+    #[serde(default)]
+    pub database_ca_file: Option<PathBuf>,
     /// Directory of the theme.
     pub theme_dir: PathBuf,
     /// Host name (lower case, without port) to site.

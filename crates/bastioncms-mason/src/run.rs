@@ -11,12 +11,13 @@ use crate::command::Command;
 use crate::policy::{operator_admin, service_store};
 use crate::{MAX_INPUT_BYTES, MasonError, connect, page_schema, read_limited};
 
-/// Runs `command` and returns a line for the operator.
-pub(crate) async fn run(command: Command<'_>) -> Result<String, MasonError> {
+/// Runs `command` (connecting over TLS against `ca` if given) and returns a line for the
+/// operator.
+pub(crate) async fn run(command: Command<'_>, ca: Option<&str>) -> Result<String, MasonError> {
     let cli = [AuditSource::cli()];
     match command {
         Command::Migrate { url_file } => {
-            let pool = connect(url_file).await?;
+            let pool = connect(url_file, ca).await?;
             migrator()
                 .run(pool.pool())
                 .await
@@ -29,7 +30,7 @@ pub(crate) async fn run(command: Command<'_>) -> Result<String, MasonError> {
             site,
             root,
         } => {
-            let admin = operator_admin(connect(url_file).await?, operator);
+            let admin = operator_admin(connect(url_file, ca).await?, operator);
             let revision = admin
                 .setup(async |setup| {
                     let auth = setup
@@ -47,7 +48,7 @@ pub(crate) async fn run(command: Command<'_>) -> Result<String, MasonError> {
             parent,
             page,
         } => {
-            let store = service_store(connect(url_file).await?, service, site);
+            let store = service_store(connect(url_file, ca).await?, service, site);
             let revision = store
                 .transaction(site, async |tx| {
                     let auth = tx
@@ -68,7 +69,7 @@ pub(crate) async fn run(command: Command<'_>) -> Result<String, MasonError> {
         } => {
             let text = read_limited(Path::new(input_file), MAX_INPUT_BYTES)?;
             let input: PageInput = serde_json::from_str(&text).map_err(|_| MasonError::Input)?;
-            let store = service_store(connect(url_file).await?, service, site);
+            let store = service_store(connect(url_file, ca).await?, service, site);
             let schema = page_schema();
             let revision = store
                 .transaction(site, async |tx| {

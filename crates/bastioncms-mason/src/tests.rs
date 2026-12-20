@@ -318,3 +318,67 @@ async fn the_cli_refuses_bad_input_and_wrong_roles() {
     assert_eq!(MasonError::Io.to_string(), "command failed");
     drop(std::fs::remove_dir_all(&env.dir));
 }
+
+#[tokio::test]
+async fn migrate_refuses_a_database_in_another_encoding() {
+    // review P0-27, L2: the migration stops before it changes anything
+    let _serial = SERIAL.lock().await;
+    let url = std::env::var("DATABASE_URL")
+        .expect("DATABASE_URL missing; start the test database with scripts/test-db.sh");
+    let server = PgConnectOptions::from_str(&url).unwrap();
+    let mut conn = sqlx::PgConnection::connect_with(&server).await.unwrap();
+    let database = format!("bastion_latin_{}", random_hex(6));
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE DATABASE {database} TEMPLATE template0 ENCODING 'LATIN1' LC_COLLATE 'C' LC_CTYPE 'C'"
+    )))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let dir = std::env::temp_dir().join(format!("bastion-mason-{}", random_hex(4)));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let password = url
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split_once('@'))
+        .and_then(|(user, _)| user.split_once(':'))
+        .map(|(_, password)| password.to_owned())
+        .unwrap();
+    let latin = server.clone().database(&database);
+    let admin = write_url(&dir, "latin", &latin, &password);
+    assert_eq!(
+        execute(&["migrate", &admin]).await,
+        Err(MasonError::Connect)
+    );
+    let mut check = sqlx::PgConnection::connect_with(&latin).await.unwrap();
+    let schema: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'bastion')",
+    )
+    .fetch_one(&mut check)
+    .await
+    .unwrap();
+    assert!(!schema, "the migration must not have started");
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[tokio::test]
+async fn tls_needs_a_machine_without_system_trust_store() {
+    // P0-16: refused on this machine (it has a store) before anything is sent; the option
+    // stands before the command and needs one after it
+    let dir = std::env::temp_dir().join(format!("bastion-mason-tls-{}", random_hex(4)));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let remote = dir.join("remote");
+    std::fs::write(&remote, "postgres://u@192.0.2.1/db").unwrap();
+    let remote = remote.to_str().unwrap();
+    assert_eq!(
+        execute(&["--database-ca", "/nonexistent-ca.crt", "migrate", remote]).await,
+        Err(MasonError::Connect)
+    );
+    assert_eq!(
+        execute(&["--database-ca", "/nonexistent-ca.crt"]).await,
+        Err(MasonError::Usage)
+    );
+    assert_eq!(
+        execute(&["migrate", remote, "--database-ca", "/x"]).await,
+        Err(MasonError::Usage)
+    );
+    drop(std::fs::remove_dir_all(&dir));
+}

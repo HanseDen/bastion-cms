@@ -1,6 +1,7 @@
 //! Mason: the CLI for setup and migrations (P0-13).
 //!
 //! ```text
+//! bastion-mason [--database-ca <ca-file>] <command> …
 //! bastion-mason migrate     <url-file>
 //! bastion-mason create-site <url-file> <operator> <site> <root>
 //! bastion-mason create-page <url-file> <service> <site> <parent> <page>
@@ -15,7 +16,9 @@
 //!   the firewall, and Keep re-checks and audits. The CLI has no SQL of its own.
 //! - Every audit entry of the CLI carries the source `mason-cli`.
 //! - Database URLs (with passwords) are only read from files, never from arguments, which
-//!   other users of the machine could see in the process list. Only local hosts (until P0-16).
+//!   other users of the machine could see in the process list. Without `--database-ca` only
+//!   local hosts; with it TLS `verify-full` against exactly that CA, and only where no system
+//!   trust store exists (P0-16, see `LocalPool::connect_tls`).
 //! - `migrate` needs a role with DDL rights (the owner of the schema, `bastion_migrate`);
 //!   `create-site` the role `bastion_setup`, which owns nothing (ADR 0011), with a token for
 //!   the installation; the others `bastion_backend`.
@@ -90,12 +93,19 @@ fn read_limited(path: &Path, max: u64) -> Result<String, MasonError> {
     Ok(text)
 }
 
-async fn connect(url_file: &str) -> Result<LocalPool, MasonError> {
+async fn connect(url_file: &str, ca: Option<&str>) -> Result<LocalPool, MasonError> {
     let url = read_limited(Path::new(url_file), MAX_URL_BYTES)?;
     let options: PgConnectOptions = url.trim().parse().map_err(|_| MasonError::Connect)?;
-    LocalPool::connect(options, 2)
-        .await
-        .map_err(|_| MasonError::Connect)
+    let pool = match ca {
+        None => LocalPool::connect(options, 2).await,
+        Some(ca) => LocalPool::connect_tls(options, Path::new(ca), 2).await,
+    };
+    pool.map_err(|refused| {
+        // only the variant (remote host, trust store, encoding, ...), never the URL
+        // (review P0-27, L2)
+        tracing::error!(?refused, "database connection refused");
+        MasonError::Connect
+    })
 }
 
 /// The page schema of phase 0 (one layout `standard`).
@@ -120,7 +130,11 @@ pub fn page_schema() -> PageSchema {
 ///
 /// [`MasonError`].
 pub async fn execute(args: &[&str]) -> Result<String, MasonError> {
-    run::run(command::Command::parse(args)?).await
+    let (ca, rest) = match *args {
+        ["--database-ca", ca, ref rest @ ..] => (Some(ca), rest),
+        _ => (None, args),
+    };
+    run::run(command::Command::parse(rest)?, ca).await
 }
 
 #[cfg(test)]

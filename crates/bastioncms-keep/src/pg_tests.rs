@@ -2537,3 +2537,61 @@ async fn databases_in_another_encoding_are_refused() {
         }
     }
 }
+
+#[tokio::test]
+async fn tls_is_refused_where_a_system_trust_store_exists() {
+    // P0-16: the development machine has a system store, which would be trusted besides the
+    // CA; refused before anything is sent (the address is unreachable on purpose)
+    assert!(
+        std::path::Path::new("/etc/ssl").exists(),
+        "the test expects a machine with a system trust store"
+    );
+    let remote = PgConnectOptions::from_str("postgres://u@192.0.2.1/x").unwrap();
+    assert_eq!(
+        LocalPool::connect_tls(remote, std::path::Path::new("/nonexistent-ca.crt"), 1)
+            .await
+            .err(),
+        Some(bastioncms_keep_read::ConfigError::TrustStore)
+    );
+}
+
+#[tokio::test]
+async fn a_silent_database_does_not_hang_the_start() {
+    // review P0-27, M1: the encoding probe is bounded like the pool
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let held = tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((stream, _)) = silent.accept().await {
+            open.push(stream);
+        }
+    });
+    let options = PgConnectOptions::from_str(&format!("postgres://u@127.0.0.1:{port}/x")).unwrap();
+    let started = std::time::Instant::now();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        LocalPool::connect(options, 1),
+    )
+    .await
+    .expect("connect must give up by itself");
+    assert_eq!(
+        result.err(),
+        Some(bastioncms_keep_read::ConfigError::Connect)
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    held.abort();
+}
+
+#[tokio::test]
+async fn a_connection_switched_to_another_encoding_is_not_reused() {
+    // review P0-27, L3
+    let delivery = local(&setup().await.delivery, 1).await;
+    let before = backend_pid(&delivery).await;
+    let mut conn = delivery.pool().acquire().await.unwrap();
+    sqlx::raw_sql("SET client_encoding TO 'LATIN1'")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    assert_ne!(backend_pid(&delivery).await, before);
+}

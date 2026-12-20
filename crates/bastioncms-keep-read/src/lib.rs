@@ -12,13 +12,16 @@
 //!   `set_config('bastion.site', …, true)`, the function form of `SET LOCAL`: it ends with the
 //!   transaction, so a pooled connection never carries it into the next one. Row-level
 //!   security returns nothing without it (fail closed).
-//! - Until TLS is built in (P0-16), only connections to the local machine are accepted
-//!   ([`check_local`]).
+//! - Without TLS only connections to the local machine are accepted ([`check_local`]); to
+//!   another machine only with `verify-full` against exactly the CA from the Secret and
+//!   without any system trust store ([`LocalPool::connect_tls`], P0-16).
 //! - SQL only through the `sqlx` macros, always parameterized (invariant I7). One exception:
 //!   the constant release check of the pool, see `RELEASE_CHECK`.
 
 use bastioncms_domain::{MAX_TREE_DEPTH, PageId, SiteId};
 pub use sqlx::postgres::PgConnectOptions;
+
+mod tls;
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{Postgres, Row, Transaction};
 
@@ -44,9 +47,13 @@ impl core::error::Error for ReadError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ConfigError {
-    /// The database host is not the local machine; without TLS (until P0-16) the connection
-    /// would cross the network unencrypted.
+    /// The database host is not the local machine; without TLS the connection would cross
+    /// the network unencrypted.
     RemoteHost,
+    /// A TLS connection was asked for where a system trust store exists (`SSL_CERT_FILE`,
+    /// `SSL_CERT_DIR` or a system certificate directory): it would be trusted besides the CA
+    /// from the Secret (P0-16).
+    TrustStore,
     /// No connection could be made, or a new connection already carries a site context (a
     /// default from the role, the database or the connection options would make queries
     /// without context see that site instead of nothing).
@@ -87,8 +94,8 @@ pub fn check_local(options: &PgConnectOptions) -> Result<(), ConfigError> {
 /// How long [`LocalPool::connect`] waits for a usable connection.
 const CONNECT_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(5);
 
-/// A connection pool to a database on the local machine whose connections start without a
-/// site context, and are closed instead of reused if they come back with one. The only way to give Keep a database (review P0-11, L1 and L2).
+/// A connection pool to a database on the local machine (or, verified by TLS, on another; the
+/// name predates P0-16) whose connections start without a site context, and are closed instead of reused if they come back with one. The only way to give Keep a database (review P0-11, L1 and L2).
 #[derive(Debug, Clone)]
 pub struct LocalPool(PgPool);
 
@@ -106,6 +113,31 @@ impl LocalPool {
         max_connections: u32,
     ) -> Result<Self, ConfigError> {
         check_local(&options)?;
+        Self::connect_checked(options, max_connections).await
+    }
+
+    /// Connects to a database on any host over TLS with `verify-full` against exactly the CA
+    /// in the file `ca` (P0-16); `sslmode` and `sslrootcert` from the URL or the environment
+    /// are overwritten.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::TrustStore`] before anything is sent over the network if a system trust
+    /// store exists or is named by `SSL_CERT_FILE`/`SSL_CERT_DIR`; otherwise as
+    /// [`LocalPool::connect`] (a certificate that does not verify is [`ConfigError::Connect`]).
+    pub async fn connect_tls(
+        options: PgConnectOptions,
+        ca: &std::path::Path,
+        max_connections: u32,
+    ) -> Result<Self, ConfigError> {
+        tls::check_no_system_store(tls::variable_is_set, tls::path_exists)?;
+        Self::connect_checked(tls::verified(options, ca), max_connections).await
+    }
+
+    async fn connect_checked(
+        options: PgConnectOptions,
+        max_connections: u32,
+    ) -> Result<Self, ConfigError> {
         // The search path is pinned for the session (source "client", above role and database
         // defaults): unqualified functions and operators in Keep's queries, e.g. `set_config`
         // in [`begin_for_site`], always mean pg_catalog's. Tables are always named `bastion.…`.
@@ -113,18 +145,11 @@ impl LocalPool {
         let options = options.options([("search_path", "pg_catalog")]);
         // Only UTF-8, never a conversion (P0-27): checked once with its own error before the
         // pool exists, and again in the check of every new connection below.
-        let mut probe = <sqlx::PgConnection as sqlx::Connection>::connect_with(&options)
+        // Bounded like the pool (review P0-27, M1): a peer that accepts and stays silent must
+        // not hang the start.
+        let utf8 = tokio::time::timeout(CONNECT_TIMEOUT, encoding_is_utf8(&options))
             .await
-            .map_err(|_| ConfigError::Connect)?;
-        let utf8 = sqlx::query_scalar!(
-            r#"SELECT pg_catalog.current_setting('server_encoding') OPERATOR(pg_catalog.=) 'UTF8'
-                  AND pg_catalog.current_setting('client_encoding') OPERATOR(pg_catalog.=) 'UTF8'
-                  AS "utf8!""#
-        )
-        .fetch_one(&mut probe)
-        .await
-        .map_err(|_| ConfigError::Connect)?;
-        drop(sqlx::Connection::close(probe).await);
+            .map_err(|_| ConfigError::Connect)??;
         if !utf8 {
             return Err(ConfigError::Encoding);
         }
@@ -171,6 +196,23 @@ impl LocalPool {
     }
 }
 
+/// Whether a fresh connection with `options` sees UTF-8 on both sides (P0-27).
+async fn encoding_is_utf8(options: &PgConnectOptions) -> Result<bool, ConfigError> {
+    let mut probe = <sqlx::PgConnection as sqlx::Connection>::connect_with(options)
+        .await
+        .map_err(|_| ConfigError::Connect)?;
+    let utf8 = sqlx::query_scalar!(
+        r#"SELECT pg_catalog.current_setting('server_encoding') OPERATOR(pg_catalog.=) 'UTF8'
+              AND pg_catalog.current_setting('client_encoding') OPERATOR(pg_catalog.=) 'UTF8'
+              AS "utf8!""#
+    )
+    .fetch_one(&mut probe)
+    .await
+    .map_err(|_| ConfigError::Connect)?;
+    drop(sqlx::Connection::close(probe).await);
+    Ok(utf8)
+}
+
 /// The release check, sent with the simple query protocol so it is a single statement in a
 /// transaction of its own when no block is open: then `statement_timestamp()` equals
 /// `transaction_timestamp()`; inside a block left open, the transaction started earlier.
@@ -201,10 +243,12 @@ const RELEASE_CHECK: &str = "SELECT \
      AND current_user OPERATOR(pg_catalog.=) session_user \
      AND pg_catalog.current_setting('session_replication_role') OPERATOR(pg_catalog.=) 'origin' \
      AND (SELECT s.setting OPERATOR(pg_catalog.=) s.reset_val FROM pg_catalog.pg_settings s \
-          WHERE s.name OPERATOR(pg_catalog.=) 'search_path')";
+          WHERE s.name OPERATOR(pg_catalog.=) 'search_path') \
+     AND pg_catalog.current_setting('client_encoding') OPERATOR(pg_catalog.=) 'UTF8'";
 
 /// Whether a returned connection may be reused: no site context, no open transaction, no
-/// changed session role, triggers active, `search_path` unchanged. A database error or `false` closes it gracefully; a broken
+/// changed session role, triggers active, `search_path` unchanged, `client_encoding` still
+/// UTF-8 (review P0-27, L3). A database error or `false` closes it gracefully; a broken
 /// connection is passed on as an error, so sqlx drops it without a goodbye (fail closed
 /// either way).
 async fn released_clean(connection: &mut sqlx::PgConnection) -> Result<bool, sqlx::Error> {

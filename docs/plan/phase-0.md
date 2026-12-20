@@ -1260,7 +1260,8 @@ mit `string-encoding=utf16` bzw. `latin1+utf16` wird beim Laden abgelehnt, mit U
 `deps-allowlist.txt` durch den Menschen):** `wasmparser` 0.263.0, nur in `bastioncms-casemate`.
 - Zweck: den Canonical-Abschnitt der Komponente lesen (`CanonicalOption::UTF8`, `UTF16`,
   `CompactUTF16`) und alles außer UTF-8 ablehnen. Geprüft wird nach Signatur und Kompilieren,
-  also nur an signierten, von wasmtime schon validierten Komponenten.
+  also nur an signierten, von wasmtime schon validierten Komponenten. *Umgesetzt (2026-12-20):
+  nach der Signatur, aber vor dem Kompilieren; Begründung im Laufprotokoll 2026-12-20, E6.*
 - Maintainer: Bytecode Alliance (Repository `bytecodealliance/wasm-tools`, auf crates.io
   veröffentlicht über das Konto `wasmtime-publish`, wie wasmtime selbst).
 - Downloads: 353.369.286 gesamt, 119.645.638 in 90 Tagen; Version 0.263.0 vom 2026-10-30
