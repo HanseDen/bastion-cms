@@ -2506,3 +2506,34 @@ async fn join_all<F: std::future::Future<Output = Result<(), StoreError>>>(
     .await;
     outcomes.into_iter().flatten().collect()
 }
+
+// --- only UTF-8 at the boundaries (P0-27) ---------------------------------------------------
+
+#[tokio::test]
+async fn databases_in_another_encoding_are_refused() {
+    let url = std::env::var("DATABASE_URL")
+        .expect("DATABASE_URL missing; start the test database with scripts/test-db.sh");
+    let server = PgConnectOptions::from_str(&url).unwrap();
+    let mut conn = PgConnection::connect_with(&server).await.unwrap();
+    for encoding in ["LATIN1", "SQL_ASCII", "UTF8"] {
+        let database = format!("bastion_enc_{}", random_hex(6));
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE DATABASE {database} TEMPLATE template0 ENCODING '{encoding}' \
+             LC_COLLATE 'C' LC_CTYPE 'C'"
+        )))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let connected = LocalPool::connect(server.clone().database(&database), 1).await;
+        if encoding == "UTF8" {
+            // the counter-check: the same setup in UTF-8 connects
+            assert!(connected.is_ok(), "{encoding}");
+        } else {
+            assert_eq!(
+                connected.err(),
+                Some(bastioncms_keep_read::ConfigError::Encoding),
+                "{encoding}"
+            );
+        }
+    }
+}

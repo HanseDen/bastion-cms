@@ -35,6 +35,9 @@ proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 # wasmtime: ohne cache (ADR 0005), ohne WASI, ohne async (kein wasmtime-fiber).
 # 51.0.2 (2026-12-20): RUSTSEC-2026-0691, -0692, -0693.
 wasmtime = { version = "51.0.2", default-features = false, features = ["runtime", "cranelift", "component-model", "std"] }
+# Nur Lesen der Canonical-Optionen (P0-27, nur UTF-8); Version wie wasmtime, kein neuer Code im
+# Build (std und component-model aktiviert wasmtime bereits).
+wasmparser = { version = "0.263.0", default-features = false, features = ["std", "component-model"] }
 ed25519-dalek = { version = "3.0.0", default-features = false }
 sha2 = { version = "0.11.3", default-features = false }
 # sqlx: Makros pruefen gegen die Test-DB. TLS seit P0-16 (2026-12-20) ueber rustls mit aws-lc-rs

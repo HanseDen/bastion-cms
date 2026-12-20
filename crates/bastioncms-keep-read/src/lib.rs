@@ -51,6 +51,10 @@ pub enum ConfigError {
     /// default from the role, the database or the connection options would make queries
     /// without context see that site instead of nothing).
     Connect,
+    /// The database or the connection does not use UTF-8 (`server_encoding` and
+    /// `client_encoding` must both be `UTF8`); BastionCMS never converts character sets
+    /// (P0-27).
+    Encoding,
 }
 
 impl core::fmt::Display for ConfigError {
@@ -95,7 +99,8 @@ impl LocalPool {
     ///
     /// [`ConfigError::RemoteHost`] before anything is sent over the network;
     /// [`ConfigError::Connect`] if the database is unreachable or a fresh connection has a
-    /// site context or a search path other than `pg_catalog`.
+    /// site context or a search path other than `pg_catalog`; [`ConfigError::Encoding`] if
+    /// the database or the connection is not UTF-8 (P0-27).
     pub async fn connect(
         options: PgConnectOptions,
         max_connections: u32,
@@ -106,6 +111,23 @@ impl LocalPool {
         // in [`begin_for_site`], always mean pg_catalog's. Tables are always named `bastion.…`.
         // Re-review of the release check, N1.
         let options = options.options([("search_path", "pg_catalog")]);
+        // Only UTF-8, never a conversion (P0-27): checked once with its own error before the
+        // pool exists, and again in the check of every new connection below.
+        let mut probe = <sqlx::PgConnection as sqlx::Connection>::connect_with(&options)
+            .await
+            .map_err(|_| ConfigError::Connect)?;
+        let utf8 = sqlx::query_scalar!(
+            r#"SELECT pg_catalog.current_setting('server_encoding') OPERATOR(pg_catalog.=) 'UTF8'
+                  AND pg_catalog.current_setting('client_encoding') OPERATOR(pg_catalog.=) 'UTF8'
+                  AS "utf8!""#
+        )
+        .fetch_one(&mut probe)
+        .await
+        .map_err(|_| ConfigError::Connect)?;
+        drop(sqlx::Connection::close(probe).await);
+        if !utf8 {
+            return Err(ConfigError::Encoding);
+        }
         let pool = PgPoolOptions::new()
             .max_connections(max_connections)
             .acquire_timeout(CONNECT_TIMEOUT)
@@ -116,7 +138,11 @@ impl LocalPool {
                         r#"SELECT coalesce(pg_catalog.current_setting('bastion.site', true), '')
                                   OPERATOR(pg_catalog.=) ''
                               AND pg_catalog.current_setting('search_path')
-                                  OPERATOR(pg_catalog.=) 'pg_catalog' AS "clean!""#
+                                  OPERATOR(pg_catalog.=) 'pg_catalog'
+                              AND pg_catalog.current_setting('server_encoding')
+                                  OPERATOR(pg_catalog.=) 'UTF8'
+                              AND pg_catalog.current_setting('client_encoding')
+                                  OPERATOR(pg_catalog.=) 'UTF8' AS "clean!""#
                     )
                     .fetch_one(&mut *connection)
                     .await?;

@@ -30,6 +30,7 @@
 
 mod admission;
 mod capabilities;
+mod encoding;
 mod host;
 mod inputs;
 mod limits;

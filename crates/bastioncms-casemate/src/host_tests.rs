@@ -2952,3 +2952,37 @@ mod saving_pg {
         assert_eq!(stored(site, NEWS).await.unwrap().title, "zweit");
     }
 }
+
+// --- only UTF-8 (P0-27) --------------------------------------------------------------------
+
+#[test]
+fn signed_component_with_utf16_strings_is_refused() {
+    for encoding in [0x01, 0x02] {
+        for nested in [false, true] {
+            let mut host = host();
+            let bytes = crate::encoding::tests::component_lifting(encoding, nested);
+            let manifest = manifest_for("utf16", &bytes, &signer());
+            assert_eq!(
+                host.load(&manifest, &bytes),
+                Err(LoadError::NotUtf8),
+                "{encoding} {nested}"
+            );
+            assert!(!host.is_loaded(&manifest.id));
+        }
+    }
+}
+
+#[test]
+fn the_encoding_is_read_only_after_the_signature() {
+    // unsigned bytes with UTF-16 fail on the signature, not on the encoding
+    let mut host = host();
+    let bytes = crate::encoding::tests::component_lifting(0x01, false);
+    let mut manifest = manifest_for(
+        "utf16",
+        &bytes,
+        &SigningKey::from_bytes(&OTHER_TEST_ONLY_SEED),
+    );
+    assert_eq!(host.load(&manifest, &bytes), Err(LoadError::BadSignature));
+    manifest = manifest_for("utf16", b"other bytes", &signer());
+    assert_eq!(host.load(&manifest, &bytes), Err(LoadError::HashMismatch));
+}

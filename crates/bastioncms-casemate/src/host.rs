@@ -1,5 +1,6 @@
 //! The extension host: loading, limits, and the `before-save` call.
 
+use crate::encoding::{self, EncodingError};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -63,6 +64,9 @@ pub enum LoadError {
     /// The manifest declares inputs without the capability `content.read` for the content
     /// type of pages (ADR 0014, Nr. 1).
     InputsNotPermitted,
+    /// A canonical function passes strings as UTF-16 or latin1+UTF-16; only UTF-8 is
+    /// accepted, the host never converts character sets (P0-27).
+    NotUtf8,
 }
 
 impl core::fmt::Display for LoadError {
@@ -555,8 +559,9 @@ impl ExtensionHost {
         self.extensions.contains_key(id)
     }
 
-    /// Checks and compiles a component. Order: size, hash, signature, then compilation, then
-    /// the world check; untrusted bytes are never compiled before the signature verified.
+    /// Checks and compiles a component. Order: size, hash, signature, string encoding, then
+    /// compilation, then the world check; untrusted bytes are never parsed or compiled before
+    /// the signature verified.
     ///
     /// # Errors
     ///
@@ -589,6 +594,11 @@ impl ExtensionHost {
         if manifest.inputs.depends_on_tree() {
             return Err(LoadError::InputsNotPermitted);
         }
+
+        encoding::only_utf8(component).map_err(|refused| match refused {
+            EncodingError::NotUtf8 => LoadError::NotUtf8,
+            EncodingError::Unreadable => LoadError::InvalidComponent,
+        })?;
 
         let compiled =
             Component::new(&self.engine, component).map_err(|_| LoadError::InvalidComponent)?;

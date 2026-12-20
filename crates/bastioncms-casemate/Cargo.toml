@@ -13,6 +13,7 @@ bastioncms-warden.workspace = true
 bastioncms-portcullis.workspace = true
 bastioncms-keep.workspace = true
 wasmtime.workspace = true
+wasmparser.workspace = true
 ed25519-dalek.workspace = true
 sha2.workspace = true
 serde.workspace = true
