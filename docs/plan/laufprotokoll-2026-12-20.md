@@ -59,4 +59,24 @@ Maintainer erteilt; Vorabprüfung der Umgebung war vollständig (Werkzeuge, musl
   und keinen Valkey-Zugriff“, sobald Phase 1 das umsetzt.
 - Valkey bleibt in Chart und Compose, solange das heutige Gatehouse es braucht (Zwischenstand).
 
+### E3: P0-25 als Datei statt im Chat (21:55)
+
+Die Aufgabe verlangt den Vorschlag „im Chat“. Im unbeaufsichtigten Lauf ginge er im Verlauf
+unter. Erwogen:
+- (a) Nur im Abschlussbericht im Chat: entspricht der Aufgabe, ist aber schwer prüfbar, und die
+  Skriptentwürfe wären nicht getestet.
+- (b) Als lauffähige Entwürfe unter `docs/vorschlaege/` (nicht unter `scripts/`, Guardrail):
+  prüfbar, getestet, für die Umsetzung nur noch umzuziehen. **Gewählt.** Nachteil: ein
+  Verzeichnis mit Skripten außerhalb von `scripts/`, das kein Wächter aufruft. Es ist als
+  ENTWURF gekennzeichnet und sollte nach der Umsetzung gelöscht werden.
+
+Weitere Entscheidungen im Entwurf (Begründung im README):
+- **Crates ohne Version:** sonst bei jedem Patch-Update rot; Versionen prüfen schon Lockfile,
+  `cargo deny` und die Hashes in `c-deps-allowlist.txt`.
+- **Wegfall ist auch ein Fehler:** sonst veraltet das Register.
+- **Datenbankrechte aus dem Katalog nach der Migration, nicht aus dem SQL-Text:** erfasst auch
+  Nebenwirkungen; dafür braucht der Wächter die Test-Datenbank.
+- **Delivery doppelt geprüft:** Register (sichtbar im Review) und harte Freigabeliste in
+  `scripts/` (nicht per `--update` zu umgehen).
+
 (wird fortgeschrieben)

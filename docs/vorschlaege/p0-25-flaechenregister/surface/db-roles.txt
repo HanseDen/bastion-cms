@@ -1,0 +1,90 @@
+# Flaechenregister (P0-25): Ist-Stand, jeder Zuwachs braucht Review. Erzeugt mit --update.
+column bastion_backend bastion.audit.action INSERT
+column bastion_backend bastion.audit.base_revision INSERT
+column bastion_backend bastion.audit.page_id INSERT
+column bastion_backend bastion.audit.permission INSERT
+column bastion_backend bastion.audit.principal INSERT
+column bastion_backend bastion.audit.revision INSERT
+column bastion_backend bastion.audit.site_id INSERT
+column bastion_backend bastion.audit.sources INSERT
+column bastion_backend bastion.pages.layout UPDATE
+column bastion_backend bastion.pages.link UPDATE
+column bastion_backend bastion.pages.page_id INSERT
+column bastion_backend bastion.pages.parent_id INSERT
+column bastion_backend bastion.pages.revision UPDATE
+column bastion_backend bastion.pages.site_id INSERT
+column bastion_backend bastion.pages.slug UPDATE
+column bastion_backend bastion.pages.teaser UPDATE
+column bastion_backend bastion.pages.title UPDATE
+column bastion_backend bastion.sites.tree_version UPDATE
+column bastion_setup bastion.audit.action INSERT
+column bastion_setup bastion.audit.page_id INSERT
+column bastion_setup bastion.audit.permission INSERT
+column bastion_setup bastion.audit.principal INSERT
+column bastion_setup bastion.audit.revision INSERT
+column bastion_setup bastion.audit.site_id INSERT
+column bastion_setup bastion.audit.sources INSERT
+column bastion_setup bastion.pages.page_id INSERT
+column bastion_setup bastion.pages.parent_id INSERT
+column bastion_setup bastion.pages.site_id INSERT
+column bastion_setup bastion.sites.root_page INSERT
+column bastion_setup bastion.sites.site_id INSERT
+column bastion_setup bastion.sites.tree_version UPDATE
+owner bastion_migrate bastion.audit r
+owner bastion_migrate bastion.audit_id_seq S
+owner bastion_migrate bastion.pages r
+owner bastion_migrate bastion.revisions S
+owner bastion_migrate bastion.sites r
+policy bastion.audit setup_audits_sites_only INSERT to=bastion_setup
+policy bastion.audit site_isolation ALL to=public
+policy bastion.pages setup_roots_only INSERT to=bastion_setup
+policy bastion.pages site_isolation ALL to=public
+policy bastion.sites setup_new_sites_only UPDATE to=bastion_setup
+policy bastion.sites site_isolation ALL to=public
+role bastion_backend login=f super=f createdb=f createrole=f bypassrls=f inherit=f
+role bastion_delivery login=f super=f createdb=f createrole=f bypassrls=f inherit=f
+role bastion_migrate login=f super=f createdb=f createrole=f bypassrls=f inherit=f
+role bastion_setup login=f super=f createdb=f createrole=f bypassrls=f inherit=f
+routine bastion_backend bastion.current_site EXECUTE
+routine bastion_delivery bastion.current_site EXECUTE
+routine bastion_migrate bastion.current_site EXECUTE
+routine bastion_migrate bastion.page_created EXECUTE
+routine bastion_migrate bastion.page_root_check EXECUTE
+routine bastion_migrate bastion.refuse_audit_change EXECUTE
+routine bastion_migrate bastion.tree_version_only_grows EXECUTE
+routine bastion_setup bastion.current_site EXECUTE
+schema bastion_backend bastion USAGE
+schema bastion_delivery bastion USAGE
+schema bastion_migrate bastion CREATE
+schema bastion_migrate bastion USAGE
+schema bastion_setup bastion USAGE
+table bastion_backend bastion.audit SELECT
+table bastion_backend bastion.pages SELECT
+table bastion_backend bastion.sites SELECT
+table bastion_delivery bastion.pages SELECT
+table bastion_delivery bastion.sites SELECT
+table bastion_migrate bastion.audit DELETE
+table bastion_migrate bastion.audit INSERT
+table bastion_migrate bastion.audit REFERENCES
+table bastion_migrate bastion.audit SELECT
+table bastion_migrate bastion.audit TRIGGER
+table bastion_migrate bastion.audit TRUNCATE
+table bastion_migrate bastion.audit UPDATE
+table bastion_migrate bastion.pages DELETE
+table bastion_migrate bastion.pages INSERT
+table bastion_migrate bastion.pages REFERENCES
+table bastion_migrate bastion.pages SELECT
+table bastion_migrate bastion.pages TRIGGER
+table bastion_migrate bastion.pages TRUNCATE
+table bastion_migrate bastion.pages UPDATE
+table bastion_migrate bastion.sites DELETE
+table bastion_migrate bastion.sites INSERT
+table bastion_migrate bastion.sites REFERENCES
+table bastion_migrate bastion.sites SELECT
+table bastion_migrate bastion.sites TRIGGER
+table bastion_migrate bastion.sites TRUNCATE
+table bastion_migrate bastion.sites UPDATE
+table bastion_setup bastion.sites SELECT
+usage bastion_backend bastion.revisions SEQUENCE
+usage bastion_migrate bastion.revisions SEQUENCE
+usage bastion_setup bastion.revisions SEQUENCE

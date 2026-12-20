@@ -1,0 +1,10 @@
+# Flaechenregister (P0-25): Ist-Stand, jeder Zuwachs braucht Review. Erzeugt mit --update.
+displaydoc
+serde_derive
+sqlx-macros
+thiserror-impl
+tokio-macros
+tracing-attributes
+yoke-derive
+zerofrom-derive
+zerovec-derive

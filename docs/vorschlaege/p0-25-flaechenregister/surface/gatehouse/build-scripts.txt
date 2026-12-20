@@ -1,0 +1,19 @@
+# Flaechenregister (P0-25): Ist-Stand, jeder Zuwachs braucht Review. Erzeugt mit --update.
+aws-lc-rs
+aws-lc-sys
+crossbeam-utils
+getrandom
+httparse
+icu_normalizer_data
+icu_properties_data
+libc
+num-traits
+parking_lot_core
+proc-macro2
+quote
+rustls
+serde
+serde_core
+serde_json
+thiserror
+zmij

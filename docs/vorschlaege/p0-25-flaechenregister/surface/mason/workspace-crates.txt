@@ -1,0 +1,7 @@
+# Flaechenregister (P0-25): Ist-Stand, jeder Zuwachs braucht Review. Erzeugt mit --update.
+bastioncms-domain
+bastioncms-keep
+bastioncms-keep-read
+bastioncms-mason
+bastioncms-portcullis
+bastioncms-warden

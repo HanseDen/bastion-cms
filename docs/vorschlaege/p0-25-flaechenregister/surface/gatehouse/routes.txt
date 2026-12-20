@@ -1,0 +1,6 @@
+# Flaechenregister (P0-25): Ist-Stand, jeder Zuwachs braucht Review. Erzeugt mit --update.
+fallback health_router not_found
+fallback router deliver
+route health_router /_health/live get
+route health_router /_health/ready get
+route health_router /_health/startup get

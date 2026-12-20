@@ -1183,7 +1183,7 @@ Grenzen:
 Offen zur Entscheidung: typografische benannte Referenzen (`&copy;`, `&hellip;`, `&nbsp;`) in
 Attributwerten. Sie werden jetzt abgelehnt; Autoren schreiben das Zeichen selbst.
 
-### ☐ P0-25 Flächenregister (Vorschlag)
+### ☑ P0-25 Flächenregister (Vorschlag)
 
 **Ziel:** Vorschlag für ein Register `surface/` mit Wächter, wie in der Einschätzung
 beschrieben: fremde Crates je Binary, Build-Skripte und Proc-Makros, Routen je Binary,
@@ -1194,6 +1194,18 @@ der nicht im Register steht. Dazu der Wechsel von der Sperrliste zur Freigabelis
 **Abnahme:** Vorschlag mit Dateiformaten, Skriptentwurf und Fällen für
 `scripts/test-guards.sh` im Chat; der heutige Stand als Inhalt des Registers. Umsetzung durch
 den Menschen (Guardrail).
+
+**Ergebnis (2026-12-20):** Vorschlag in `docs/vorschlaege/p0-25-flaechenregister/` (der Lauf war
+unbeaufsichtigt, daher als Datei statt im Chat). Enthalten sind:
+- der Wächter `check-surface.sh`: Crates, Workspace-Crates, Build-Skripte, Proc-Makros und
+  Routen je Binary, Host-Funktionen aus WIT, Datenbankrechte aus dem Katalog; Abbruch bei Zuwachs,
+  Wegfall, leerem Ist-Stand und nicht prüfbaren Konstrukten; Selbsttest mit 11 Fällen;
+- die Abfrage `db-roles.sql`;
+- der heutige Stand unter `surface/` (473 Zeilen);
+- `check-delivery-deps.sh` mit Freigabeliste statt Sperrliste und 7 Fällen für `test-guards.sh`.
+
+Alles lauffähig und gegen den echten Stand geprüft, Gegenprobe mit zusätzlicher Route.
+Einbauschritte im README. Umsetzung durch den Menschen.
 
 ### ☐ P0-26 Maschinenlesbarer Gesundheitsstatus (Vorschlag)
 
