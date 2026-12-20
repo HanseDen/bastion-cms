@@ -33,11 +33,14 @@ proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 # Freigegeben am 2026-11-29 fuer P0-09 bis P0-13 (siehe deps-allowlist.txt).
 # Features minimal; geprueft per Probe-Build (kein C ausser wasmtime/helpers.c).
 # wasmtime: ohne cache (ADR 0005), ohne WASI, ohne async (kein wasmtime-fiber).
-wasmtime = { version = "51.0.1", default-features = false, features = ["runtime", "cranelift", "component-model", "std"] }
+# 51.0.2 (2026-12-20): RUSTSEC-2026-0691, -0692, -0693.
+wasmtime = { version = "51.0.2", default-features = false, features = ["runtime", "cranelift", "component-model", "std"] }
 ed25519-dalek = { version = "3.0.0", default-features = false }
 sha2 = { version = "0.11.3", default-features = false }
-# sqlx ohne TLS bis P0-16 (Entscheidung 2026-11-29); Makros pruefen gegen die Test-DB.
-sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "macros", "migrate"] }
+# sqlx: Makros pruefen gegen die Test-DB. TLS seit P0-16 (2026-12-20) ueber rustls mit aws-lc-rs
+# und native-roots: im Image gibt es keinen System-Zertifikatsspeicher, vertraut wird nur der CA
+# aus dem Secret (sslrootcert); die Startpruefung lehnt SSL_CERT_FILE/SSL_CERT_DIR ab.
+sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "macros", "migrate", "tls-rustls-aws-lc-rs-native-roots"] }
 tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }
 # minijinja ohne builtins; |safe existiert trotzdem und muss vom Linter abgelehnt werden (P0-12).
 minijinja = { version = "3.1.0", default-features = false, features = ["multi_template", "fuel", "serde"] }

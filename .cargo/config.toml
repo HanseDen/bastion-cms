@@ -1,0 +1,4 @@
+# C-Compiler fuer das statische musl-Ziel (Gatehouse-Image, P0-16): aws-lc-sys baut C-Code.
+# musl-gcc kommt aus dem Systempaket `musl`; nur dieses Ziel ist betroffen.
+[env]
+CC_x86_64_unknown_linux_musl = "musl-gcc"

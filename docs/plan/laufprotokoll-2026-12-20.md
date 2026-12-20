@@ -30,4 +30,22 @@ Maintainer erteilt; Vorabprüfung der Umgebung war vollständig (Werkzeuge, musl
 
 ## Entscheidungen während des Laufs
 
+### E1: wasmtime 51.0.2, sqlx mit aws-lc-rs, musl-gcc (21:30)
+
+- `Cargo.toml`: wasmtime 51.0.1 → 51.0.2 (RUSTSEC-2026-0691, -0692, -0693; `helpers.c` und
+  `build.rs` byte-identisch), sqlx-Feature `tls-rustls-aws-lc-rs-native-roots`.
+- `.cargo/config.toml` (neu): `CC_x86_64_unknown_linux_musl = "musl-gcc"`, nur für das
+  musl-Ziel. Erwogen:
+  - (a) Umgebungsvariable im Build-Skript: sauberste Stelle, aber `scripts/` ist Guardrail.
+  - (b) `[env]` in `.cargo/config.toml`: wirkt für jeden `cargo`-Aufruf im Repository, auch
+    ohne das Skript; nur der musl-Name ist betroffen, Host-Builds bleiben unverändert. **Gewählt.**
+  - (c) Bau in einem Container mit musl-Toolchain: unabhängig vom Rechner, aber ein weiteres
+    Image in der Lieferkette und langsamer.
+- `verify.sh` grün, Image-Build grün (statisch, trivy 0 Befunde).
+- **Befund im Guardrail, nicht behoben:** `scripts/build-gatehouse-image.sh` scheitert beim
+  zweiten Lauf, weil `rm -rf "$context"` das vom vorigen Lauf schreibgeschützte
+  Theme-Verzeichnis (0555/0444) nicht löschen kann. **Vorschlag für den Maintainer:** vor
+  Zeile 42 `[[ -d "$context" ]] && chmod -R u+w "$context"` einfügen. Im Lauf umgangen durch
+  `chmod -R u+w target/image/gatehouse` vor dem Bau (nur `target/`).
+
 (wird fortgeschrieben)

@@ -9,7 +9,7 @@ serde_json              # DTO-Tests (P0-05), ab P0-10 normal fuer Extension-Mani
 wasmtime                # WASM-Extension-Host, ohne cache/WASI/async (P0-09), 2026-11-29, Freigabe durch Maintainer
 ed25519-dalek           # Signaturpruefung der Extension-Komponenten (P0-09), 2026-11-29, Freigabe durch Maintainer
 sha2                    # Hash der Extension-Komponenten (P0-09), 2026-11-29, Freigabe durch Maintainer
-sqlx                    # PostgreSQL, nur parametrisierte Makros, ohne TLS bis P0-16 (P0-11), 2026-11-29, Freigabe durch Maintainer
+sqlx                    # PostgreSQL, nur parametrisierte Makros (P0-11), 2026-11-29; TLS ueber rustls mit aws-lc-rs, nur die CA aus dem Secret (Feature tls-rustls-aws-lc-rs-native-roots, P0-16), 2026-12-20, Freigabe durch Maintainer
 tokio                   # Async-Laufzeit, minimale Features (P0-11), 2026-11-29, Freigabe durch Maintainer
 minijinja               # Template-Sandbox, ohne builtins (P0-12), 2026-11-29, Freigabe durch Maintainer
 axum                    # HTTP fuer Gatehouse, nur http1 (P0-13), 2026-11-29, Freigabe durch Maintainer
