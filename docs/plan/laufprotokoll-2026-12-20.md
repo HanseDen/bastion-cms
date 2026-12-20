@@ -1,0 +1,33 @@
+# Laufprotokoll: Abschluss von Phase 0 (ab 2026-12-20)
+
+Protokoll des unbeaufsichtigten Laufs, der die letzten Aufgaben von Phase 0 abarbeitet. Jede
+Entscheidung, die während des Laufs ohne Rückfrage getroffen wird, steht hier mit den erwogenen
+Möglichkeiten, ihren Vor- und Nachteilen und der Begründung, damit der Mensch sie nachher prüfen
+kann. Ergebnisse der einzelnen Aufgaben stehen wie üblich in `phase-0.md`.
+
+## Start
+
+**2026-12-20, 21:27 CET: Die Arbeit beginnt jetzt.** Freigabe zur Abarbeitung durch den
+Maintainer erteilt; Vorabprüfung der Umgebung war vollständig (Werkzeuge, musl, Cluster, Quellen).
+
+## Vorgaben des Maintainers für diesen Lauf
+
+| Punkt | Vorgabe |
+|---|---|
+| ADR 0015 (signierte Snapshots) | angenommen. Gebaut werden die Snapshots in Phase 1; P0-16/P0-17 nutzen bis dahin das heutige Gatehouse mit Datenbankzugriff als Zwischenstand |
+| TLS zur Datenbank | rustls mit `aws-lc-rs` (von rustls empfohlen), Feature `tls-rustls-aws-lc-rs-native-roots`: vertraut wird nur der CA aus dem Secret; Startprüfung gegen System-Zertifikate. Einträge in `deps-allowlist.txt` und `c-deps-allowlist.txt` (`aws-lc-sys` 0.48.0, `cmake`, wasmtime 51.0.2) durch den Maintainer |
+| Datenbank im Cluster | CloudNativePG mit Image im Helm-Chart; Migration als Job mit dem Superuser-Secret, danach Logins per Job |
+| k3d | Cluster `bastion-test` löschen und mit aktuellem k3s neu anlegen |
+| `docker run` | erlaubt für Image-Laufzeittest und Lasttests |
+| Theme | bleibt als Dateien im Image |
+| Passwortdateien von `dev-env.sh` | 0644 unter 0700 akzeptiert, dokumentieren |
+| Neue Testskripte | unter `deploy/test/` (nicht `scripts/`, Guardrail) |
+| P0-26 | `application/health+json` wie geplant, ohne Version |
+| P0-17 | Lastgenerator läuft im Cluster |
+| ADR 0012 | Status entscheidet der Maintainer nach dem Lesen |
+| Zeichenreferenzen in Attributen | Variante A (nur die sechs Escape-Referenzen); muss in der Anwenderdoku stehen |
+| Bei Problemen | sinnvoll entscheiden und hier dokumentieren; geht ein Schritt gar nicht weiter, die übrigen fertigstellen |
+
+## Entscheidungen während des Laufs
+
+(wird fortgeschrieben)
