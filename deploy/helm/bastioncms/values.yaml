@@ -39,10 +39,15 @@ database:
     instances: 1
     image: ghcr.io/cloudnative-pg/postgresql:18.6@sha256:899d3ed526b659d77935dde0e6bf2d69dbbf17d3d8c6486ca8cfd04bd3c18533
     storage: 1Gi
+    # Bis zu den Snapshots (ADR 0015) liest jede Seitenanfrage aus der Datenbank; mit 1 CPU
+    # wurde sie im Lasttest gedrosselt (p99 ~80 ms), mit 4 CPUs p99 17 ms bei 32.000 req/s
+    # (P0-17, k3d).
     resources:
-      requests: { cpu: 100m, memory: 256Mi }
-      limits: { cpu: "1", memory: 512Mi }
+      requests: { cpu: "1", memory: 256Mi }
+      limits: { cpu: "4", memory: 512Mi }
     operatorNamespace: cnpg-system
+    # Superuser-Zugang ueber das Netz (fuer die Migration bei der Einrichtung). Standard aus.
+    superuserAccess: false
     # Adresse des API-Servers fuer den Instanz-Manager (z. B. "172.19.0.2/32" auf k3d).
     # Leer = keine Freigabe; dann kann CNPG die Instanz nicht verwalten.
     apiServer:

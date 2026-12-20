@@ -134,11 +134,16 @@ up() {
     -l kubernetes.io/service-name=kubernetes -o jsonpath='{.items[0].endpoints[0].addresses[0]}')
   [[ -n "$api" ]] || die "Adresse des API-Servers nicht ermittelbar."
 
-  echo "== Chart"
-  helm --kube-context "$context" upgrade --install bastioncms deploy/helm/bastioncms -n "$ns" \
-    --set "database.cluster.apiServer.cidr=$api/32" \
-    --set-json 'gatehouse.ingressFromNamespaces=[{"bastioncms.test/client":"allowed"}]' \
-    >/dev/null
+  # $1: Superuser-Zugang (true nur fuer die Migration)
+  chart() {
+    helm --kube-context "$context" upgrade --install bastioncms deploy/helm/bastioncms -n "$ns" \
+      --set "database.cluster.apiServer.cidr=$api/32" \
+      --set "database.cluster.superuserAccess=$1" \
+      --set-json 'gatehouse.ingressFromNamespaces=[{"bastioncms.test/client":"allowed"}]' \
+      >/dev/null
+  }
+  echo "== Chart (Superuser-Zugang fuer die Migration)"
+  chart true
   echo "== Datenbank (CloudNativePG)"
   for _ in $(seq 1 60); do
     k get cluster bastioncms-db >/dev/null 2>&1 && break
@@ -148,6 +153,10 @@ up() {
     || die "Datenbank-Cluster nicht bereit."
 
   local superuser
+  for _ in $(seq 1 60); do
+    k get secret bastioncms-db-superuser >/dev/null 2>&1 && break
+    sleep 2
+  done
   superuser=$(k get secret bastioncms-db-superuser -o jsonpath='{.data.password}' | base64 -d)
   write_file "$dir/migrate-url" "postgres://postgres:$superuser@$db_host:5432/bastion"
   secret_from_file bastioncms-migrate-db "$dir/migrate-url"
@@ -164,12 +173,25 @@ SQL
   echo "== Migration (Mason-Job, TLS gegen die CA von CNPG)"
   mason_job mason-migrate bastioncms-migrate-db migrate
 
+  echo "== Superuser-Zugang wieder aus"
+  # Review P0-16 Cluster, M1: ohne Superuser ueber das Netz; die URL verschwindet ueberall.
+  k delete secret bastioncms-migrate-db >/dev/null
+  rm -f "$dir/migrate-url"
+  chart false
+  for _ in $(seq 1 60); do
+    k get secret bastioncms-db-superuser >/dev/null 2>&1 || break
+    sleep 2
+  done
+  k get secret bastioncms-db-superuser >/dev/null 2>&1 && die "Superuser-Secret besteht noch."
+
   echo "== Rollen-Logins"
   local role password
   for role in bastion_setup bastion_backend bastion_delivery; do
     if [[ ! -f "$dir/$role-url" ]] || ! k get secret "${role#bastion_}-db-url" >/dev/null 2>&1; then
       password=$(random_hex)
-      printf "\\\\set pw '%s'\nALTER ROLE %s LOGIN PASSWORD :'pw';\n" "$password" "$role" | psql_db
+      # Die Anweisung mit dem Passwort nie ins Log des Servers (Review P0-16 Cluster, L4).
+      printf "SET log_statement = 'none';\nSET log_min_error_statement = 'panic';\n\\\\set pw '%s'\nALTER ROLE %s LOGIN PASSWORD :'pw';\n" \
+        "$password" "$role" | psql_db
       write_file "$dir/$role-url" "postgres://$role:$password@$db_host:5432/bastion"
     fi
   done

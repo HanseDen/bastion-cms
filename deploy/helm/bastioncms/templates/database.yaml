@@ -1,4 +1,16 @@
 {{- if .Values.database.cluster.enabled }}
+{{- /* Werte, die Policies lockern wuerden, verweigern (I9, Review P0-16 Cluster, L3). */}}
+{{- $cidr := .Values.database.cluster.apiServer.cidr }}
+{{- if and $cidr (not (or (hasSuffix "/32" $cidr) (hasSuffix "/128" $cidr))) }}
+{{- fail "database.cluster.apiServer.cidr muss eine einzelne Adresse sein (/32 oder /128)" }}
+{{- end }}
+{{- if not .Values.database.podLabels }}
+{{- fail "database.podLabels darf nicht leer sein (sonst jeder Pod als Datenbank)" }}
+{{- end }}
+{{- $operator := .Values.database.cluster.operatorNamespace }}
+{{- if or (not $operator) (eq $operator .Release.Namespace) (eq $operator "kube-system") }}
+{{- fail "database.cluster.operatorNamespace muss der eigene Namespace des Operators sein" }}
+{{- end }}
 # PostgreSQL ueber CloudNativePG (P0-16). Der Operator laeuft in eigenem Namespace
 # (cnpg-system) und ist nicht Teil dieses Charts. UTF-8 ausdruecklich (P0-27): Gatehouse und
 # Mason lehnen jede andere Kodierung ab. TLS: CNPG erzeugt Server-Zertifikat und CA
@@ -12,9 +24,9 @@ metadata:
 spec:
   instances: {{ .Values.database.cluster.instances }}
   imageName: {{ .Values.database.cluster.image }}
-  # Migrationen laufen als Superuser (Mason-Job), danach melden sich nur die Anwendungsrollen
-  # an; deren Logins setzt die Einrichtung (deploy/test/k8s-env.sh).
-  enableSuperuserAccess: true
+  # Nur waehrend der Einrichtung an (Migration als Superuser, Mason-Job); danach aus, CNPG
+  # entfernt dann das Passwort von postgres (Review P0-16 Cluster, M1).
+  enableSuperuserAccess: {{ .Values.database.cluster.superuserAccess }}
   bootstrap:
     initdb:
       database: bastion
@@ -30,8 +42,9 @@ spec:
   resources:
     {{- toYaml .Values.database.cluster.resources | nindent 4 }}
 ---
-# Datenbank: hinein nur Gatehouse, Mason und der Operator; hinaus nur DNS, der API-Server
-# (Instanz-Manager) und die eigenen Pods (Replikation).
+# Datenbank: hinein nur Gatehouse, Mason, die eigenen Pods und der Operator (nur dessen Pod,
+# nur der Status-Port 8000); hinaus nur DNS, der API-Server (Instanz-Manager) und die eigenen
+# Pods (Replikation).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -57,11 +70,19 @@ spec:
       ports:
         - { protocol: TCP, port: 5432 }
     - from:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: {{ .Values.database.cluster.name }}
+      ports:
+        - { protocol: TCP, port: 8000 }
+    - from:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: {{ .Values.database.cluster.operatorNamespace }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: cloudnative-pg
       ports:
-        - { protocol: TCP, port: 5432 }
         - { protocol: TCP, port: 8000 }
   egress:
     - to:

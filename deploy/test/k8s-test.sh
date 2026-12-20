@@ -89,9 +89,28 @@ for check in page=FAIL pod=FAIL health=FAIL; do
 done
 out=$(probe bastion-client client-health client "$(tcp "$gatehouse_ip" 8081 health)")
 grep -q "health=FAIL" <<<"$out" && ok "Health-Port auch fuer freigegebene Clients zu" || bad "Health-Port offen: $out"
+# Ein Pod ohne eigene Policy im Namespace: sein eigener Egress ist gesperrt (Default-Deny).
 out=$(probe "$ns" neighbour neighbour "$(tcp "$service" 80 page); $(tcp "$db" 5432 db)")
 for check in page=FAIL db=FAIL; do
-  grep -q "$check" <<<"$out" && ok "Nachbar im Namespace: $check" || bad "Nachbar im Namespace: $out"
+  grep -q "$check" <<<"$out" && ok "Nachbar ohne Policy kommt nicht hinaus: $check" || bad "Nachbar im Namespace: $out"
+done
+# Die Datenbank selbst: aus Namespaces ohne Egress-Sperre kommt niemand an 5432 oder 8000
+# (Review P0-16 Cluster, M2; das ist der eigentliche Test der Ingress-Policy der Datenbank).
+for namespace in bastion-other bastion-client; do
+  out=$(probe "$namespace" "db-$namespace" client \
+    "$(tcp "$service" 80 control); $(tcp "$db_pod_ip" 5432 db); $(tcp "$db_pod_ip" 8000 db-status)")
+  if [[ "$namespace" == bastion-client ]] && ! grep -q "control=OK" <<<"$out"; then
+    bad "Kontrolle (Gatehouse aus bastion-client) gescheitert: $out"
+  fi
+  for check in db=FAIL db-status=FAIL; do
+    grep -q "$check" <<<"$out" && ok "Datenbank aus $namespace: $check" || bad "Datenbank aus $namespace: $out"
+  done
+done
+# Nur der Pod des Operators erreicht den Status-Port, nicht jeder Pod in dessen Namespace (L2).
+out=$(probe cnpg-system db-from-operator-ns not-the-operator \
+  "$(tcp "$db_pod_ip" 8000 db-status); $(tcp "$db_pod_ip" 5432 db)")
+for check in db-status=FAIL db=FAIL; do
+  grep -q "$check" <<<"$out" && ok "Datenbank aus cnpg-system ohne Operator-Label: $check" || bad "cnpg-system: $out"
 done
 
 echo "== 3. Gatehouse kommt nur zu DNS und PostgreSQL"
@@ -104,6 +123,26 @@ out=$(probe "$ns" egress-gatehouse gatehouse \
 for check in dns=OK dns-external=FAIL db=OK db-status=FAIL api-service=FAIL api-node=FAIL internet=FAIL other-gatehouse=FAIL; do
   grep -q "$check" <<<"$out" && ok "Gatehouse: $check" || bad "Gatehouse: erwartet $check: $out"
 done
+
+echo "== 3b. Mason kommt nur zu DNS und PostgreSQL"
+out=$(probe "$ns" egress-mason mason \
+  "nslookup -type=a $db.cluster.local 2>/dev/null | grep -q 'Address: 10[.]' && echo dns=OK || echo dns=FAIL; \
+   $(tcp "$db" 5432 db); $(tcp "$db_pod_ip" 8000 db-status); $(tcp "$gatehouse_ip" 8080 gatehouse); \
+   $(tcp kubernetes.default.svc 443 api-service); $(tcp "$api" 6443 api-node); \
+   $(tcp 1.1.1.1 443 internet)")
+for check in dns=OK db=OK db-status=FAIL gatehouse=FAIL api-service=FAIL api-node=FAIL internet=FAIL; do
+  grep -q "$check" <<<"$out" && ok "Mason: $check" || bad "Mason: erwartet $check: $out"
+done
+
+echo "== 3c. Kein Superuser ueber das Netz"
+# Review P0-16 Cluster, M1: nach der Einrichtung ist der Zugang aus und die URL weg.
+kubectl --context "$context" -n "$ns" get secret bastioncms-db-superuser >/dev/null 2>&1 \
+  && bad "Superuser-Secret besteht" || ok "kein Superuser-Secret"
+kubectl --context "$context" -n "$ns" get secret bastioncms-migrate-db >/dev/null 2>&1 \
+  && bad "Migrations-URL besteht" || ok "keine Migrations-URL"
+password=$(kubectl --context "$context" -n "$ns" exec -i bastioncms-db-1 -c postgres -- \
+  psql -At -d bastion -c "SELECT rolpassword IS NULL FROM pg_authid WHERE rolname = 'postgres'")
+[[ "$password" == t ]] && ok "postgres ohne Passwort" || bad "postgres hat ein Passwort"
 
 echo "== 4. Ungueltige Konfiguration: nicht ready"
 kubectl --context "$context" -n "$ns" delete pod gatehouse-bad-config --ignore-not-found --wait=true >/dev/null

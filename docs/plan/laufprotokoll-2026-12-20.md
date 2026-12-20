@@ -197,4 +197,43 @@ Wegwerf-Datenbank, ohne Login-Spalte.
 - Gatehouse wartet beim ersten Start ohne Delivery-Secret in `ContainerCreating`; nach dem
   Anlegen startet die Einrichtung Gatehouse neu.
 
+### E11: P0-16, Review des Cluster-Teils (23:17)
+
+Keine hohen Befunde. Umgesetzt:
+- **M1** Superuser blieb dauerhaft an: jetzt Wert `database.cluster.superuserAccess`
+  (Standard `false`); die Einrichtung schaltet ihn nur für die Migration an, löscht danach
+  Migrations-Secret und -Datei. Test: kein Superuser-Secret, keine Migrations-URL, `postgres`
+  ohne Passwort. Erwogen: `pg_hba`-Regel gegen `postgres` (bleibt mit Passwort, nur gesperrt)
+  oder Migration über `kubectl exec` im Datenbank-Pod (Mason bräuchte dort ein Binary);
+  gewählt das An- und Abschalten, weil danach gar kein Superuser-Passwort mehr existiert.
+- **M2** Ingress der Datenbank und Egress von Mason waren ungetestet: Proben aus Namespaces
+  ohne Egress-Sperre an Port 5432 und 8000, Mason-Probe mit positiven Kontrollen. Gegenprobe
+  mit einer offenen Ingress-Policy für die Datenbank: sechs Fehler erkannt.
+- **L1** Die Wiederholung beim Start traf auch falsche Passwörter (bis zu 20 Anmeldeversuche):
+  jetzt nur bei abgewiesener oder abgebrochener Verbindung. Test: genau ein Versuch bei falschem
+  Passwort.
+- **L2** Operator-Freigabe nur für den Operator-Pod und nur Port 8000 (5432 braucht er nicht;
+  Cluster blieb gesund). Test: Pod im Operator-Namespace ohne dessen Label kommt nicht hin.
+- **L3** Werte, die Policies lockern, brechen das Rendern ab (CIDR nicht /32 bzw. /128, leere
+  Datenbank-Labels, Operator im eigenen Namespace oder `kube-system`);
+  `deploy/test/helm-negative.sh`.
+- **L4** `ALTER ROLE … PASSWORD` mit `log_statement = 'none'` und
+  `log_min_error_statement = 'panic'` in derselben Sitzung.
+Nicht umgesetzt (Hinweise): Login-Test nach `REVOKE CONNECT FROM PUBLIC` auf frischer
+Datenbank (die Migration verweigert Rollen mit Login, die im gemeinsamen Test-Cluster schon
+bestehen; im Cluster belegt); Pod-Security-Label setzt nur die Einrichtung, nicht das Chart
+(gehört in die Betriebsdoku).
+
+### E12: P0-17, Plateau und Rückgabeprüfung (23:17)
+
+Ursache und Zahlen im Plan unter P0-17. Erwogen für die teure Prüfung des `search_path`:
+- (a) `pg_settings` behalten und den Pool größer machen: verschiebt nur die Last.
+- (b) Vergleich mit dem festgelegten Wert `pg_catalog` **gewählt**: `after_connect` prüft
+  genau diesen Wert beim Aufbau; jede Änderung (auch `SET … = shadow, pg_catalog`) weicht ab.
+  `SET search_path TO DEFAULT` ergibt wieder `pg_catalog` und darf zurück (Test vorhanden).
+- (c) Prüfung nur gelegentlich: verletzt die Garantie je Rückgabe.
+Datenbank-Limit im Chart von 1 auf 4 CPUs (Anfrage 1 CPU): CFS-Drosselung erzeugt sonst die
+p99-Spitzen. Alternative ganz ohne Limit (übliche Empfehlung für Datenbanken) verworfen, weil
+das Chart auch auf geteilten Knoten laufen soll.
+
 (wird fortgeschrieben)

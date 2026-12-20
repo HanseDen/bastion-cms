@@ -912,7 +912,7 @@ Offen, mit Entscheidung durch den Menschen:
   `build-gatehouse-image.sh` (schreibgeschützter Kontext beim zweiten Lauf, Datei fehlt vor
   `readelf`); Aufruf der Cluster-Tests in CI ist nicht vorgesehen (braucht k3d).
 
-### ◐ P0-17 Erste Performance-Messung
+### ☑ P0-17 Erste Performance-Messung
 
 **Ziel:** Lasttest gegen Gatehouse im lokalen Cluster, Vergleich mit den Zielen aus ADR 0002.
 Ergebnis entscheidet die Allocator-Frage (musl-Standard oder Alternative) als eigenes ADR.
@@ -924,6 +924,32 @@ Verbindungen 14,9 ms (glibc) bzw. 17,1 ms (musl); Durchsatz ab 16 Verbindungen k
 rund 18.500 (glibc) bzw. 16.700 req/s (musl), keine Fehlerantworten. musl ist rund 10 %
 langsamer. Allocator-Entscheidung: ADR 0013 (angenommen, musl-Standard bleibt).
 Offen: Messung im lokalen Cluster (hängt an P0-16) und Ursache des Plateaus ab 16 Verbindungen.
+
+**Ergebnis im Cluster (2026-12-20):** `deploy/test/load-test-cluster.sh`: oha als Pod im
+freigegebenen Client-Namespace gegen den Gatehouse-Service (2 Replikate, je 1 CPU, musl,
+TLS zur Datenbank, Datenbankabfrage je Seite), je 15 s, keine Fehlerantworten.
+
+| Stand | c=1 | c=16 | c=64 | c=256 |
+|---|---|---|---|---|
+| vorher, Datenbank 1 CPU | 1.956 req/s, p99 2,2 ms | 1.477, p99 93 ms | 1.490, p99 97 ms | 1.462, p99 272 ms |
+| vorher, Datenbank 4 CPU | 7.263, p99 0,3 ms | 6.145, p99 65 ms | 6.051, p99 71 ms | 6.052, p99 84 ms |
+| Rückgabeprüfung neu, Datenbank 1 CPU | 9.314, p99 0,2 ms | 7.976, p99 76 ms | 7.819, p99 81 ms | 7.985, p99 87 ms |
+| Rückgabeprüfung neu, Datenbank 4 CPU | 9.378, p99 0,2 ms | 32.395, p99 1,0 ms | 31.988, p99 10,6 ms | 32.019, p99 16,9 ms |
+
+- **Ursache des Plateaus:** CPU der Datenbank, nicht Gatehouse. Gatehouse wurde nie
+  gedrosselt (je Pod ~0,25 bis 0,55 CPU), PostgreSQL dauernd (CFS-Drosselung; daher p99 knapp
+  unter 100 ms). Teuerster Teil je Anfrage war die Rückgabeprüfung des Pools: Die Unterabfrage
+  auf `pg_settings` baut bei jedem Aufruf alle Einstellungen auf (pgbench: 0,47 ms gegen
+  0,007 ms für `SELECT 1`). Ersetzt durch den Vergleich mit dem festgelegten `pg_catalog`
+  (0,019 ms; erkennt dieselben Änderungen, Tests unverändert grün). Das erklärt auch das
+  Plateau der lokalen Messung vom 2026-12-17 (gleiche Prüfung).
+- **Ziel ADR 0002** (p99 < 50 ms ohne Cache): mit 4 CPUs für die Datenbank bei allen Stufen
+  erfüllt; mit 1 CPU nur bis unterhalb der Sättigung. Das Chart setzt das Limit der Datenbank
+  jetzt auf 4 CPUs. Mit den Snapshots (ADR 0015, Phase 1) fällt die Datenbank aus dem Pfad
+  der Auslieferung.
+- Gemessen auf einem Rechner (20 Threads) mit Lastgenerator, Gatehouse und Datenbank in k3d;
+  ein Vergleich, keine Kapazitätsaussage. Rohdaten unter `target/load-k8s/` (nicht im
+  Repository).
 
 ### ◐ P0-15 Abschluss-Review der Phase
 

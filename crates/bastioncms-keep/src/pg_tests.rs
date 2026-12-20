@@ -2668,3 +2668,42 @@ async fn ping_reports_an_unusable_pool() {
         Err(bastioncms_keep_read::ReadError::Database)
     );
 }
+
+#[tokio::test]
+async fn a_wrong_password_is_not_tried_again() {
+    // review P0-16 cluster, L1: only an unreachable peer is retried, not a refused login
+    let setup = setup().await;
+    let target = format!(
+        "{}:{}",
+        setup.delivery.get_host(),
+        setup.delivery.get_port()
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = std::sync::Arc::clone(&connections);
+    let proxy = tokio::spawn(async move {
+        loop {
+            let (mut client, _) = listener.accept().await.unwrap();
+            counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let target = target.clone();
+            tokio::spawn(async move {
+                let mut server = tokio::net::TcpStream::connect(target).await.unwrap();
+                drop(tokio::io::copy_bidirectional(&mut client, &mut server).await);
+            });
+        }
+    });
+    let wrong = setup
+        .delivery
+        .clone()
+        .port(port)
+        .password("not-the-password");
+    let started = std::time::Instant::now();
+    assert_eq!(
+        LocalPool::connect(wrong, 1).await.err(),
+        Some(bastioncms_keep_read::ConfigError::Connect)
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert_eq!(connections.load(std::sync::atomic::Ordering::Relaxed), 1);
+    proxy.abort();
+}

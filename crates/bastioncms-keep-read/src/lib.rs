@@ -173,8 +173,9 @@ impl LocalPool {
         let utf8 = tokio::time::timeout(CONNECT_TIMEOUT, async {
             loop {
                 match encoding_is_utf8(&options).await {
-                    Err(ConfigError::Connect) => tokio::time::sleep(CONNECT_RETRY).await,
-                    other => break other,
+                    Err(Probe::Unreachable) => tokio::time::sleep(CONNECT_RETRY).await,
+                    Err(Probe::Failed) => break Err(ConfigError::Connect),
+                    Ok(utf8) => break Ok(utf8),
                 }
             }
         })
@@ -227,10 +228,10 @@ impl LocalPool {
 }
 
 /// Whether a fresh connection with `options` sees UTF-8 on both sides (P0-27).
-async fn encoding_is_utf8(options: &PgConnectOptions) -> Result<bool, ConfigError> {
+async fn encoding_is_utf8(options: &PgConnectOptions) -> Result<bool, Probe> {
     let mut probe = <sqlx::PgConnection as sqlx::Connection>::connect_with(options)
         .await
-        .map_err(|_| ConfigError::Connect)?;
+        .map_err(|error| Probe::of(&error))?;
     let utf8 = sqlx::query_scalar!(
         r#"SELECT pg_catalog.current_setting('server_encoding') OPERATOR(pg_catalog.=) 'UTF8'
               AND pg_catalog.current_setting('client_encoding') OPERATOR(pg_catalog.=) 'UTF8'
@@ -238,9 +239,39 @@ async fn encoding_is_utf8(options: &PgConnectOptions) -> Result<bool, ConfigErro
     )
     .fetch_one(&mut probe)
     .await
-    .map_err(|_| ConfigError::Connect)?;
+    .map_err(|_| Probe::Failed)?;
     drop(sqlx::Connection::close(probe).await);
     Ok(utf8)
+}
+
+/// Why the first connection failed: only an unreachable peer is worth trying again; a wrong
+/// password, a missing right or a certificate that does not verify is not (review P0-16
+/// cluster, L1: no burst of failed logins).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    Unreachable,
+    Failed,
+}
+
+impl Probe {
+    fn of(error: &sqlx::Error) -> Self {
+        use std::io::ErrorKind;
+        match error {
+            sqlx::Error::Io(io)
+                if matches!(
+                    io.kind(),
+                    ErrorKind::ConnectionRefused
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::HostUnreachable
+                        | ErrorKind::NetworkUnreachable
+                ) =>
+            {
+                Self::Unreachable
+            }
+            _ => Self::Failed,
+        }
+    }
 }
 
 /// The release check, sent with the simple query protocol so it is a single statement in a
@@ -272,13 +303,15 @@ const RELEASE_CHECK: &str = "SELECT \
      AND pg_catalog.pg_current_xact_id_if_assigned() IS NULL \
      AND current_user OPERATOR(pg_catalog.=) session_user \
      AND pg_catalog.current_setting('session_replication_role') OPERATOR(pg_catalog.=) 'origin' \
-     AND (SELECT s.setting OPERATOR(pg_catalog.=) s.reset_val FROM pg_catalog.pg_settings s \
-          WHERE s.name OPERATOR(pg_catalog.=) 'search_path') \
+     AND pg_catalog.current_setting('search_path') OPERATOR(pg_catalog.=) 'pg_catalog' \
      AND pg_catalog.current_setting('client_encoding') OPERATOR(pg_catalog.=) 'UTF8'";
 
 /// Whether a returned connection may be reused: no site context, no open transaction, no
-/// changed session role, triggers active, `search_path` unchanged, `client_encoding` still
-/// UTF-8 (review P0-27, L3). A database error or `false` closes it gracefully; a broken
+/// changed session role, triggers active, `search_path` still the pinned `pg_catalog`,
+/// `client_encoding` still UTF-8 (review P0-27, L3). The search path is compared with the
+/// pinned value, not read from `pg_settings`: that view builds every setting on each call and
+/// made this check the most expensive query of a page request (0.47 ms of database CPU against
+/// 0.02 ms, P0-17). A database error or `false` closes it gracefully; a broken
 /// connection is passed on as an error, so sqlx drops it without a goodbye (fail closed
 /// either way).
 async fn released_clean(connection: &mut sqlx::PgConnection) -> Result<bool, sqlx::Error> {
