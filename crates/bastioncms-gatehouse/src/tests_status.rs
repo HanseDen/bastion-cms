@@ -89,11 +89,33 @@ const CHECKS: [&str; 5] = [
     "theme:loaded",
 ];
 
+/// A gatehouse as `serve` leaves it: ready, with connection usage, database checked once.
+async fn measured(gatehouse: &Arc<Gatehouse<Probed>>) {
+    gatehouse.set_ready(true);
+    gatehouse
+        .status
+        .watch_connections(Usage::new(Arc::new(AtomicUsize::new(0)), 4));
+    gatehouse.check_database().await;
+}
+
 #[tokio::test]
-async fn the_status_has_exactly_the_fixed_fields() {
+async fn the_status_fails_without_connection_usage() {
+    // review P0-26, N1: a check that is missing reports `fail`, not an empty `pass`
     let gatehouse = gatehouse_with(Probed::new(true, Duration::ZERO));
     gatehouse.set_ready(true);
     gatehouse.check_database().await;
+    let (code, status) = status_of(&gatehouse).await;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+    let connections = check(&status, "connections:utilization");
+    assert_eq!(connections["status"], "fail");
+    assert_eq!(connections["observedValue"], 100);
+    assert_eq!(check(&status, "database:responseTime")["status"], "pass");
+}
+
+#[tokio::test]
+async fn the_status_has_exactly_the_fixed_fields() {
+    let gatehouse = gatehouse_with(Probed::new(true, Duration::ZERO));
+    measured(&gatehouse).await;
     let (code, status) = status_of(&gatehouse).await;
     assert_eq!(code, StatusCode::OK);
     let top: Vec<&str> = status
@@ -148,15 +170,13 @@ async fn without_a_database_check_the_status_fails() {
 #[tokio::test]
 async fn an_unreachable_or_stale_database_check_fails_a_slow_one_warns() {
     let down = gatehouse_with(Probed::new(false, Duration::ZERO));
-    down.set_ready(true);
-    down.check_database().await;
+    measured(&down).await;
     let (code, status) = status_of(&down).await;
     assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(check(&status, "database:responseTime")["status"], "fail");
 
     let slow = gatehouse_with(Probed::new(true, Duration::from_millis(600)));
-    slow.set_ready(true);
-    slow.check_database().await;
+    measured(&slow).await;
     let (code, status) = status_of(&slow).await;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(status["status"], "warn");
@@ -170,8 +190,7 @@ async fn an_unreachable_or_stale_database_check_fails_a_slow_one_warns() {
             .unwrap()
             .with_status_interval(Duration::from_millis(20)),
     );
-    stale.set_ready(true);
-    stale.check_database().await;
+    measured(&stale).await;
     assert_eq!(status_of(&stale).await.0, StatusCode::OK);
     tokio::time::sleep(Duration::from_millis(80)).await;
     let (code, status) = status_of(&stale).await;
@@ -202,8 +221,7 @@ async fn a_hanging_database_probe_is_cut_off_and_fails() {
 #[tokio::test]
 async fn requests_do_not_reach_the_database() {
     let gatehouse = gatehouse_with(Probed::new(true, Duration::ZERO));
-    gatehouse.set_ready(true);
-    gatehouse.check_database().await;
+    measured(&gatehouse).await;
     for _ in 0..200 {
         assert_eq!(status_of(&gatehouse).await.0, StatusCode::OK);
     }
@@ -217,8 +235,7 @@ async fn draining_and_busy_page_slots_show_in_the_status() {
             .unwrap()
             .with_limits(Duration::from_secs(5), 10),
     );
-    gatehouse.set_ready(true);
-    gatehouse.check_database().await;
+    measured(&gatehouse).await;
     let held: Vec<_> = (0..9)
         .map(|_| gatehouse.permits.try_acquire().unwrap())
         .collect();

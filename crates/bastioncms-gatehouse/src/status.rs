@@ -11,6 +11,12 @@
 //! - Fail closed (I12): no check yet, a check older than [`STALE_INTERVALS`] intervals, an
 //!   unreachable database, a probe beyond [`PROBE_TIMEOUT`] and draining all report `fail`
 //!   (HTTP 503). Liveness and readiness do not depend on this endpoint.
+//! - `database:responseTime` measures waiting for a pooled connection and the query together:
+//!   a pool exhausted by page requests shows as slow or failing although the database is
+//!   healthy (review P0-26, N2). The pool is not enlarged for the probe.
+//! - Utilization reveals load to whoever reaches the health port; that port has no Service and
+//!   no network policy ingress, so only the kubelet reaches it. A monitoring that should read
+//!   the status needs its own ingress rule.
 //! - Each binary reports only itself; combining the status of several services is the
 //!   monitoring's task, never a service's that would have to connect into other zones.
 
@@ -182,13 +188,22 @@ impl<S: PageSource> Gatehouse<S> {
     /// The status answer: HTTP status and body.
     fn status_report(&self) -> (StatusCode, String) {
         let (database, millis) = self.database_level();
-        let connections = self.status.connections.get().map_or(0, Usage::percent);
+        // not measured (serving has not started): full and failing, never an empty `pass`
+        // (review P0-26, N1)
+        let (connections, connections_level) =
+            self.status
+                .connections
+                .get()
+                .map_or((100, Level::Fail), |usage| {
+                    let percent = usage.percent();
+                    (percent, Level::of_percent(percent))
+                });
         let pages = self.page_usage();
         let draining = !self.is_ready();
         let draining_level = if draining { Level::Fail } else { Level::Pass };
         let levels = [
             database,
-            Level::of_percent(connections),
+            connections_level,
             Level::of_percent(pages),
             draining_level,
         ];
@@ -203,7 +218,7 @@ impl<S: PageSource> Gatehouse<S> {
                 }],
                 "theme:loaded": [{ "status": Level::Pass.as_str() }],
                 "connections:utilization": [{
-                    "status": Level::of_percent(connections).as_str(),
+                    "status": connections_level.as_str(),
                     "observedValue": connections,
                     "observedUnit": "percent",
                 }],
