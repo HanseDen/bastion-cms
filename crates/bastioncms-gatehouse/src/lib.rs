@@ -25,6 +25,8 @@
 //!   connection limit ([`MAX_HEALTH_CONNECTIONS`]) and a short deadline
 //!   ([`HEALTH_DEADLINE`]); the public port serves pages only, so page
 //!   load cannot fail the probes and the probes are not reachable through the public service.
+//! - `/_health/status` there reports fixed fields only and reads the result of a background
+//!   database check; requests never reach the database (P0-26, see the `status` module).
 //! - Errors are generic; details go to the log only.
 
 //!
@@ -32,8 +34,8 @@
 //!
 //! One responsibility each (CLAUDE.md, Code-Struktur): `config` reads and checks the
 //! configuration, `routing` maps a request to a site and a slug path, `headers` sets the
-//! security headers, `delivery` holds the handlers, `connection` bounds connections, `server`
-//! starts and stops the service.
+//! security headers, `delivery` holds the handlers, `connection` bounds connections, `status`
+//! reports the health status, `server` starts and stops the service.
 
 mod config;
 mod connection;
@@ -41,6 +43,7 @@ mod delivery;
 mod headers;
 mod routing;
 mod server;
+mod status;
 
 pub use config::{Config, ConfigError, HostTable, MAX_CONFIG_BYTES, MAX_HOSTS};
 pub use connection::{
@@ -51,6 +54,9 @@ pub use delivery::{Gatehouse, MAX_CONCURRENT_PAGES, PageSource, REQUEST_TIMEOUT}
 pub use headers::{CSP, SECURITY_HEADERS};
 pub use routing::{MAX_PATH_BYTES, path_segments};
 pub use server::{RunError, run, serve};
+pub use status::{
+    BUSY_PERCENT, MAX_STATUS_BYTES, PROBE_TIMEOUT, SLOW_DATABASE, STALE_INTERVALS, STATUS_INTERVAL,
+};
 
 #[cfg(test)]
 #[path = "tests.rs"]

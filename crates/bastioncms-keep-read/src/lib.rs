@@ -286,6 +286,20 @@ impl PageReader {
         Self { pool }
     }
 
+    /// Whether the database answers a query without touching a table and without a site
+    /// context (health status of Gatehouse, P0-26).
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Database`].
+    pub async fn ping(&self) -> Result<(), ReadError> {
+        sqlx::query_scalar!(r#"SELECT 1 AS "one!""#)
+            .fetch_one(self.pool.pool())
+            .await
+            .map(|_| ())
+            .map_err(|_| ReadError::Database)
+    }
+
     /// The saved page at the slug path `segments` below the site's root (empty: the root),
     /// resolved and read in one query (review P0-13, M4 and H2). `None` if a segment does not
     /// match, the page was never saved, or the path is deeper than the tree may be.

@@ -18,6 +18,7 @@ use bastioncms_render::{TemplateContext, Theme};
 use crate::config::HostTable;
 use crate::headers::{add_security_headers, status, with_security_headers};
 use crate::routing::{path_segments, request_host};
+use crate::status::{Status, health_status};
 
 /// Where delivery reads pages from.
 pub trait PageSource: Send + Sync + 'static {
@@ -27,6 +28,16 @@ pub trait PageSource: Send + Sync + 'static {
         site: SiteId,
         segments: &[&str],
     ) -> impl Future<Output = Result<Option<StoredPage>, ReadError>> + Send;
+
+    /// Whether the source answers at all, for the health status only (P0-26). The default says
+    /// no: a source that cannot be probed counts as failing (fail closed, I12).
+    ///
+    /// Deliberately part of this trait rather than a trait of its own (CLAUDE.md, I): the
+    /// probe must check the very source pages come from, and one trait keeps the two from
+    /// drifting apart.
+    fn reachable(&self) -> impl Future<Output = bool> + Send {
+        async { false }
+    }
 }
 
 impl PageSource for PageReader {
@@ -39,6 +50,10 @@ impl PageSource for PageReader {
             .await?
             .map(|(_, page)| page))
     }
+
+    async fn reachable(&self) -> bool {
+        self.ping().await.is_ok()
+    }
 }
 
 /// Everything the handlers share.
@@ -49,6 +64,8 @@ pub struct Gatehouse<S> {
     pub(crate) ready: AtomicBool,
     timeout: core::time::Duration,
     pub(crate) permits: tokio::sync::Semaphore,
+    max_pages: usize,
+    pub(crate) status: Status,
 }
 
 /// Longest time the page lookup may take. Rendering is not covered: it runs synchronously and
@@ -81,6 +98,8 @@ impl<S: PageSource> Gatehouse<S> {
             ready: AtomicBool::new(false),
             timeout: REQUEST_TIMEOUT,
             permits: tokio::sync::Semaphore::new(MAX_CONCURRENT_PAGES),
+            max_pages: MAX_CONCURRENT_PAGES,
+            status: Status::new(),
         }
     }
 
@@ -88,8 +107,37 @@ impl<S: PageSource> Gatehouse<S> {
     #[must_use]
     pub fn with_limits(mut self, timeout: core::time::Duration, concurrent: usize) -> Self {
         self.timeout = self.timeout.min(timeout);
-        self.permits = tokio::sync::Semaphore::new(concurrent.min(MAX_CONCURRENT_PAGES));
+        self.max_pages = concurrent.min(MAX_CONCURRENT_PAGES);
+        self.permits = tokio::sync::Semaphore::new(self.max_pages);
         self
+    }
+
+    /// Tightens the interval of the database check of the health status (tests).
+    #[cfg(test)]
+    pub(crate) fn with_status_interval(mut self, interval: core::time::Duration) -> Self {
+        self.status = self.status.with_interval(interval);
+        self
+    }
+
+    /// The page source.
+    pub(crate) const fn source(&self) -> &S {
+        &self.source
+    }
+
+    /// Whether the service reports ready.
+    pub(crate) fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Relaxed)
+    }
+
+    /// Taken page slots in percent.
+    pub(crate) fn page_usage(&self) -> u64 {
+        let max = u64::try_from(self.max_pages).unwrap_or(u64::MAX);
+        let free = u64::try_from(self.permits.available_permits()).unwrap_or(u64::MAX);
+        max.saturating_sub(free)
+            .saturating_mul(100)
+            .checked_div(max)
+            .unwrap_or(100)
+            .min(100)
     }
 
     /// Marks the service as ready (or not, e.g. while shutting down).
@@ -107,12 +155,14 @@ impl<S: PageSource> Gatehouse<S> {
             .with_state(self)
     }
 
-    /// The router of the health port: startup, liveness and readiness, nothing else (404).
+    /// The router of the health port: startup, liveness, readiness and the status (P0-26),
+    /// nothing else (404).
     pub fn health_router(self: Arc<Self>) -> Router {
         Router::new()
             .route("/_health/startup", get(health_started))
             .route("/_health/live", get(health_started))
             .route("/_health/ready", get(health_ready::<S>))
+            .route("/_health/status", get(health_status::<S>))
             .fallback(not_found)
             .layer(DefaultBodyLimit::max(0))
             // on every response, also those axum makes itself (405 of the health routes)

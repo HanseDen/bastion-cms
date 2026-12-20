@@ -117,11 +117,14 @@ pub(crate) async fn serve_with<S: PageSource>(
         Arc::clone(&gatehouse).health_router(),
     )
     .into_future();
+    let listener = GuardedListener::new(listener, limits);
+    gatehouse.status.watch_connections(listener.usage());
+    let database = Arc::clone(&gatehouse).watch_database();
     let router = Arc::clone(&gatehouse).router();
     let stopping = Arc::clone(&gatehouse);
     let signalled = Arc::new(tokio::sync::Notify::new());
     let signal = Arc::clone(&signalled);
-    let serving = axum::serve(GuardedListener::new(listener, limits), router)
+    let serving = axum::serve(listener, router)
         .with_graceful_shutdown(async move {
             shutdown.await;
             stopping.set_ready(false);
@@ -147,6 +150,11 @@ pub(crate) async fn serve_with<S: PageSource>(
         // probes, and the kubelet restarts the pod (review P0-22, L2).
         _ = probes => {
             tracing::error!("health endpoints stopped");
+            Err(RunError::Serve)
+        }
+        // the database check runs until serving ends; should it ever return, stop (fail closed)
+        () = database => {
+            tracing::error!("database check stopped");
             Err(RunError::Serve)
         }
     }

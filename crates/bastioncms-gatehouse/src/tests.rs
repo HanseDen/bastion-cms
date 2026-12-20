@@ -666,6 +666,8 @@ async fn the_database_reader_is_a_page_source() {
     let reader = PageReader::new(pool);
     let found = PageSource::page_at(&reader, SiteId::new(987_654), &["nope"]).await;
     assert_eq!(found, Ok(None));
+    // the health status probes the same reader (P0-26)
+    assert!(PageSource::reachable(&reader).await);
 }
 
 // --- connections: deadline and limit (P0-16, Slowloris) -------------------------------------
@@ -1051,3 +1053,6 @@ async fn leading_empty_lines_do_not_start_the_in_flight_window() {
     }
     assert!(closed_without_answer(&mut stream, Duration::from_secs(2)).await);
 }
+
+#[path = "tests_status.rs"]
+mod status;

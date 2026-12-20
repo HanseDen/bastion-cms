@@ -37,6 +37,9 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use crate::status::Usage;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::time::{Instant, Sleep};
 
 /// Time a connection has for a complete request, counted from accepting it or from the last
@@ -117,6 +120,8 @@ pub(crate) struct GuardedListener {
     inner: TcpListener,
     permits: Arc<Semaphore>,
     deadline: Duration,
+    max_connections: usize,
+    open: Arc<AtomicUsize>,
 }
 
 impl GuardedListener {
@@ -125,7 +130,15 @@ impl GuardedListener {
             inner,
             permits: Arc::new(Semaphore::new(limits.max_connections)),
             deadline: limits.deadline,
+            max_connections: limits.max_connections,
+            open: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// How many connections are open (health status, P0-26). Counted per stream, not from
+    /// the semaphore: the waiting `accept` already holds a permit.
+    pub(crate) fn usage(&self) -> Usage {
+        Usage::new(Arc::clone(&self.open), self.max_connections)
     }
 }
 
@@ -140,7 +153,9 @@ impl axum::serve::Listener for GuardedListener {
         };
         // axum's listener retries failed accepts itself (and backs off on resource limits).
         let (stream, address) = axum::serve::Listener::accept(&mut self.inner).await;
-        (GuardedStream::new(stream, permit, self.deadline), address)
+        let mut guarded = GuardedStream::new(stream, permit, self.deadline);
+        guarded.open = Some(OpenConnection::new(&self.open));
+        (guarded, address)
     }
 
     fn local_addr(&self) -> io::Result<Self::Addr> {
@@ -158,6 +173,24 @@ pub(crate) struct GuardedStream<S> {
     head: HeadEnd,
     in_flight: bool,
     _permit: Option<OwnedSemaphorePermit>,
+    open: Option<OpenConnection>,
+}
+
+/// One open connection in the count of its listener; leaves the count when dropped.
+#[derive(Debug)]
+pub(crate) struct OpenConnection(Arc<AtomicUsize>);
+
+impl OpenConnection {
+    pub(crate) fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for OpenConnection {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Finds the end of a request head (an empty line) across reads.
@@ -205,6 +238,7 @@ impl<S> GuardedStream<S> {
             head: HeadEnd::default(),
             in_flight: false,
             _permit: permit,
+            open: None,
         }
     }
 
