@@ -43,6 +43,12 @@ scripts/check-deps-allowlist.sh
 step "Delivery ohne Schreib-Crates (ADR 0006)"
 scripts/check-delivery-deps.sh
 
+# Helm-Chart: Standardwerte, abgelehnte lockernde Werte (I9), Startbefehl von Valkey
+# (P0-16, P0-28). Nur helm, python3 und sh, kein Cluster.
+scripts/check-helm.sh
+deploy/test/helm-negative.sh
+deploy/test/valkey-password-test.sh
+
 step "Waechter selbst testen"
 scripts/test-guards.sh
 
