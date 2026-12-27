@@ -41,6 +41,13 @@ jobs:
           cargo install --locked wasm-tools --version "$WASM_TOOLS_VERSION"
       - name: Vollstaendige Pruefung
         run: scripts/verify.sh
+      - name: Fehlercodes der compile_fail-Doctests (Typgarantien, P0-15)
+        # Stable prueft nur, dass ein compile_fail-Doctest scheitert, nicht warum; mit
+        # RUSTC_BOOTSTRAP prueft rustdoc auch den erwarteten Fehlercode (E0423 usw.).
+        # Die sqlx-Makros brauchen beim Kompilieren die Test-Datenbank.
+        run: |
+          eval "$(scripts/test-db.sh start)"
+          RUSTC_BOOTSTRAP=1 cargo test --workspace --doc
 
   coverage:
     name: Testabdeckung
