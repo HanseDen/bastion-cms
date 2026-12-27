@@ -1,0 +1,18 @@
+BastionCMS ist im Namespace {{ .Release.Namespace }} installiert.
+
+Pod Security: Das Chart setzt keine Namespace-Labels. Der Namespace muss "restricted"
+erzwingen, sonst liesse der Cluster dort auch privilegierte Pods zu:
+
+  kubectl get namespace {{ .Release.Namespace }} -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}'
+
+  erwartet: restricted (setzen: docs/betrieb/kubernetes.md, Abschnitt "Pod Security")
+{{- if and .Values.database.cluster.enabled .Values.database.cluster.superuserAccess }}
+
+ACHTUNG: Der Superuser-Zugang der Datenbank ist an (database.cluster.superuserAccess=true).
+Nach der Migration wieder ausschalten und jede Kopie der Superuser-URL loeschen.
+{{- end }}
+{{- if .Values.gatehouse.databaseCaSecret }}
+
+Die CA der Datenbank ({{ .Values.gatehouse.databaseCaSecret }}) wird nur beim Start gelesen.
+Nach einer Erneuerung der CA: kubectl -n {{ .Release.Namespace }} rollout restart deployment/gatehouse
+{{- end }}

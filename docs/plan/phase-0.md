@@ -1366,6 +1366,73 @@ mit `string-encoding=utf16` bzw. `latin1+utf16` wird beim Laden abgelehnt, mit U
   Änderung an `scripts/build-test-extensions.sh` (Guardrail); als Vorschlag offen
   (Review P0-27, L1).
 
+### ☑ P0-28 Kleine Sicherheitspunkte aus ADR 0012
+
+**Ziel:** Die kleinen offenen Punkte aus ADR 0012 noch in Phase 0 erledigen; Optionen je Punkt
+hat der Maintainer am 2026-12-27 entschieden.
+
+| Punkt | Entscheidung |
+|---|---|
+| `TEMP` für `PUBLIC` (A12) | beides: Migration entzieht das Recht, Rückgabeprüfung verwirft Verbindungen mit temporärem Schema |
+| URL-Parameter (TLS-Review H4) | feste Liste `host`, `port`, `dbname`, `user`, `password` |
+| Audit-Vokabular (Review P0-15, L2) | ein Vokabular über `AuditAction`, Vertragstest über beide Stores |
+| Pod Security | Doku und Hinweis in `NOTES.txt` |
+| Neue CA | nur Doku (Neustart der Pods) |
+| Valkey-Passwort in der Prozessliste | Konfiguration über stdin |
+| Ort der Betriebsdoku | `docs/betrieb/kubernetes.md` |
+
+**Ergebnis (2026-12-27):**
+- Migration 0008 entzieht `TEMP` (PUBLIC und Anwendungsrollen) und bricht ab, wenn eine
+  Anwendungsrolle es auf anderem Weg behält; `RELEASE_CHECK` verlangt
+  `pg_my_temp_schema() = 0` (pgbench: 0,019 → 0,020 ms). Tests: keine Rolle legt eine temporäre
+  Tabelle an (SQLSTATE 42501), keine Rolle hat das Recht; eine Verbindung einer Rolle, die es
+  doch hat, kommt nach `CREATE TEMP TABLE` nicht in den Pool zurück. Beide rot ohne die
+  jeweilige Linie.
+- `bastioncms_keep_read::parse_url` (Gatehouse, Mason): feste Liste, jeder Name höchstens
+  einmal, kein Fragment, Schema `postgres`/`postgresql` (sqlx nahm `mysql://` an);
+  `ConfigError::Url`, im Log nur die Variante. Tests: erlaubte Formen, 16 abgelehnte Formen
+  (auch prozentkodierte Namen), Gatehouse-Log ohne Wert, Mason migriert eine frische Datenbank
+  mit `?application_name=x` nicht (beide rot ohne die Prüfung).
+- `AuditAction::name()`; PostgreSQL schreibt nur diese Namen. Neuer Vertragstest
+  `every_store_names_actions_alike` fand eine Abweichung: Der Speicher-Store nannte beim Anlegen
+  einer Seite die Elternseite als Ressource, die neue Seite fehlte im Audit (I13); jetzt wie
+  PostgreSQL die neue Seite, die Elternseite steht in der Aktion. `add_site` im Speicher-Store
+  mit `site.create` und Wurzelseite wie PostgreSQL (Test vergleicht beide; rot mit dem alten
+  Eintrag). Die Namen sind fest und stimmen mit den Policies der Migrationen überein (Test).
+- `docs/betrieb/kubernetes.md`, `templates/NOTES.txt`. Korrektur gegenüber der Rückfrage:
+  `helm upgrade` startet die Pods bei einer neuen CA **nicht** neu, die Prüfsumme enthält nur
+  den Namen des Secrets.
+- Valkey in Compose und Chart: Passwort über stdin, Healthcheck mit `REDISCLI_AUTH`; in der
+  Dev-Umgebung geprüft (gesund, `NOAUTH` ohne Passwort, Passwort in keiner Prozessliste).
+
+**Security-Review (2026-12-27):** keine kritischen oder hohen Befunde.
+- **M1** (älter als P0-28): sqlx liest beim Parsen `PG*`-Variablen (`PGHOSTADDR` wird vor dem
+  Host genutzt und umging `check_local`; `PGSSLMODE`, `PGOPTIONS`, ...) und bei einer URL ohne
+  Passwort `~/.pgpass`. **Entschieden (Maintainer): Start abbrechen.** `parse_url` verweigert
+  mit `ConfigError::Environment`, wenn eine der 13 Variablen gesetzt ist (auch leer), und
+  verlangt ein Passwort in der URL. Tests: jede Variable einzeln, mit Wert und leer; URLs ohne
+  Passwort; `hostaddr` als URL-Parameter.
+- **L1** 0008 prüft die Mitgliedschaften der Anwendungsrollen erneut (die Rollen sind
+  `NOINHERIT`, ein Recht hinter `SET ROLE` sähe `has_database_privilege` nicht); Test mit
+  einer Mitgliedschaft in einer Rolle mit `TEMP`.
+- **L2** Valkey nimmt nur Passwörter aus Buchstaben und Ziffern an (ein Zeilenumbruch wäre eine
+  weitere Direktive); `deploy/test/valkey-password-test.sh` prüft Chart und Compose ohne
+  Container.
+- **L3** Doku: `/_health/status` zeigt eine neue CA erst, wenn neue Verbindungen nötig werden;
+  Neustart sofort nach der Erneuerung.
+- Nicht umgesetzt: eine Prüfung von `TEMP` bei jeder neuen Verbindung (Mason migriert als
+  Superuser, der jedes Recht hat; Phase 1 mit eigener Migrationsrolle); der Speicher-Store
+  schreibt bei `add_site` `site.create` ohne Token (bewusst wie entschieden, gehört zu den
+  Setup-Funktionen mit Token, ADR 0012 Punkt 3); Valkey ist nicht PID 1 (nur Betrieb).
+- Re-Review: N1 Tab, LF und CR verwirft der URL-Parser von sqlx, `u:\t@host` hätte als
+  Passwort gegolten und wäre für sqlx keines gewesen (dann `~/.pgpass`); jetzt lehnt
+  `parse_url` jedes Steuer- und Leerzeichen ab (Test). Hinweise: `valkey-password-test.sh`
+  läuft nicht in `verify.sh` (Guardrail, Vorschlag); der Test zu L1 räumt bei einem Panic vor
+  dem Aufräumen nicht auf (nur Testdatenbank).
+- Lokale Umgebungen: Migration 0008 war in Dev-Datenbank und k3d-Cluster schon in der ersten
+  Fassung eingespielt; Dev: Eintrag 8 aus `_sqlx_migrations` gelöscht und neu migriert,
+  Cluster neu aufgebaut.
+
 ---
 
 ## Abnahme: die Negativtest-Suite der Phase

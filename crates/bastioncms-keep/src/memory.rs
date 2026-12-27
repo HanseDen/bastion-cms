@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use bastioncms_domain::{PageId, PageTree, PrincipalId, ResourceRef, SiteId};
 use bastioncms_portcullis::{PageRecord, PageSchema, Validated};
 use bastioncms_warden::{
-    Authorized, Brand, CreatePage, Denied, EditContent, Permission, PolicyEngine, with_brand,
-    with_brand_async,
+    Authorized, Brand, CreatePage, CreateSite, Denied, EditContent, Permission, PolicyEngine,
+    with_brand, with_brand_async,
 };
 
 use crate::audit_source::source_names;
@@ -74,12 +74,15 @@ impl InMemoryContentStore {
             return Err(StoreError::SiteExists);
         }
         let revision = self.next_revision()?;
+        let root = tree.root();
         self.trees.insert(site, tree);
+        // recorded like the PostgreSQL store (ADR 0012): the permission that creates sites
+        // and the new root page
         self.audit.push(AuditEntry {
             sources: Vec::new(),
             principal: by,
-            permission: "setup.add_site",
-            resource: Some(ResourceRef::Site(site)),
+            permission: CreateSite::NAME,
+            resource: Some(ResourceRef::Page(site, root)),
             action: AuditAction::AddSite,
             revision,
             policy_version: self.policy.version(),
@@ -279,11 +282,24 @@ impl InMemoryContentStore {
         revision: Revision,
         sources: Vec<AuditSource>,
     ) {
+        self.audit_on(auth, auth.resource(), action, revision, sources);
+    }
+
+    /// As `audit_with_sources`, for a resource other than the authorized one (the page a
+    /// creation made, authorized on its parent; like the PostgreSQL store, ADR 0012).
+    fn audit_on<P: Permission>(
+        &mut self,
+        auth: &Authorized<'_, P>,
+        resource: ResourceRef,
+        action: AuditAction,
+        revision: Revision,
+        sources: Vec<AuditSource>,
+    ) {
         self.audit.push(AuditEntry {
             sources,
             principal: auth.principal(),
             permission: P::NAME,
-            resource: Some(auth.resource()),
+            resource: Some(resource),
             action,
             revision,
             policy_version: auth.policy_version(),
@@ -461,8 +477,10 @@ impl<'b> Transaction<'b, '_> {
         )?;
         let revision = next_revision(self.revisions)?;
         self.store.trees.insert(site, tree);
-        self.store.audit_with_sources(
+        // the entry names the new page; the parent (the authorized resource) is in the action
+        self.store.audit_on(
             auth,
+            ResourceRef::Page(site, page),
             AuditAction::CreatePage { parent },
             revision,
             sources.to_vec(),

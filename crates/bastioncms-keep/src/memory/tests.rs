@@ -1319,3 +1319,70 @@ async fn async_transaction_rolls_back_and_never_reuses_revisions() {
     assert!(saved.get() > lost_number);
     assert_eq!(store.revision(SITE, PRESSE), Some(saved));
 }
+
+#[test]
+fn audit_action_names_are_fixed_and_match_the_database() {
+    // ADR 0012: one vocabulary; the names fit the `action` column (at most 64 bytes) and
+    // are the ones database policies check (0004: add_site, 0006: save_page)
+    let request = MoveRequestId(1);
+    let all = [
+        AuditAction::SavePage { base: None },
+        AuditAction::MovePage {
+            from: ROOT,
+            to: PRESSE,
+            pages: 1,
+        },
+        AuditAction::RequestMove {
+            request,
+            from: ROOT,
+            to: PRESSE,
+            pages: 1,
+        },
+        AuditAction::ApproveMove {
+            request,
+            requested_by: EDITOR,
+            from: ROOT,
+            to: PRESSE,
+            pages: 1,
+        },
+        AuditAction::LapseMove {
+            request,
+            requested_by: EDITOR,
+        },
+        AuditAction::RejectMove {
+            request,
+            requested_by: EDITOR,
+        },
+        AuditAction::CreatePage { parent: ROOT },
+        AuditAction::AddSite,
+        AuditAction::RequireMoveReview,
+        AuditAction::ReplacePolicy {
+            from: PolicyVersion::new(1),
+            to: PolicyVersion::new(2),
+        },
+    ];
+    let names: std::collections::BTreeSet<&str> = all.iter().map(AuditAction::name).collect();
+    assert_eq!(names.len(), all.len());
+    assert!(
+        names.iter().all(
+            |name| name.len() <= 64 && name.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+        )
+    );
+    assert!(
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/migrations/0004_setup_role.sql"
+        ))
+        .contains(&format!("action = '{}'", AuditAction::AddSite.name()))
+    );
+    assert!(
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/migrations/0006_audit_base_revision.sql"
+        ))
+        .contains(&format!(
+            "action = '{}'",
+            AuditAction::SavePage { base: None }.name()
+        ))
+    );
+}

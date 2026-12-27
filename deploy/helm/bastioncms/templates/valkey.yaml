@@ -36,7 +36,10 @@ spec:
           image: {{ .Values.valkey.image }}
           imagePullPolicy: IfNotPresent
           # Ohne Persistenz; das Passwort kommt aus der Secret-Datei, nicht aus der Umgebung.
-          command: ["sh", "-c", "exec valkey-server --save '' --appendonly no --requirepass \"$(cat /secrets/valkey/password)\""]
+          # Passwort als Konfiguration ueber stdin, nie als Argument (Prozessliste; ADR 0012, N4);
+          # nur Buchstaben und Ziffern, sonst waere ein Zeilenumbruch eine weitere Direktive
+          # (Review P0-28, L2)
+          command: ["sh", "-c", "pw=\"$(cat /secrets/valkey/password)\"; case \"$pw\" in ''|*[!A-Za-z0-9]*) echo 'valkey password refused' >&2; exit 1;; esac; printf 'requirepass %s\\n' \"$pw\" | exec valkey-server - --save '' --appendonly no"]
           ports:
             - name: valkey
               containerPort: 6379

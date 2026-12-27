@@ -74,8 +74,10 @@ Für Phase 1 (Reihenfolge nach ADR 0002):
    (verzögerter Constraint-Trigger), Site-Isolation, die nicht vom Client gesetzt werden kann
    (eigene Rolle je Site oder signierter Kontext), `REVOKE … FROM PUBLIC` (z. B. `TEMP`), den Pool
    nicht mehr herausgeben, nur Site-Transaktionen.
-   Der Pool erkennt nicht, wenn roher Code eine Transaktion offen zurückgibt, und verwirft
-   keinen sonstigen Sitzungszustand (Advisory Locks, temporäre Tabellen, Einstellungen).
+   *Korrigiert (2026-12-27):* Die Rückgabeprüfung des Pools erkennt seit 2026-12-17 offene und
+   abgebrochene Transaktionen, eine geänderte Rolle, abgeschaltete Trigger, einen geänderten
+   `search_path` und `client_encoding` und seit 2026-12-27 ein temporäres Schema. Nicht
+   erkannt werden weiter Advisory Locks und sonstige Einstellungen.
 5. **Veröffentlichungsstatus:** Delivery liefert heute jeden gespeicherten Stand.
 6. **Extensions:** Signatur ohne Versionsbindung (eine ältere signierte Komponente lässt sich
    wieder laden), kein Widerruf und kein Ablauf von Schlüsseln.
@@ -136,10 +138,34 @@ entzogen, Superuser dauerhaft an).
 Weiter offen für Phase 1, zusätzlich zur Liste oben:
 - `LocalPool::pool()` ist öffentlich; darüber lassen sich auch die Verbindungsoptionen ändern
   (TLS-Review H3).
-- sqlx protokolliert unbekannte URL-Parameter mit Wert (TLS-Review H4).
-- Eine CA-Rotation wirkt erst nach dem Neustart der Pods (TLS-Review H1, Betriebsdoku).
-- `TEMP` für `PUBLIC` ist weiter nicht entzogen (A12, siehe 4).
-- Pod-Security-Labels setzt nur die Testumgebung, nicht das Chart (Betriebsdoku).
+- Eine neue CA wirkt erst nach dem Neustart der Pods (TLS-Review H1); dokumentiert in
+  `docs/betrieb/kubernetes.md`, ein Neuladen zur Laufzeit gibt es nicht.
+- Pod-Security-Labels setzt das Chart nicht; dokumentiert und in `NOTES.txt` angezeigt.
 - Vorschläge für Guardrails (nur durch den Menschen): Helm-Prüfungen und Negativfälle in
   `verify.sh`, Flächenregister (P0-25), echte UTF-16-Test-Extension, Wächter für eine einzige
   `wasmparser`-Version und gegen `webpki-roots`.
+
+## Nachtrag (2026-12-27): kleine Punkte noch in Phase 0
+
+Nach Rückfrage beim Maintainer (P0-28 in `docs/plan/phase-0.md`):
+- **`TEMP` entzogen** (A12): Migration 0008 entzieht `PUBLIC` und den Anwendungsrollen das Recht
+  auf temporäre Tabellen; die Rückgabeprüfung verwirft zusätzlich jede Verbindung mit
+  temporärem Schema (zweite Linie, +0,001 ms je Rückgabe).
+- **Feste Liste der URL-Parameter** (TLS-Review H4): Gatehouse und Mason nehmen nur `host`,
+  `port`, `dbname`, `user`, `password` an, sonst Abbruch vor dem Parsen durch sqlx. Dabei
+  gefunden: sqlx prüft das Schema nicht (`mysql://…` wurde als PostgreSQL-URL angenommen).
+  Das Review fand einen älteren Weg daran vorbei: sqlx liest `PG*`-Umgebungsvariablen
+  (`PGHOSTADDR` lenkte eine lokale URL auf einen anderen Rechner um, ohne TLS) und
+  `~/.pgpass`. Jetzt bricht der Start ab, wenn eine davon gesetzt ist, und die URL muss ein
+  Passwort enthalten.
+- **Ein Audit-Vokabular** (Review P0-15, L2): feste Namen je `AuditAction`, die auch PostgreSQL
+  schreibt; ein Vertragstest prüft Aktion, Permission und Seite in beiden Stores. Dabei
+  gefunden: Der Speicher-Store nannte beim Anlegen einer Seite die Elternseite statt der neuen
+  Seite (die neue Seite fehlte im Audit, I13); behoben.
+- **Betriebsdoku** `docs/betrieb/kubernetes.md` (Pod Security, Einrichtung, CA, Health-Port,
+  abgelehnte Werte) und Hinweise in `NOTES.txt`.
+- **Valkey** (N4): Passwort als Konfiguration über stdin statt als Argument, in Compose und
+  Chart; der Healthcheck nutzt `REDISCLI_AUTH` statt `-a`.
+
+Damit bleiben aus „Sicherheitsfolgen“ für Phase 1: 2 (CI, Guardrails), 3, 4 ohne `TEMP`, 5,
+6, der Rest von 8 (Höchstdauer je Verbindung), 9 und die Punkte unter „Weiter offen“.

@@ -1842,6 +1842,27 @@ impl crate::contract::Contract for PgContract {
             .await
     }
 
+    async fn audit_trail(&self) -> Vec<(String, String, Option<PageId>)> {
+        let admin = pool(&setup().await.admin, 1).await;
+        sqlx::query!(
+            "SELECT action, permission, page_id FROM bastion.audit WHERE site_id = $1 ORDER BY id",
+            i64::try_from(self.site.get()).unwrap()
+        )
+        .fetch_all(&admin)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            (
+                row.action,
+                row.permission,
+                row.page_id
+                    .map(|page| PageId::new(u64::try_from(page).unwrap())),
+            )
+        })
+        .collect()
+    }
+
     async fn save_bases(&self) -> Vec<Option<crate::Revision>> {
         let admin = pool(&setup().await.admin, 1).await;
         sqlx::query_scalar!(
@@ -2132,6 +2153,46 @@ async fn create_site(
                 .await
         })
         .await
+}
+
+#[tokio::test]
+async fn both_stores_record_a_new_site_alike() {
+    // ADR 0012 (review P0-15, L2): the in-memory store wrote `setup.add_site` on the site,
+    // PostgreSQL `site.create` on the root page
+    let admin = operator_admin().await;
+    let site = SiteId::new(NEXT_SITE.fetch_add(1, Ordering::Relaxed));
+    create_site(&admin, OPERATOR, site, &[]).await.unwrap();
+    let row = sqlx::query!(
+        r#"SELECT action AS "action!", permission AS "permission!", page_id AS "page!"
+           FROM bastion.audit WHERE site_id = $1"#,
+        i64::try_from(site.get()).unwrap()
+    )
+    .fetch_one(&pool(&setup().await.admin, 1).await)
+    .await
+    .unwrap();
+    let in_postgres = (
+        row.action,
+        row.permission,
+        ResourceRef::Page(site, PageId::new(u64::try_from(row.page).unwrap())),
+    );
+
+    let mut memory =
+        crate::InMemoryContentStore::new(crate::contract::policy(site), crate::contract::schema());
+    memory
+        .add_site(
+            OPERATOR,
+            bastioncms_domain::PageTree::new(site, PageId::new(1)),
+        )
+        .unwrap();
+    let entry = memory.audit_trail().last().unwrap();
+    let in_memory = (
+        entry.action.name().to_owned(),
+        entry.permission.to_owned(),
+        entry.resource.unwrap(),
+    );
+    assert_eq!(in_memory, in_postgres);
+    assert_eq!(in_memory.0, "add_site");
+    assert_eq!(in_memory.1, "site.create");
 }
 
 #[tokio::test]
@@ -2749,4 +2810,135 @@ async fn a_wrong_password_is_not_tried_again() {
     assert!(started.elapsed() < std::time::Duration::from_secs(2));
     assert_eq!(connections.load(std::sync::atomic::Ordering::Relaxed), 1);
     proxy.abort();
+}
+
+#[tokio::test]
+async fn no_application_role_may_create_temporary_tables() {
+    // ADR 0012, A12 (migration 0008): temporary tables would shadow table and type names
+    let setup = setup().await;
+    for options in [&setup.delivery, &setup.backend, &setup.operator] {
+        let mut conn = local(options, 1).await.pool().acquire().await.unwrap();
+        let refused = sqlx::raw_sql("CREATE TEMP TABLE shadow (i integer)")
+            .execute(&mut *conn)
+            .await
+            .unwrap_err();
+        let code = refused
+            .as_database_error()
+            .and_then(|db| db.code().map(std::borrow::Cow::into_owned));
+        assert_eq!(
+            code.as_deref(),
+            Some("42501"),
+            "{:?}",
+            options.get_username()
+        );
+    }
+    let admin = pool(&setup.admin, 1).await;
+    let holders: Vec<String> = sqlx::query_scalar!(
+        r#"SELECT coalesce(r.rolname, 'PUBLIC') AS "role!"
+             FROM pg_database d, aclexplode(d.datacl) a
+             LEFT JOIN pg_roles r ON r.oid = a.grantee
+            WHERE d.datname = current_database() AND a.privilege_type = 'TEMPORARY'
+              AND (a.grantee = 0 OR r.rolname LIKE 'bastion\_%')"#
+    )
+    .fetch_all(&admin)
+    .await
+    .unwrap();
+    assert_eq!(holders, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn the_temp_migration_refuses_members_among_application_roles() {
+    // review P0-28, L1: the roles are NOINHERIT, so a TEMP right behind SET ROLE would not show
+    // in has_database_privilege; 0008 checks the memberships again before it changes anything
+    let _serial = ROLE_CHANGES.lock().await;
+    let setup = setup().await;
+    let admin = pool(&setup.admin, 1).await;
+    let sql = migrator()
+        .iter()
+        .find(|migration| migration.version == 8)
+        .unwrap()
+        .sql
+        .as_str()
+        .to_owned();
+    let run = async || {
+        let mut tx = admin.begin().await.unwrap();
+        let result = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.clone()))
+            .execute(&mut *tx)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        drop(tx);
+        result
+    };
+    let holder = format!("it_holder_{}", random_hex(4));
+    let database: String = sqlx::query_scalar!(r#"SELECT current_database() AS "db!""#)
+        .fetch_one(&admin)
+        .await
+        .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE ROLE {holder}; GRANT TEMP ON DATABASE {database} TO {holder}; \
+         GRANT {holder} TO bastion_delivery WITH INHERIT FALSE"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    let with_member = run().await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "REVOKE {holder} FROM bastion_delivery; REVOKE TEMP ON DATABASE {database} FROM {holder}; \
+         DROP ROLE {holder}"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    let with_member = with_member.unwrap_err();
+    assert!(
+        with_member.contains("members of other roles"),
+        "{with_member}"
+    );
+    // without the membership the migration runs again cleanly (idempotent)
+    assert_eq!(run().await, Ok(()));
+}
+
+#[tokio::test]
+async fn a_connection_with_a_temporary_schema_never_returns_to_the_pool() {
+    // second line behind migration 0008: a role that got TEMP anyway (here a member of
+    // bastion_delivery with its own grant) cannot hand a shadowing schema to the next user
+    let setup = setup().await;
+    let admin = pool(&setup.admin, 1).await;
+    let role = format!("it_temp_{}", random_hex(4));
+    let database: String = sqlx::query_scalar!(r#"SELECT current_database() AS "db!""#)
+        .fetch_one(&admin)
+        .await
+        .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE ROLE {role} LOGIN PASSWORD '{}' IN ROLE bastion_delivery; \
+         GRANT TEMP ON DATABASE {database} TO {role}",
+        setup.password
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    let options = setup
+        .delivery
+        .clone()
+        .username(&role)
+        .password(&setup.password);
+    let delivery = local(&options, 1).await;
+    let before = backend_pid(&delivery).await;
+    // without a temporary schema the connection is reused
+    assert_eq!(backend_pid(&delivery).await, before);
+    let mut conn = delivery.pool().acquire().await.unwrap();
+    sqlx::raw_sql("CREATE TEMP TABLE shadow (i integer); DROP TABLE shadow")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    assert_ne!(backend_pid(&delivery).await, before);
+    delivery.pool().close().await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "REVOKE TEMP ON DATABASE {database} FROM {role}; DROP ROLE {role}"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
 }

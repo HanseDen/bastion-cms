@@ -86,7 +86,11 @@ pub async fn run(
 }
 
 fn sqlx_options(url: &str) -> Result<bastioncms_keep_read::PgConnectOptions, RunError> {
-    url.parse().map_err(|_| RunError::Database)
+    bastioncms_keep_read::parse_url(url).map_err(|refused| {
+        // only the variant, never the URL (it holds the password)
+        tracing::error!(?refused, "database URL refused");
+        RunError::Database
+    })
 }
 
 /// Serves the pages of `gatehouse` on `listener` and its health endpoints on `health` until

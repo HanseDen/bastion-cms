@@ -32,7 +32,11 @@ services:
   valkey:
     # Noch ohne Nutzer im Code (Cache folgt in Phase 1); nie Quelle der Wahrheit (ADR 0003).
     image: valkey/valkey:9.2.2-alpine@sha256:ae04a5023e8dcdcf6aee74542ca38e1e55769bad888e7b2fb99c232b6a63b21a
-    entrypoint: ["sh", "-c", "exec valkey-server --save '' --appendonly no --requirepass \"$$(cat /run/secrets/valkey)\""]
+    # Das Passwort geht als Konfiguration ueber stdin an valkey-server (`-`), nie als Argument:
+    # Argumente stehen in der Prozessliste (ADR 0012, N4). printf ist ein Builtin der Shell.
+    # Nur Buchstaben und Ziffern: ein Zeilenumbruch waere sonst eine weitere Direktive
+    # (Review P0-28, L2).
+    entrypoint: ["sh", "-c", "pw=\"$$(cat /run/secrets/valkey)\"; case \"$$pw\" in ''|*[!A-Za-z0-9]*) echo 'valkey password refused' >&2; exit 1;; esac; printf 'requirepass %s\\n' \"$$pw\" | exec valkey-server - --save '' --appendonly no"]
     secrets:
       - valkey
     ports:
@@ -42,7 +46,8 @@ services:
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     healthcheck:
-      test: ["CMD-SHELL", "valkey-cli -a \"$$(cat /run/secrets/valkey)\" --no-auth-warning ping | grep -q PONG"]
+      # REDISCLI_AUTH statt -a: auch hier kein Passwort in der Prozessliste
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$(cat /run/secrets/valkey)\" valkey-cli ping | grep -q PONG"]
       interval: 2s
       timeout: 2s
       retries: 30

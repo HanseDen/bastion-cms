@@ -35,7 +35,7 @@ use sqlx::migrate::Migrator;
 use sqlx::{Postgres, Transaction};
 
 use crate::audit_source::{AuditSource, source_names};
-use crate::{Revision, StoreError, check_record, link_text, verify_token};
+use crate::{AuditAction, Revision, StoreError, check_record, link_text, verify_token};
 
 /// The migrations with their bookkeeping table named with its schema: Keep's pools pin the
 /// search path to `pg_catalog` (keep-read, `LocalPool::connect`), where sqlx would otherwise
@@ -422,7 +422,9 @@ impl<'b> PgTransaction<'b, '_> {
             &mut self.tx,
             site,
             principal,
-            "create_page",
+            AuditAction::CreatePage {
+                parent: PageId::new(from_db(parent)?),
+            },
             permission,
             page,
             sources,
@@ -464,7 +466,7 @@ impl<'b> PgTransaction<'b, '_> {
             "INSERT INTO bastion.audit
                (site_id, principal, action, permission, page_id, revision, sources,
                 base_revision)
-             VALUES ($1, $2, 'save_page', $3, $4, $5, $6, $7)",
+             VALUES ($1, $2, $8, $3, $4, $5, $6, $7)",
             write.site,
             write.principal,
             write.permission,
@@ -472,6 +474,7 @@ impl<'b> PgTransaction<'b, '_> {
             revision,
             &write.sources,
             write.expected,
+            AuditAction::SavePage { base: None }.name(),
         )
         .execute(&mut *self.tx)
         .await
@@ -485,7 +488,7 @@ async fn audit(
     tx: &mut Transaction<'static, Postgres>,
     site: i64,
     principal: i64,
-    action: &'static str,
+    action: AuditAction,
     permission: &'static str,
     page: i64,
     sources: &[String],
@@ -500,7 +503,7 @@ async fn audit(
          VALUES ($1, $2, $3, $4, $5, $6, $7)",
         site,
         principal,
-        action,
+        action.name(),
         permission,
         page,
         revision,

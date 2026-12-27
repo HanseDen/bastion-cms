@@ -27,7 +27,7 @@
 use std::path::Path;
 
 use bastioncms_keep::StoreError;
-use bastioncms_keep_read::{LocalPool, PgConnectOptions};
+use bastioncms_keep_read::LocalPool;
 use bastioncms_portcullis::{
     DeploymentBase, PageSchema, PageSchemaSpec, SchemaVersion, TextLimits,
 };
@@ -95,10 +95,12 @@ fn read_limited(path: &Path, max: u64) -> Result<String, MasonError> {
 
 async fn connect(url_file: &str, ca: Option<&str>) -> Result<LocalPool, MasonError> {
     let url = read_limited(Path::new(url_file), MAX_URL_BYTES)?;
-    let options: PgConnectOptions = url.trim().parse().map_err(|_| MasonError::Connect)?;
-    let pool = match ca {
-        None => LocalPool::connect(options, 2).await,
-        Some(ca) => LocalPool::connect_tls(options, Path::new(ca), 2).await,
+    let pool = match bastioncms_keep_read::parse_url(url.trim()) {
+        Err(refused) => Err(refused),
+        Ok(options) => match ca {
+            None => LocalPool::connect(options, 2).await,
+            Some(ca) => LocalPool::connect_tls(options, Path::new(ca), 2).await,
+        },
     };
     pool.map_err(|refused| {
         // only the variant (remote host, trust store, encoding, ...), never the URL

@@ -238,6 +238,27 @@ pub enum AuditAction {
     },
 }
 
+impl AuditAction {
+    /// The name of the action in the audit trail, the same in every store (the `action`
+    /// column of `bastion.audit`; ADR 0012). Names are fixed: database policies and checks
+    /// refer to them (`add_site` in 0004, `save_page` in 0006).
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::SavePage { .. } => "save_page",
+            Self::MovePage { .. } => "move_page",
+            Self::RequestMove { .. } => "request_move",
+            Self::ApproveMove { .. } => "approve_move",
+            Self::LapseMove { .. } => "lapse_move",
+            Self::RejectMove { .. } => "reject_move",
+            Self::CreatePage { .. } => "create_page",
+            Self::AddSite => "add_site",
+            Self::RequireMoveReview => "require_move_review",
+            Self::ReplacePolicy { .. } => "replace_policy",
+        }
+    }
+}
+
 /// One entry of the audit trail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditEntry {

@@ -149,7 +149,7 @@ impl<'b> PgSetup<'b, '_> {
             &mut tx,
             site,
             by,
-            "add_site",
+            crate::AuditAction::AddSite,
             auth.permission_name(),
             root,
             &sources,

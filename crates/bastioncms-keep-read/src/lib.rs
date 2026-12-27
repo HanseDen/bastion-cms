@@ -15,6 +15,8 @@
 //! - Without TLS only connections to the local machine are accepted ([`check_local`]); to
 //!   another machine only with `verify-full` against exactly the CA from the Secret and
 //!   without any system trust store ([`LocalPool::connect_tls`], P0-16).
+//! - Database URLs carry only `host`, `port`, `dbname`, `user` and `password` ([`parse_url`]);
+//!   sqlx would log any other parameter with its value.
 //! - SQL only through the `sqlx` macros, always parameterized (invariant I7). One exception:
 //!   the constant release check of the pool, see `RELEASE_CHECK`.
 
@@ -22,8 +24,10 @@ use bastioncms_domain::{MAX_TREE_DEPTH, PageId, SiteId};
 pub use sqlx::postgres::PgConnectOptions;
 
 mod tls;
+mod url;
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{Postgres, Row, Transaction};
+pub use url::parse_url;
 
 /// Why a read failed. Details go to the log only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +66,12 @@ pub enum ConfigError {
     /// `client_encoding` must both be `UTF8`); BastionCMS never converts character sets
     /// (P0-27).
     Encoding,
+    /// The database URL is malformed or carries a parameter outside `host`, `port`, `dbname`,
+    /// `user`, `password`, or has no password ([`parse_url`]).
+    Url,
+    /// A `PG*` environment variable that sqlx would read is set; configuration comes only
+    /// from Secret files ([`parse_url`]).
+    Environment,
 }
 
 impl core::fmt::Display for ConfigError {
@@ -290,7 +300,7 @@ impl Probe {
 /// session role unchanged (`SET ROLE`), triggers active (`session_replication_role`), the
 /// `search_path` as the session began (a changed one would redirect the next user's
 /// unqualified function calls, e.g. `set_config` in [`begin_for_site`]). Not a
-/// full session reset: other session settings, temporary tables and, once used, session-level
+/// full session reset: other session settings and, once used, session-level
 /// advisory locks are not checked (review of the release check, N2; advisory locks with P0-21).
 /// `DISCARD ALL` is not an option, it drops the statements sqlx has prepared.
 ///
@@ -304,11 +314,13 @@ const RELEASE_CHECK: &str = "SELECT \
      AND current_user OPERATOR(pg_catalog.=) session_user \
      AND pg_catalog.current_setting('session_replication_role') OPERATOR(pg_catalog.=) 'origin' \
      AND pg_catalog.current_setting('search_path') OPERATOR(pg_catalog.=) 'pg_catalog' \
-     AND pg_catalog.current_setting('client_encoding') OPERATOR(pg_catalog.=) 'UTF8'";
+     AND pg_catalog.current_setting('client_encoding') OPERATOR(pg_catalog.=) 'UTF8' \
+     AND pg_catalog.pg_my_temp_schema() OPERATOR(pg_catalog.=) 0";
 
 /// Whether a returned connection may be reused: no site context, no open transaction, no
 /// changed session role, triggers active, `search_path` still the pinned `pg_catalog`,
-/// `client_encoding` still UTF-8 (review P0-27, L3). The search path is compared with the
+/// `client_encoding` still UTF-8 (review P0-27, L3), no temporary schema (temporary tables
+/// would shadow table and type names; second line behind migration 0008). The search path is compared with the
 /// pinned value, not read from `pg_settings`: that view builds every setting on each call and
 /// made this check the most expensive query of a page request (0.47 ms of database CPU against
 /// 0.02 ms, P0-17). A database error or `false` closes it gracefully; a broken

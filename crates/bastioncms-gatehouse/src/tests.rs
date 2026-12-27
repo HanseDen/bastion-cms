@@ -736,6 +736,49 @@ fn a_refused_theme_names_the_rule_but_not_the_template() {
 }
 
 #[test]
+fn a_database_url_with_another_parameter_is_refused_without_its_value() {
+    // ADR 0012 (TLS review H4): refused before sqlx parses (and would log) the parameter
+    let dir = std::env::temp_dir().join(format!("bastion-gatehouse-url-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(dir.join("theme")).unwrap();
+    std::fs::copy("../../deploy/theme/page.html", dir.join("theme/page.html")).unwrap();
+    std::fs::write(
+        dir.join("db"),
+        "postgres://u:p@127.0.0.1:1/db?pasword=geheim",
+    )
+    .unwrap();
+    let config = Config {
+        listen: "127.0.0.1:0".to_owned(),
+        health_listen: "127.0.0.1:0".to_owned(),
+        database_url_file: dir.join("db"),
+        database_ca_file: None,
+        theme_dir: dir.join("theme"),
+        hosts: HostTable([("example.local".to_owned(), 1)].into()),
+    };
+    let log = CapturedLog::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish();
+    let result = tracing::subscriber::with_default(subscriber, || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run(&config, std::future::pending::<()>()))
+    });
+    assert_eq!(result, Err(RunError::Database));
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(text.contains("refused=Url"), "{text}");
+    assert!(
+        !text.contains("geheim") && !text.contains("pasword"),
+        "{text}"
+    );
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[test]
 fn host_tables_must_be_small_maps() {
     let not_a_map = r#"{"listen": "x", "health_listen": "y", "database_url_file": "/x", "theme_dir": "/t", "hosts": [1]}"#;
     assert_eq!(Config::parse(not_a_map).err(), Some(ConfigError::Invalid));

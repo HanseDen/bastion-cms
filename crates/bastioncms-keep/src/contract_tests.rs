@@ -8,7 +8,7 @@ use bastioncms_portcullis::{
     validate_page,
 };
 use bastioncms_warden::{
-    CreatePage, EditContent, Grant, PolicyEngine, PolicyVersion, ReadDraft, Scope,
+    CreatePage, EditContent, Grant, Permission, PolicyEngine, PolicyVersion, ReadDraft, Scope,
 };
 
 use crate::{
@@ -70,6 +70,10 @@ pub(crate) trait Contract {
 
     /// Opens a check for `site` and does nothing in it.
     async fn check_site(&self, site: SiteId) -> Result<(), StoreError>;
+
+    /// The site's audit trail as (action, permission, page), oldest first (ADR 0012: one
+    /// vocabulary in every store).
+    async fn audit_trail(&self) -> Vec<(String, String, Option<PageId>)>;
 
     /// The base revisions of the site's page saves in the audit trail, oldest first.
     async fn save_bases(&self) -> Vec<Option<Revision>>;
@@ -182,6 +186,35 @@ pub(crate) async fn check(store: &mut impl Contract) {
     a_refused_save_changes_nothing(store).await;
     sibling_slugs_stay_unique(store).await;
     created_pages_join_the_tree(store).await;
+    every_store_names_actions_alike(store).await;
+}
+
+/// ADR 0012 (review P0-15, L2): the same action leaves the same entry in every store.
+async fn every_store_names_actions_alike(store: &mut impl Contract) {
+    let page = PageId::new(77);
+    store.create(EDITOR, NEWS, page).await.unwrap();
+    let expected = store.revision(page).await;
+    store
+        .save(EDITOR, page, input("Gleich", "gleich"), expected)
+        .await
+        .unwrap();
+    let trail = store.audit_trail().await;
+    let last: Vec<_> = trail.iter().rev().take(2).rev().cloned().collect();
+    assert_eq!(
+        last,
+        [
+            (
+                "create_page".to_owned(),
+                CreatePage::NAME.to_owned(),
+                Some(page)
+            ),
+            (
+                "save_page".to_owned(),
+                EditContent::NAME.to_owned(),
+                Some(page)
+            ),
+        ]
+    );
 }
 
 async fn a_permitted_save_is_stored_and_audited(store: &mut impl Contract) {
@@ -394,6 +427,25 @@ impl Contract for InMemory {
 
     async fn save_bases(&self) -> Vec<Option<Revision>> {
         save_bases_of(self.store.audit_trail().iter().map(|entry| &entry.action))
+    }
+
+    async fn audit_trail(&self) -> Vec<(String, String, Option<PageId>)> {
+        self.store
+            .audit_trail()
+            .iter()
+            .filter(|entry| entry.resource.and_then(ResourceRef::site) == Some(self.site))
+            .map(|entry| {
+                let page = match entry.resource {
+                    Some(ResourceRef::Page(_, page)) => Some(page),
+                    _ => None,
+                };
+                (
+                    entry.action.name().to_owned(),
+                    entry.permission.to_owned(),
+                    page,
+                )
+            })
+            .collect()
     }
 }
 
