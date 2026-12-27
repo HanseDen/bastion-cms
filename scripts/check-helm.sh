@@ -85,6 +85,44 @@ for rule in gatehouse.get("egress", []):
         if "ipBlock" in peer or peer == {}:
             errors.append("Gatehouse darf ins offene Netz")
 
+# Datenbank (P0-16, Review P0-28): kein dauerhafter Superuser, Ingress nur von benannten Pods
+# auf 5432/8000, keine leeren Selektoren in Peers (P0-15, N5).
+for doc in docs:
+    if doc["kind"] == "Cluster" and doc["spec"].get("enableSuperuserAccess") is not False:
+        errors.append("Datenbank: enableSuperuserAccess nicht false")
+
+def empty_selector(peer):
+    selectors = [peer[k] for k in ("podSelector", "namespaceSelector") if k in peer]
+    if not selectors and "ipBlock" not in peer:
+        return True
+    return any(not s.get("matchLabels") and not s.get("matchExpressions") for s in selectors)
+
+for policy_name, policy in policies.items():
+    spec = policy["spec"]
+    for direction, peers_key in (("ingress", "from"), ("egress", "to")):
+        for rule in spec.get(direction) or []:
+            for peer in rule.get(peers_key) or []:
+                if empty_selector(peer):
+                    errors.append(f"NetworkPolicy {policy_name}: leerer Selektor in {direction}")
+
+database = policies.get("database", {}).get("spec", {})
+if not database:
+    errors.append("NetworkPolicy database fehlt")
+for rule in database.get("ingress") or []:
+    if not rule.get("from"):
+        errors.append("Datenbank nimmt von allen an (ingress ohne from)")
+    for peer in rule.get("from") or []:
+        if "ipBlock" in peer:
+            errors.append("Datenbank nimmt aus einem Netz an (ipBlock)")
+    ports = {p.get("port") for p in rule.get("ports") or []}
+    if not ports or not ports <= {5432, 8000}:
+        errors.append(f"Datenbank: Ports {sorted(map(str, ports))} statt nur 5432/8000")
+for rule in database.get("egress") or []:
+    for peer in rule.get("to") or []:
+        cidr = peer.get("ipBlock", {}).get("cidr")
+        if cidr and not (cidr.endswith("/32") or cidr.endswith("/128")):
+            errors.append(f"Datenbank darf ins Netz {cidr}")
+
 if errors:
     print("\n".join("FEHLER: " + e for e in errors), file=sys.stderr)
     sys.exit(1)
