@@ -222,4 +222,156 @@ pub(crate) mod tests {
         let reader = std::fs::read(format!("{dir}/reader.wasm")).unwrap();
         assert_eq!(only_utf8(&reader), Ok(()));
     }
+
+    /// The `[[package]]` blocks of a `Cargo.lock`.
+    fn packages(lock: &str) -> impl Iterator<Item = &str> {
+        lock.split("[[package]]\n").skip(1)
+    }
+
+    /// The value of `key = "..."` in a package block.
+    fn field<'a>(block: &'a str, key: &str) -> Option<&'a str> {
+        block.lines().find_map(|line| {
+            line.strip_prefix(key)?
+                .strip_prefix(" = \"")?
+                .strip_suffix('"')
+        })
+    }
+
+    /// The entries of `dependencies = [...]` in a package block, as `name` or `name version`
+    /// (a trailing source in parentheses is dropped).
+    fn dependencies(block: &str) -> Vec<String> {
+        block
+            .lines()
+            .skip_while(|line| *line != "dependencies = [")
+            .skip(1)
+            .take_while(|line| *line != "]")
+            .map(|line| {
+                let entry = line.trim().trim_end_matches(',').trim_matches('"');
+                entry.split(' ').take(2).collect::<Vec<_>>().join(" ")
+            })
+            .collect()
+    }
+
+    /// The crates that must read with the one wasmparser: wasmtime translates and validates
+    /// components there, Casemate reads the canonical options (`only_utf8`).
+    const WASMPARSER_USERS: [&str; 2] = ["wasmtime-environ", "bastioncms-casemate"];
+
+    /// Checks that the lockfile holds exactly one wasmparser and that wasmtime and Casemate
+    /// both read with it; returns its version.
+    fn single_wasmparser_of_wasmtime(lock: &str) -> Result<&str, String> {
+        let versions: Vec<&str> = packages(lock)
+            .filter(|block| field(block, "name") == Some("wasmparser"))
+            .map(|block| field(block, "version").unwrap_or(""))
+            .collect();
+        let [version] = versions.as_slice() else {
+            return Err(format!("wasmparser {} times: {versions:?}", versions.len()));
+        };
+        let pinned = format!("wasmparser {version}");
+        for user in WASMPARSER_USERS {
+            let blocks: Vec<&str> = packages(lock)
+                .filter(|block| field(block, "name") == Some(user))
+                .collect();
+            let [block] = blocks.as_slice() else {
+                return Err(format!("{user} {} times", blocks.len()));
+            };
+            let uses = dependencies(block)
+                .iter()
+                .any(|entry| entry == "wasmparser" || *entry == pinned);
+            if !uses {
+                return Err(format!("{user} does not use this wasmparser"));
+            }
+        }
+        Ok(version)
+    }
+
+    /// A package block named `name` with the dependencies `deps`.
+    fn package(name: &str, deps: &[&str]) -> String {
+        let deps: String = deps
+            .iter()
+            .map(|dep| [" \"", dep, "\",\n"].concat())
+            .collect();
+        format!(
+            "[[package]]\nname = \"{name}\"\nversion = \"1.0.0\"\ndependencies = [\n{deps}]\n\n"
+        )
+    }
+
+    fn wasmparser(version: &str) -> String {
+        format!("[[package]]\nname = \"wasmparser\"\nversion = \"{version}\"\n\n")
+    }
+
+    /// A lockfile with wasmtime-environ and Casemate using `environ` and `casemate` as their
+    /// wasmparser entry, and wasmparser packages of `versions`.
+    fn lock(environ: &str, casemate: &str, versions: &[&str]) -> String {
+        let parsers: String = versions.iter().map(|v| wasmparser(v)).collect();
+        format!(
+            "version = 4\n\n{}{}{parsers}",
+            package("wasmtime-environ", &["anyhow", environ]),
+            package("bastioncms-casemate", &["wasmtime", casemate]),
+        )
+    }
+
+    #[test]
+    fn the_lockfile_check_accepts_one_wasmparser_used_by_wasmtime_and_casemate() {
+        let ok = lock("wasmparser", "wasmparser", &["0.263.0"]);
+        assert_eq!(single_wasmparser_of_wasmtime(&ok), Ok("0.263.0"));
+        // cargo names version and source in the entry when the name alone is ambiguous
+        let named = lock(
+            "wasmparser 0.263.0",
+            "wasmparser 0.263.0 (registry+https://github.com/rust-lang/crates.io-index)",
+            &["0.263.0"],
+        );
+        assert_eq!(single_wasmparser_of_wasmtime(&named), Ok("0.263.0"));
+    }
+
+    #[test]
+    fn the_lockfile_check_refuses_a_second_wasmparser() {
+        // e.g. a new direct dependency that brings its own wasmparser
+        let two = lock("wasmparser", "wasmparser", &["0.263.0", "0.240.0"]);
+        assert!(single_wasmparser_of_wasmtime(&two).is_err());
+    }
+
+    #[test]
+    fn the_lockfile_check_refuses_a_missing_wasmparser_or_user() {
+        let none = lock("wasmparser", "wasmparser", &[]);
+        assert!(single_wasmparser_of_wasmtime(&none).is_err());
+        let ok = lock("wasmparser", "wasmparser", &["0.263.0"]);
+        for user in WASMPARSER_USERS {
+            let without = ok.replace(&format!("name = \"{user}\""), "name = \"other\"");
+            assert!(single_wasmparser_of_wasmtime(&without).is_err(), "{user}");
+        }
+        assert!(single_wasmparser_of_wasmtime("").is_err());
+    }
+
+    #[test]
+    fn the_lockfile_check_refuses_a_wasmparser_a_user_does_not_use() {
+        // wasmtime or Casemate no longer reads with wasmparser, or with another version
+        for (environ, casemate) in [
+            ("anyhow", "wasmparser"),
+            ("wasmparser", "anyhow"),
+            ("wasmparser 0.240.0", "wasmparser"),
+            ("wasmparser", "wasmparser 0.240.0"),
+            // Casemate on a renamed fork (`package = ...`), wasmparser only for wasmtime
+            ("wasmparser", "wasmparser-fork"),
+            // a crate whose name only starts with wasmparser does not count
+            ("wasmparser-extra", "wasmparser"),
+        ] {
+            let lock = lock(environ, casemate, &["0.263.0"]);
+            assert!(
+                single_wasmparser_of_wasmtime(&lock).is_err(),
+                "{environ} / {casemate}"
+            );
+        }
+    }
+
+    #[test]
+    fn casemate_reads_with_the_wasmparser_wasmtime_validates_with() {
+        // P0-27: `only_utf8` reads the canonical options with its own wasmparser. Were
+        // it another version than wasmtime's, the two could read the same bytes differently
+        // (a parser differential) and a UTF-16 option could slip past the check.
+        // The version is pinned on purpose: after a wasmtime update, first check that
+        // `options` still covers every canonical function of the new wasmparser (no wildcard
+        // there), then raise the number here.
+        let lock = include_str!("../../../Cargo.lock");
+        assert_eq!(single_wasmparser_of_wasmtime(lock), Ok("0.263.0"));
+    }
 }
