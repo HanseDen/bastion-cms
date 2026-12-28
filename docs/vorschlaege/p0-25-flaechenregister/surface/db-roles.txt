@@ -30,6 +30,7 @@ column bastion_setup bastion.pages.site_id INSERT
 column bastion_setup bastion.sites.root_page INSERT
 column bastion_setup bastion.sites.site_id INSERT
 column bastion_setup bastion.sites.tree_version UPDATE
+database PUBLIC CONNECT
 database bastion_backend CONNECT
 database bastion_delivery CONNECT
 database bastion_migrate CONNECT
@@ -57,6 +58,7 @@ routine bastion_migrate bastion.page_root_check EXECUTE
 routine bastion_migrate bastion.refuse_audit_change EXECUTE
 routine bastion_migrate bastion.tree_version_only_grows EXECUTE
 routine bastion_setup bastion.current_site EXECUTE
+schema PUBLIC public USAGE
 schema bastion_backend bastion USAGE
 schema bastion_delivery bastion USAGE
 schema bastion_migrate bastion CREATE

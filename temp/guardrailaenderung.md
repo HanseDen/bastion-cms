@@ -71,13 +71,33 @@ Einbau soll Claude `db-roles.sql` um `datacl` ergänzen und `surface/db-roles.tx
 (das liegt noch unter `docs/vorschlaege/`, ist also keine Guardrail; Claude darf es ändern).
 
 **Zu tun:**
-1. Claude zuerst bitten: „Ergänze db-roles.sql um die Datenbankrechte und erneuere das Register.“
+1. ~~Claude zuerst bitten: „Ergänze db-roles.sql um die Datenbankrechte und erneuere das Register.“~~
+   Erledigt 2026-12-28: `db-roles.sql` erfasst jetzt `PUBLIC` und `NULL`-ACLs (Standardrechte);
+   `test-db-roles.sh` prüft das mit neun Gegenproben. Neu im Register: `database PUBLIC CONNECT`,
+   `schema PUBLIC public USAGE`.
+
+   **Vor dem Umzug noch offen** (Security-Review 2026-12-28, Claude arbeitet sie ab, jeweils mit
+   Gegenprobe in `test-db-roles.sh`):
+   - HOCH: Parameterrechte (`pg_parameter_acl`, z. B. `GRANT SET ON PARAMETER
+     session_replication_role`, schaltet Trigger ab) fehlen ganz.
+   - HOCH: Rechte an PUBLIC in `pg_catalog`/`information_schema` (z. B. `pg_read_file`,
+     `pg_authid`) sind ausgenommen; statt Ausnahme eine Prüfsumme der System-ACLs und
+     `pg_extension`.
+   - HOCH: Für die bastion_*-Rollen fehlen SELECT/UPDATE auf Sequenzen und Materialized Views
+     (information_schema zeigt sie nicht); einheitlich aus `pg_class`/`pg_attribute`.
+   - MITTEL: Grant Option und Optionen der Mitgliedschaften; Funktionen ohne Signatur,
+     `SECURITY DEFINER`, `proconfig`, Eigentümer; `rolreplication` und `pg_db_role_setting`.
+   - NIEDRIG: `pg_default_acl`, FDW/Foreign Server/User Mappings, Ausdrücke der Policies,
+     Rollen außerhalb des Präfixes `bastion_`, andere Datenbanken im Cluster.
+   - Härtung (Migration, eigene Entscheidung): `REVOKE CONNECT ON DATABASE … FROM PUBLIC` nach
+     dem Muster von 0008.
 2. Dann umziehen:
 
    | von | nach |
    |---|---|
    | `docs/vorschlaege/p0-25-flaechenregister/check-surface.sh` | `scripts/check-surface.sh` (`cd`-Zeile laut Kommentar anpassen) |
    | `docs/vorschlaege/p0-25-flaechenregister/db-roles.sql` | `scripts/surface-db-roles.sql` (`SURFACE_SQL` im Skript anpassen) |
+   | `docs/vorschlaege/p0-25-flaechenregister/test-db-roles.sh` | `scripts/test-surface-db-roles.sh` (`cd`- und `sql`-Zeile anpassen) |
    | `docs/vorschlaege/p0-25-flaechenregister/surface/` | `surface/` (Wurzel) |
 
 3. `scripts/verify.sh`: nach `check-delivery-deps.sh` einfügen:
@@ -85,7 +105,8 @@ Einbau soll Claude `db-roles.sql` um `datacl` ergänzen und `surface/db-roles.tx
    step "Flaechenregister (P0-25)"
    scripts/check-surface.sh
    ```
-4. `scripts/test-guards.sh`: `scripts/check-surface.sh --self-test || fail=1`
+4. `scripts/test-guards.sh`: `scripts/check-surface.sh --self-test || fail=1` und
+   `scripts/test-surface-db-roles.sh || fail=1`
 5. `CODEOWNERS` (neu oder ergänzen): `surface/ @<dein-github-name>`, dazu Branch-Schutz mit
    Pflicht-Review. Ohne Review ist `--update` nur ein Knopf, der das Register grün macht.
 6. `CLAUDE.md`, Liste unter „Die Guardrails ändern“: `surface/` ergänzen.

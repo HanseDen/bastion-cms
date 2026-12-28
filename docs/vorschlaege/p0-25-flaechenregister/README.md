@@ -30,7 +30,8 @@ surface/
   mason/                  wie oben; routes.txt enthält "keine"
   extension-host.txt      "import <interface> <funktion>", "export <funktion>" aus der WIT-Datei
   db-roles.txt            Rollenattribute, Mitgliedschaften, Tabellen-, Spalten-, Funktions-,
-                          Sequenz- und Schemarechte, Eigentümer, RLS-Policies der bastion_*-Rollen
+                          Sequenz-, Schema- und Datenbankrechte, Eigentümer, RLS-Policies der
+                          bastion_*-Rollen und von PUBLIC
 ```
 
 Für das Format gelten diese Regeln:
@@ -48,6 +49,8 @@ Der Wächter vergleicht den Ist-Stand mit dem Register. Er bricht in vier Fälle
 
 Die Datenbankrechte liest er nach der Migration aus dem Katalog der Test-Datenbank ([`db-roles.sql`](db-roles.sql)), nicht aus den Migrationsdateien. So zählt auch, was ein `ALTER DEFAULT PRIVILEGES` oder ein Trigger nebenbei vergibt. Ohne Test-Datenbank schlägt die Prüfung fehl.
 
+Rechte an `PUBLIC` zählen mit, denn sie gelten für jede Rolle, auch für eine, die es erst später gibt. Eine ACL von `NULL` bedeutet in PostgreSQL „Standardrechte“ und nicht „keine Rechte“: Eine Datenbank gibt `PUBLIC` dann `CONNECT` und `TEMP`, eine neue Funktion `EXECUTE`. Deshalb rechnet die Abfrage mit `acldefault` (Nachbesserung 2026-12-28: vorher fielen `PUBLIC` und `NULL`-ACLs heraus, den Entzug von `TEMP` aus Migration 0008 hat das Register nicht bemerkt). [`test-db-roles.sh`](test-db-roles.sh) prüft das mit neun Gegenproben: Jede Lockerung an `PUBLIC` muss als eigene Zeile erscheinen.
+
 Geprüft habe ich drei Dinge:
 - Der Selbsttest ist grün (`--self-test`, 11 Fälle).
 - Gegen das Register ist der Wächter grün.
@@ -63,10 +66,11 @@ Die Laufzeit beträgt einige Sekunden, vor allem für `cargo tree` und `cargo me
    |---|---|
    | `check-surface.sh` | `scripts/` (Zeile `cd` anpassen, siehe Kommentar) |
    | `db-roles.sql` | `scripts/surface-db-roles.sql` (`SURFACE_SQL` anpassen) |
+   | `test-db-roles.sh` | `scripts/test-surface-db-roles.sh` (Zeilen `cd` und `sql` anpassen) |
    | `surface/` | Wurzel des Repositorys |
 
 2. `scripts/verify.sh`: `scripts/check-surface.sh` aufrufen. Für die Datenbankrechte startet der Wächter eine eigene Wegwerf-Datenbank, in die `test-db.sh` alle Migrationen einspielt (Nachbesserung 2026-12-20: vorher hing das Ergebnis vom Zustand der gemeinsamen Test-Datenbank ab, etwa von Login-Rechten aus Testläufen).
-3. `scripts/test-guards.sh`: `scripts/check-surface.sh --self-test || fail=1`.
+3. `scripts/test-guards.sh`: `scripts/check-surface.sh --self-test || fail=1`, dazu `scripts/test-surface-db-roles.sh || fail=1`.
 4. Empfohlen: `CODEOWNERS` mit `surface/ @<maintainer>` und Branch-Schutz. Ohne Review ist `--update` nur ein Knopf, der das Register grün macht. Der Wert entsteht erst durch das Pflicht-Review des Diffs.
 5. `CLAUDE.md`, Liste der Guardrails: `surface/` ergänzen (nur der Mensch ändert das Register).
 
