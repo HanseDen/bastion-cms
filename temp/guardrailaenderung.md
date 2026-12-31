@@ -4,6 +4,25 @@ Diese Datei sammelt Änderungen, die nur der Mensch vornimmt (`scripts/`, `.gith
 `CLAUDE.md`, `deny.toml`, Allowlists). Nach jedem Schritt: speichern, Claude Bescheid sagen;
 Claude prüft (`verify.sh`, Gegenproben) und committet ohne `Signed-off-by`.
 
+## Übergabe (Stand 2026-12-31, Wechsel auf den anderen Rechner)
+
+Noch offen, in dieser Reihenfolge:
+1. **Schritt 5 (Claude zuerst):** Lücken aus dem Security-Review in `db-roles.sql` schließen
+   (Liste unter Schritt 5, „Vor dem Umzug noch offen“), je mit Gegenprobe in `test-db-roles.sh`,
+   danach `security-reviewer`. Erst dann zieht der Mensch das Register um (5.2 ff.).
+2. **Schritt 9 (Claude zuerst):** UTF-16-Test-Extension unter `test-extensions/` anlegen und den
+   Bauschritt für `build-test-extensions.sh` nennen; dann trägt der Mensch ihn ein.
+3. **Abschluss:** `scripts/verify.sh` und `scripts/check-coverage.sh` einmal komplett. Seit dem
+   letzten vollen Lauf (nach Schritt 7, `test-db.sh`) gab es nur gezielte Proben je Schritt.
+4. Entscheidungen des Menschen: `REVOKE CONNECT ON DATABASE … FROM PUBLIC` als Migration (Muster
+   0008)? Robusterer Zeittest in Casemate (Zähler nur in Tests statt Wanduhr)?
+5. Wenn alles erledigt ist: `temp/` aus dem Repository entfernen.
+
+Bekannt: Auf schwacher Hardware (2 Kerne) kippen unter Last zwei Casemate-Tests mit
+PostgreSQL (`a_conflict_before_the_hooks_runs_no_hook_and_writes_nothing`: Zeitgrenze 100 ms;
+`of_two_first_saves_exactly_one_wins`: einmal `Database` statt `Conflict`, bei zwei parallelen
+verify-Läufen). Mit `RUST_TEST_THREADS=1` grün, in der CI grün.
+
 Erledigt:
 - [x] Schritt 1: Fehlercodes der `compile_fail`-Doctests in der CI (`8bf2a47`)
 - [x] Schritt 2: `check-helm.sh`, `helm-negative.sh`, `valkey-password-test.sh` in `verify.sh` (`d2b9c78`)
