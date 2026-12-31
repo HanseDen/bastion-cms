@@ -10,6 +10,7 @@ Erledigt:
 - [x] Schritt 3: Datenbank-Prüfungen in `check-helm.sh` (f243e8c)
 - [x] Schritt 11: Kommentar in `c-deps-allowlist.txt` (wasmtime und aws-lc-sys als Ausnahmen)
 - [x] Schritt 6: `build-gatehouse-image.sh`: fehlendes Binary bricht ab, zweiter Lauf klappt
+- [x] Schritt 7: `test-db.sh`: Passwort als Datei (`:Z` wegen SELinux, Löschen per `trap`)
 
 Abzeichnen nach eigenem Review: `git rebase --signoff <erster unsignierter Commit>~1`.
 
@@ -142,7 +143,7 @@ Beides ist in `deploy/test/build-mason-image.sh` schon behoben und dort erprobt.
 
 ---
 
-## Schritt 7: `test-db.sh`: Passwort nicht als Umgebungsvariable
+## Schritt 7: `test-db.sh`: Passwort nicht als Umgebungsvariable — ERLEDIGT
 
 **Worum es geht:** `-e POSTGRES_PASSWORD="$password"` steht in der Container-Konfiguration und
 ist für jeden mit Docker-Zugriff über `docker inspect` lesbar (Review-Hinweis N4). Es ist nur die
