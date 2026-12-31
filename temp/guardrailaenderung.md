@@ -9,6 +9,7 @@ Erledigt:
 - [x] Schritt 2: `check-helm.sh`, `helm-negative.sh`, `valkey-password-test.sh` in `verify.sh` (`d2b9c78`)
 - [x] Schritt 3: Datenbank-Prüfungen in `check-helm.sh` (f243e8c)
 - [x] Schritt 11: Kommentar in `c-deps-allowlist.txt` (wasmtime und aws-lc-sys als Ausnahmen)
+- [x] Schritt 6: `build-gatehouse-image.sh`: fehlendes Binary bricht ab, zweiter Lauf klappt
 
 Abzeichnen nach eigenem Review: `git rebase --signoff <erster unsignierter Commit>~1`.
 
@@ -116,7 +117,7 @@ Einbau soll Claude `db-roles.sql` um `datacl` ergänzen und `surface/db-roles.tx
 
 ---
 
-## Schritt 6: `build-gatehouse-image.sh`: zwei kleine Fehler
+## Schritt 6: `build-gatehouse-image.sh`: zwei kleine Fehler — ERLEDIGT
 
 **Worum es geht:**
 - Fehlt das Binary (z. B. falsches Ziel), findet `readelf` weder `INTERP` noch `NEEDED`; die
