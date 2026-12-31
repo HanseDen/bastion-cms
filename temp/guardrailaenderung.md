@@ -13,6 +13,7 @@ Erledigt:
 - [x] Schritt 7: `test-db.sh`: Passwort als Datei (`:Z` wegen SELinux, Löschen per `trap`)
 - [x] Schritt 12: `build-mason-image.sh` liegt unter `scripts/`
 - [x] Schritt 4: `check-delivery-deps.sh` mit Freigabeliste, sechs neue Fälle in `test-guards.sh`
+- [x] Schritt 8: `CLAUDE.md`: ADR 0015 verbindlich, Befehle ergänzt
 
 Abzeichnen nach eigenem Review: `git rebase --signoff <erster unsignierter Commit>~1`.
 
@@ -179,7 +180,7 @@ Claude beim Test; ggf. kommt eine angepasste Anleitung.
 
 ---
 
-## Schritt 8: `CLAUDE.md`: ADR 0015 und `deploy/test/` ergänzen
+## Schritt 8: `CLAUDE.md`: ADR 0015 und `deploy/test/` ergänzen — ERLEDIGT
 
 **Worum es geht:** ADR 0015 (Delivery aus signierten Snapshots) ist angenommen, steht aber nicht
 unter „Verbindliche Architekturentscheidungen“. Claude würde ihn sonst in künftigen Sitzungen
