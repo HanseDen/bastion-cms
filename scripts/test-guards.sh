@@ -60,7 +60,7 @@ c_case block comment-only-match '# foo version=1.0.0'                         fo
 echo 'int more(void);' > "$tmp/withc/src/extra.h"
 c_case block extra-c-file       "foo version=1.0.0 src/helper.c=sha256:$hash" foo     1.0.0 "$tmp/withc"
 
-# --- Delivery ohne Schreib-Crates (scripts/check-delivery-deps.sh) -------------------------
+# --- Delivery nur mit freigegebenen Workspace-Crates (scripts/check-delivery-deps.sh) ------
 delivery_case() { # <erwartet: pass|block> <name> <paketliste>
   printf '%s\n' "$3" | scripts/check-delivery-deps.sh --stdin >/dev/null 2>&1
   local rc=$?
@@ -70,6 +70,12 @@ delivery_case() { # <erwartet: pass|block> <name> <paketliste>
 delivery_case pass  read-side-only  $'bastioncms-gatehouse v0.0.1\nbastioncms-keep-read v0.0.1'
 delivery_case block write-side      $'bastioncms-gatehouse v0.0.1\nbastioncms-keep v0.0.1 (/x)'
 delivery_case block cli             $'bastioncms-mason v0.0.1'
+delivery_case block new-workspace   $'bastioncms-gatehouse v0.0.1 (/g)\nbastioncms-neu v0.0.1 (/n)'
+delivery_case block keep-no-path    $'bastioncms-gatehouse v0.0.1\nbastioncms-keep v0.0.1'
+delivery_case block foreign-path    $'bastioncms-gatehouse v0.0.1\nlokal v0.1.0 (/y)'
+delivery_case block no-gatehouse    $'bastioncms-keep-read v0.0.1'
+delivery_case pass  registry-crate  $'bastioncms-gatehouse v0.0.1\nserde v1.0.0'
+delivery_case block empty           ''
 
 # --- SQL nur ueber Makros (scripts/raw-sql-lib.sh) --------------------------------------------
 source scripts/raw-sql-lib.sh

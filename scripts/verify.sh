@@ -40,7 +40,7 @@ scripts/check-no-c-deps.sh
 step "Nur freigegebene direkte Abhaengigkeiten"
 scripts/check-deps-allowlist.sh
 
-step "Delivery ohne Schreib-Crates (ADR 0006)"
+step "Delivery nur mit freigegebenen Workspace-Crates (ADR 0006)"
 scripts/check-delivery-deps.sh
 
 # Helm-Chart: Standardwerte, abgelehnte lockernde Werte (I9), Startbefehl von Valkey

@@ -12,6 +12,7 @@ Erledigt:
 - [x] Schritt 6: `build-gatehouse-image.sh`: fehlendes Binary bricht ab, zweiter Lauf klappt
 - [x] Schritt 7: `test-db.sh`: Passwort als Datei (`:Z` wegen SELinux, Löschen per `trap`)
 - [x] Schritt 12: `build-mason-image.sh` liegt unter `scripts/`
+- [x] Schritt 4: `check-delivery-deps.sh` mit Freigabeliste, sechs neue Fälle in `test-guards.sh`
 
 Abzeichnen nach eigenem Review: `git rebase --signoff <erster unsignierter Commit>~1`.
 
@@ -37,7 +38,7 @@ Anleitung mit hineingeraten; `check-helm.sh` bricht deshalb mit `IndentationErro
 
 ---
 
-## Schritt 4: `check-delivery-deps.sh` mit Freigabeliste statt Sperrliste
+## Schritt 4: `check-delivery-deps.sh` mit Freigabeliste statt Sperrliste — ERLEDIGT
 
 **Worum es geht:** Das heutige Skript schlägt nur an, wenn eine *bekannte* Schreib-Crate
 (`bastioncms-keep`, `bastioncms-mason`) im Graphen von Gatehouse auftaucht. Eine neue

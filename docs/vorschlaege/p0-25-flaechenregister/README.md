@@ -76,7 +76,7 @@ Die Laufzeit beträgt einige Sekunden, vor allem für `cargo tree` und `cargo me
 
 ## Delivery: Freigabeliste statt Sperrliste
 
-[`check-delivery-deps.sh`](check-delivery-deps.sh) ersetzt `scripts/check-delivery-deps.sh`. Bisher stehen dort nur die verbotenen Crates (`bastioncms-keep`, `bastioncms-mason`), ein neues Schreib-Crate würde also nicht auffallen. Der Entwurf erlaubt genau diese Workspace-Crates:
+Umgesetzt 2026-12-29: Der Entwurf liegt jetzt als [`scripts/check-delivery-deps.sh`](../../../scripts/check-delivery-deps.sh). Vorher standen dort nur die verbotenen Crates (`bastioncms-keep`, `bastioncms-mason`), ein neues Schreib-Crate würde also nicht auffallen. Der Entwurf erlaubt genau diese Workspace-Crates:
 
 `gatehouse`, `domain`, `warden`, `portcullis`, `keep-read`, `render`
 
@@ -92,7 +92,7 @@ Als Workspace-Crate zählt alles mit Pfadangabe oder Präfix `bastioncms-`. Gepr
 | keep-read ohne gatehouse (Graph kaputt) | block |
 | gatehouse + `serde` (fremd, aus der Registry) | pass |
 
-Die heutigen drei `delivery_case`-Zeilen in `test-guards.sh` bleiben gültig. Die Fälle oben kommen hinzu.
+Die drei früheren `delivery_case`-Zeilen in `test-guards.sh` bleiben gültig, die Fälle oben sind hinzugekommen (dazu „leere Liste“: block).
 
 Doppelt zu `surface/gatehouse/workspace-crates.txt` ist das mit Absicht. Das Register macht den Zuwachs im Review sichtbar. Die harte Liste in `scripts/` verhindert, dass ein Schreib-Crate mit einem einfachen `--update` durchgeht (ADR 0006).
 
