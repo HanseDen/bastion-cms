@@ -40,7 +40,7 @@ scripts/check-no-c-deps.sh
 step "Nur freigegebene direkte Abhaengigkeiten"
 scripts/check-deps-allowlist.sh
 
-step "Delivery ohne Schreib-Crates (ADR 0006)"
+step "Delivery nur mit freigegebenen Workspace-Crates (ADR 0006)"
 scripts/check-delivery-deps.sh
 
 # Helm-Chart: Standardwerte, abgelehnte lockernde Werte (I9), Startbefehl von Valkey
@@ -60,5 +60,10 @@ scripts/check-raw-sql.sh
 
 step "cargo-deny (Advisories, Lizenzen, Quellen)"
 cargo deny check
+
+step "cargo-deny fuer fuzz/: nur Advisories und Quellen (P0-14)"
+# fuzz/ wird nie ausgeliefert: Lizenzen (libFuzzer steht unter NCSA) und C-Dateien werden dort
+# bewusst nicht geprueft, bekannte Luecken und fremde Quellen schon (Entscheidung 2026-12-29).
+cargo deny --locked --manifest-path fuzz/Cargo.toml check advisories sources
 
 printf '\nAlles gruen.\n'

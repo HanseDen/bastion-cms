@@ -4,10 +4,36 @@ Diese Datei sammelt Änderungen, die nur der Mensch vornimmt (`scripts/`, `.gith
 `CLAUDE.md`, `deny.toml`, Allowlists). Nach jedem Schritt: speichern, Claude Bescheid sagen;
 Claude prüft (`verify.sh`, Gegenproben) und committet ohne `Signed-off-by`.
 
+## Übergabe (Stand 2026-12-31, Wechsel auf den anderen Rechner)
+
+Noch offen, in dieser Reihenfolge:
+1. **Schritt 5 (Claude zuerst):** Lücken aus dem Security-Review in `db-roles.sql` schließen
+   (Liste unter Schritt 5, „Vor dem Umzug noch offen“), je mit Gegenprobe in `test-db-roles.sh`,
+   danach `security-reviewer`. Erst dann zieht der Mensch das Register um (5.2 ff.).
+2. **Schritt 9 (Claude zuerst):** UTF-16-Test-Extension unter `test-extensions/` anlegen und den
+   Bauschritt für `build-test-extensions.sh` nennen; dann trägt der Mensch ihn ein.
+3. **Abschluss:** `scripts/verify.sh` und `scripts/check-coverage.sh` einmal komplett. Seit dem
+   letzten vollen Lauf (nach Schritt 7, `test-db.sh`) gab es nur gezielte Proben je Schritt.
+4. Entscheidungen des Menschen: `REVOKE CONNECT ON DATABASE … FROM PUBLIC` als Migration (Muster
+   0008)? Robusterer Zeittest in Casemate (Zähler nur in Tests statt Wanduhr)?
+5. Wenn alles erledigt ist: `temp/` aus dem Repository entfernen.
+
+Bekannt: Auf schwacher Hardware (2 Kerne) kippen unter Last zwei Casemate-Tests mit
+PostgreSQL (`a_conflict_before_the_hooks_runs_no_hook_and_writes_nothing`: Zeitgrenze 100 ms;
+`of_two_first_saves_exactly_one_wins`: einmal `Database` statt `Conflict`, bei zwei parallelen
+verify-Läufen). Mit `RUST_TEST_THREADS=1` grün, in der CI grün.
+
 Erledigt:
 - [x] Schritt 1: Fehlercodes der `compile_fail`-Doctests in der CI (`8bf2a47`)
 - [x] Schritt 2: `check-helm.sh`, `helm-negative.sh`, `valkey-password-test.sh` in `verify.sh` (`d2b9c78`)
 - [x] Schritt 3: Datenbank-Prüfungen in `check-helm.sh` (f243e8c)
+- [x] Schritt 11: Kommentar in `c-deps-allowlist.txt` (wasmtime und aws-lc-sys als Ausnahmen)
+- [x] Schritt 6: `build-gatehouse-image.sh`: fehlendes Binary bricht ab, zweiter Lauf klappt
+- [x] Schritt 7: `test-db.sh`: Passwort als Datei (`:Z` wegen SELinux, Löschen per `trap`)
+- [x] Schritt 12: `build-mason-image.sh` liegt unter `scripts/`
+- [x] Schritt 4: `check-delivery-deps.sh` mit Freigabeliste, sechs neue Fälle in `test-guards.sh`
+- [x] Schritt 8: `CLAUDE.md`: ADR 0015 verbindlich, Befehle ergänzt
+- [x] Schritt 10: Fuzz-Workspace, Variante A+ (advisories/sources in `verify.sh`), nächtlicher Job; dabei `fuzz/Cargo.lock` erneuert (war seit P0-16 veraltet)
 
 Abzeichnen nach eigenem Review: `git rebase --signoff <erster unsignierter Commit>~1`.
 
@@ -33,7 +59,7 @@ Anleitung mit hineingeraten; `check-helm.sh` bricht deshalb mit `IndentationErro
 
 ---
 
-## Schritt 4: `check-delivery-deps.sh` mit Freigabeliste statt Sperrliste
+## Schritt 4: `check-delivery-deps.sh` mit Freigabeliste statt Sperrliste — ERLEDIGT
 
 **Worum es geht:** Das heutige Skript schlägt nur an, wenn eine *bekannte* Schreib-Crate
 (`bastioncms-keep`, `bastioncms-mason`) im Graphen von Gatehouse auftaucht. Eine neue
@@ -115,7 +141,7 @@ Einbau soll Claude `db-roles.sql` um `datacl` ergänzen und `surface/db-roles.tx
 
 ---
 
-## Schritt 6: `build-gatehouse-image.sh`: zwei kleine Fehler
+## Schritt 6: `build-gatehouse-image.sh`: zwei kleine Fehler — ERLEDIGT
 
 **Worum es geht:**
 - Fehlt das Binary (z. B. falsches Ziel), findet `readelf` weder `INTERP` noch `NEEDED`; die
@@ -140,7 +166,7 @@ Beides ist in `deploy/test/build-mason-image.sh` schon behoben und dort erprobt.
 
 ---
 
-## Schritt 7: `test-db.sh`: Passwort nicht als Umgebungsvariable
+## Schritt 7: `test-db.sh`: Passwort nicht als Umgebungsvariable — ERLEDIGT
 
 **Worum es geht:** `-e POSTGRES_PASSWORD="$password"` steht in der Container-Konfiguration und
 ist für jeden mit Docker-Zugriff über `docker inspect` lesbar (Review-Hinweis N4). Es ist nur die
@@ -174,7 +200,7 @@ Claude beim Test; ggf. kommt eine angepasste Anleitung.
 
 ---
 
-## Schritt 8: `CLAUDE.md`: ADR 0015 und `deploy/test/` ergänzen
+## Schritt 8: `CLAUDE.md`: ADR 0015 und `deploy/test/` ergänzen — ERLEDIGT
 
 **Worum es geht:** ADR 0015 (Delivery aus signierten Snapshots) ist angenommen, steht aber nicht
 unter „Verbindliche Architekturentscheidungen“. Claude würde ihn sonst in künftigen Sitzungen
@@ -214,7 +240,7 @@ Werkzeugkette (`wasm-tools component new`) sie so erzeugt wie erwartet, ist nich
 
 ---
 
-## Schritt 10: Fuzz-Workspace (offen seit P0-14)
+## Schritt 10: Fuzz-Workspace (offen seit P0-14) — ERLEDIGT (A+)
 
 **Worum es geht:** `fuzz/` ist ein eigener Workspace mit `libfuzzer-sys`. Das Crate steht in
 keiner Allowlist (`deps-allowlist.txt`, `c-deps-allowlist.txt`, es enthält C++-Code von libFuzzer),
@@ -255,7 +281,7 @@ dann mit `if: github.event_name != 'schedule'` versehen, sonst laufen sie nachts
 
 ---
 
-## Schritt 11: `c-deps-allowlist.txt`: veralteter Kommentar
+## Schritt 11: `c-deps-allowlist.txt`: veralteter Kommentar — ERLEDIGT
 
 **Worum es geht:** Zeilen 6–7 sagen noch „Erst dann eintragen: aws-lc-sys“, obwohl der Eintrag in
 Zeile 19 seit P0-16 steht. Rein kosmetisch, aber in einer Sicherheits-Allowlist verwirrend.
@@ -275,7 +301,7 @@ Bescheid sagen; Claude lässt `check-no-c-deps.sh` laufen.
 
 ---
 
-## Schritt 12: `build-mason-image.sh` nach `scripts/` verschieben
+## Schritt 12: `build-mason-image.sh` nach `scripts/` verschieben — ERLEDIGT
 
 **Worum es geht:** Das Skript liegt nur unter `deploy/test/`, weil Claude in `scripts/` nicht
 schreiben darf. Es ist das Gegenstück zu `build-gatehouse-image.sh`.

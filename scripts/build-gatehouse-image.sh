@@ -31,6 +31,8 @@ fi
 echo "== Binary"
 cargo auditable build --release --locked --target "$target" -p bastioncms-gatehouse
 # Statisch: kein Programm-Interpreter, keine benoetigten Bibliotheken.
+# readelf auf eine fehlende Datei findet weder INTERP noch NEEDED; vorher pruefen.
+[[ -f "$binary" ]] || { echo "FEHLER: $binary fehlt." >&2; exit 1; }
 if readelf -l "$binary" | grep -q 'INTERP' || readelf -d "$binary" | grep -q '(NEEDED)'; then
   echo "FEHLER: $binary ist nicht statisch gelinkt." >&2
   exit 1
@@ -39,6 +41,7 @@ readelf -S "$binary" | grep -q '\.dep-v0' \
   || { echo "FEHLER: keine Crate-Liste (cargo auditable) im Binary." >&2; exit 1; }
 
 echo "== Image $tag"
+[[ -d "$context" ]] && chmod -R u+w "$context"
 rm -rf "$context"
 mkdir -p "$context/theme"
 install -m 0555 "$binary" "$context/gatehouse"

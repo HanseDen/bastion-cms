@@ -20,6 +20,15 @@ start() {
   command -v docker >/dev/null 2>&1 || die "docker ist nicht installiert oder nicht im PATH."
   local password name container port
   password=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')
+  # Passwort als Datei, nicht als Umgebungsvariable: die stuende sonst in "docker inspect"
+  # (Review N4). Das Image liest die Datei nur bei der Initialisierung; sie wird beim Ende
+  # dieses Skripts geloescht. :Z setzt das SELinux-Label (ohne SELinux wirkungslos).
+  local secret_dir
+  secret_dir=$(mktemp -d)
+  # shellcheck disable=SC2064 # Pfad bewusst jetzt einsetzen
+  trap "rm -rf '$secret_dir'" EXIT
+  install -m 0644 /dev/null "$secret_dir/pw"
+  printf '%s' "$password" >"$secret_dir/pw"
   name="bastion-test-db-$$-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
 
   container=$(docker run -d --rm --name "$name" \
@@ -32,7 +41,8 @@ start() {
     --cap-drop ALL \
     --memory 512m --pids-limit 256 \
     -p 127.0.0.1::5432 \
-    -e POSTGRES_PASSWORD="$password" \
+    -v "$secret_dir/pw:/run/secrets/pw:ro,Z" \
+    -e POSTGRES_PASSWORD_FILE=/run/secrets/pw \
     -e POSTGRES_DB=bastion_test \
     "$IMAGE" \
     -c fsync=off -c synchronous_commit=off -c full_page_writes=off) \

@@ -886,7 +886,7 @@ Offen, mit Entscheidung durch den Menschen:
 - **Einrichtung** `deploy/test/k8s-env.sh up`: Namespace mit Pod Security `restricted`
   (enforce, audit, warn), Migration als Mason-Job mit TLS, Logins per `psql` im Datenbank-Pod
   (Passwörter über stdin), Demo-Site per Mason-Jobs, Gatehouse ready. Mason-Image
-  (`deploy/mason.Dockerfile`, `deploy/test/build-mason-image.sh`, `FROM scratch`, 6,5 MB,
+  (`deploy/mason.Dockerfile`, `scripts/build-mason-image.sh`, `FROM scratch`, 6,5 MB,
   trivy ohne Befund, SBOM).
 - **Abnahmetests** `deploy/test/k8s-test.sh` (alle grün): Seite an einen Client aus einem
   freigegebenen Namespace; aus anderem Namespace, aus dem eigenen Namespace und an den
@@ -908,9 +908,9 @@ Offen, mit Entscheidung durch den Menschen:
   PostgreSQL und Valkey bleiben 0644, weil die Container-Benutzer sie lesen müssen; geschützt
   sind sie durch das Verzeichnis `target/dev-env/` (0700). Nur für die lokale Entwicklung.
 - Gatehouse-Image: 7,2 MB (vorher 3,4 MB; aws-lc-rs).
-- Offen für dich (Guardrails): Umzug von `build-mason-image.sh` nach `scripts/`; Fix in
+- Guardrails: Umzug von `build-mason-image.sh` nach `scripts/` und Fix in
   `build-gatehouse-image.sh` (schreibgeschützter Kontext beim zweiten Lauf, Datei fehlt vor
-  `readelf`); Aufruf der Cluster-Tests in CI ist nicht vorgesehen (braucht k3d).
+  `readelf`) erledigt 2026-12-29; Aufruf der Cluster-Tests in CI ist nicht vorgesehen (braucht k3d).
 
 ### ☑ P0-17 Erste Performance-Messung
 

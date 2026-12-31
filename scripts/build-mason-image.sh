@@ -3,11 +3,10 @@
 # statisches musl-Binary mit eingebetteter Crate-Liste, FROM scratch mit genau dieser Datei,
 # Benutzer 65532:65532, trivy ohne Befund, SBOM unter target/image/.
 #
-#   deploy/test/build-mason-image.sh [tag]     Standard: bastioncms/mason:dev
+#   scripts/build-mason-image.sh [tag]     Standard: bastioncms/mason:dev
 #
-# Liegt vorerst unter deploy/test/, weil scripts/ eine Guardrail ist (Umzug durch den Menschen).
 set -euo pipefail
-cd "$(dirname "$0")/../.."
+cd "$(dirname "$0")/.."
 
 tag=${1:-bastioncms/mason:dev}
 target=x86_64-unknown-linux-musl

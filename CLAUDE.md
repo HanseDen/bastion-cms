@@ -51,6 +51,10 @@ verletzt wird: **anhalten und nachfragen**, nicht umgehen.
   Tabellen (ADR 0006).
 - **Kubernetes ist die Referenzplattform**: kein lokaler Zustand im Pod, nur lesbares
   Root-Dateisystem, Konfiguration nur aus ConfigMap/Secret-Dateien.
+- **Delivery liefert ab Phase 1 nur aus signierten Snapshots** (ADR 0015): Gatehouse hat dann
+  keine Datenbankverbindung, keine Template-Engine und kein Geheimnis; ADR 0015 ersetzt für die
+  Auslieferung ADR 0003 und ändert ADR 0004 und 0006 teilweise. Bis zur Umsetzung bleibt
+  Gatehouse mit Datenbankzugriff über `keep-read` der Zwischenstand.
 
 ---
 
@@ -138,10 +142,18 @@ scripts/check-no-c-deps.sh        # keine C-Bibliotheken außer Allowlist
 scripts/check-deps-allowlist.sh   # nur freigegebene direkte Abhängigkeiten
 cargo deny check                  # Advisories, Lizenzen, Quellen (Pflicht, verify.sh schlägt ohne fehl)
 scripts/check-coverage.sh         # Testabdeckung messen, darf nicht sinken (--update hebt die Baseline an)
-scripts/check-delivery-deps.sh    # Gatehouse haengt nicht von Schreib-Crates ab (ADR 0006)
+scripts/check-delivery-deps.sh    # Gatehouse haengt nur von freigegebenen Workspace-Crates ab (ADR 0006)
 scripts/build-test-extensions.sh  # Test-Extensions (test-extensions/) zu WASM-Komponenten bauen
 eval "$(scripts/test-db.sh start)"  # Wegwerf-PostgreSQL, setzt DATABASE_URL (sqlx-Makros brauchen sie)
 scripts/test-db.sh stop           # Test-Datenbank beenden
+scripts/build-gatehouse-image.sh  # Gatehouse-Image bauen und pruefen (statisch, FROM scratch, trivy, SBOM)
+scripts/build-mason-image.sh      # dasselbe fuer Mason
+deploy/test/helm-negative.sh      # lockernde Helm-Werte werden abgelehnt (I9)
+deploy/test/valkey-password-test.sh  # Valkey-Passwort nur ueber stdin, keine Direktiven
+deploy/test/k8s-env.sh up|down    # lokaler k3d-Cluster mit CloudNativePG
+deploy/test/k8s-test.sh           # Abnahmetests im Cluster (nach k8s-env.sh up)
+deploy/test/load-test-cluster.sh  # Lasttest im Cluster (Ziele aus ADR 0002)
+deploy/test/image-runtime-test.sh # Laufzeittest des Gatehouse-Images
 ```
 
 `verify.sh` und `check-coverage.sh` bauen die Test-Extensions und starten die Test-Datenbank
