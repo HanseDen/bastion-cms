@@ -8,6 +8,7 @@ Erledigt:
 - [x] Schritt 1: Fehlercodes der `compile_fail`-Doctests in der CI (`8bf2a47`)
 - [x] Schritt 2: `check-helm.sh`, `helm-negative.sh`, `valkey-password-test.sh` in `verify.sh` (`d2b9c78`)
 - [x] Schritt 3: Datenbank-Prüfungen in `check-helm.sh` (f243e8c)
+- [x] Schritt 11: Kommentar in `c-deps-allowlist.txt` (wasmtime und aws-lc-sys als Ausnahmen)
 
 Abzeichnen nach eigenem Review: `git rebase --signoff <erster unsignierter Commit>~1`.
 
@@ -255,7 +256,7 @@ dann mit `if: github.event_name != 'schedule'` versehen, sonst laufen sie nachts
 
 ---
 
-## Schritt 11: `c-deps-allowlist.txt`: veralteter Kommentar
+## Schritt 11: `c-deps-allowlist.txt`: veralteter Kommentar — ERLEDIGT
 
 **Worum es geht:** Zeilen 6–7 sagen noch „Erst dann eintragen: aws-lc-sys“, obwohl der Eintrag in
 Zeile 19 seit P0-16 steht. Rein kosmetisch, aber in einer Sicherheits-Allowlist verwirrend.
