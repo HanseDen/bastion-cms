@@ -61,4 +61,9 @@ scripts/check-raw-sql.sh
 step "cargo-deny (Advisories, Lizenzen, Quellen)"
 cargo deny check
 
+step "cargo-deny fuer fuzz/: nur Advisories und Quellen (P0-14)"
+# fuzz/ wird nie ausgeliefert: Lizenzen (libFuzzer steht unter NCSA) und C-Dateien werden dort
+# bewusst nicht geprueft, bekannte Luecken und fremde Quellen schon (Entscheidung 2026-12-29).
+cargo deny --locked --manifest-path fuzz/Cargo.toml check advisories sources
+
 printf '\nAlles gruen.\n'

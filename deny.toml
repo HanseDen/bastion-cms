@@ -1,5 +1,9 @@
 # cargo-deny Konfiguration (Format v2). Installation: cargo install --locked cargo-deny
 # Nach dem ersten Lauf von `cargo deny check` ggf. an die installierte Version anpassen.
+#
+# Gilt auch fuer den Fuzz-Workspace fuzz/ (verify.sh), dort aber nur advisories und sources:
+# fuzz/ wird nie ausgeliefert; libfuzzer-sys bringt libFuzzer (C++, Lizenz NCSA) mit. Lizenzen,
+# Bans und C-Dateien werden dort bewusst nicht geprueft (Entscheidung 2026-12-29).
 
 [graph]
 all-features = true
