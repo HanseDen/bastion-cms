@@ -11,6 +11,7 @@ Erledigt:
 - [x] Schritt 11: Kommentar in `c-deps-allowlist.txt` (wasmtime und aws-lc-sys als Ausnahmen)
 - [x] Schritt 6: `build-gatehouse-image.sh`: fehlendes Binary bricht ab, zweiter Lauf klappt
 - [x] Schritt 7: `test-db.sh`: Passwort als Datei (`:Z` wegen SELinux, Löschen per `trap`)
+- [x] Schritt 12: `build-mason-image.sh` liegt unter `scripts/`
 
 Abzeichnen nach eigenem Review: `git rebase --signoff <erster unsignierter Commit>~1`.
 
@@ -278,7 +279,7 @@ Bescheid sagen; Claude lässt `check-no-c-deps.sh` laufen.
 
 ---
 
-## Schritt 12: `build-mason-image.sh` nach `scripts/` verschieben
+## Schritt 12: `build-mason-image.sh` nach `scripts/` verschieben — ERLEDIGT
 
 **Worum es geht:** Das Skript liegt nur unter `deploy/test/`, weil Claude in `scripts/` nicht
 schreiben darf. Es ist das Gegenstück zu `build-gatehouse-image.sh`.

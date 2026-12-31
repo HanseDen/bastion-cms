@@ -8,7 +8,7 @@
 #
 # Voraussetzungen: k3d-Cluster bastion-test, CloudNativePG-Operator in cnpg-system, Images
 # bastioncms/gatehouse:dev und bastioncms/mason:dev (scripts/build-gatehouse-image.sh,
-# deploy/test/build-mason-image.sh). Zugangsdaten zufaellig unter target/k8s-env/ (0700),
+# scripts/build-mason-image.sh). Zugangsdaten zufaellig unter target/k8s-env/ (0700),
 # im Cluster nur als Secrets.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
