@@ -14,6 +14,7 @@ Erledigt:
 - [x] Schritt 12: `build-mason-image.sh` liegt unter `scripts/`
 - [x] Schritt 4: `check-delivery-deps.sh` mit Freigabeliste, sechs neue Fälle in `test-guards.sh`
 - [x] Schritt 8: `CLAUDE.md`: ADR 0015 verbindlich, Befehle ergänzt
+- [x] Schritt 10: Fuzz-Workspace, Variante A+ (advisories/sources in `verify.sh`), nächtlicher Job; dabei `fuzz/Cargo.lock` erneuert (war seit P0-16 veraltet)
 
 Abzeichnen nach eigenem Review: `git rebase --signoff <erster unsignierter Commit>~1`.
 
@@ -220,7 +221,7 @@ Werkzeugkette (`wasm-tools component new`) sie so erzeugt wie erwartet, ist nich
 
 ---
 
-## Schritt 10: Fuzz-Workspace (offen seit P0-14)
+## Schritt 10: Fuzz-Workspace (offen seit P0-14) — ERLEDIGT (A+)
 
 **Worum es geht:** `fuzz/` ist ein eigener Workspace mit `libfuzzer-sys`. Das Crate steht in
 keiner Allowlist (`deps-allowlist.txt`, `c-deps-allowlist.txt`, es enthält C++-Code von libFuzzer),
